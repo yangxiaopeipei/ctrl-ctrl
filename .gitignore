@@ -1,0 +1,25 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# Logs & local environment
+*.log
+npm-debug.log*
+.env
+.env.*
+
+# Editor & local AI / design scratchpads
+.claude/
+.stitch/
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
+

@@ -1,0 +1,50 @@
+name: Bug 反馈 / Bug Report
+description: 报告程序崩溃、功能异常或界面显示问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: 感谢反馈！请尽量提供复现步骤与环境信息，方便快速定位问题。
+
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本
+      description: 可在「设置 → 关于」中查看
+      placeholder: 例如 v0.1.0（NSIS 安装版 / 便携版 / 源码编译）
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Windows 版本与缩放比例
+      placeholder: 例如 Windows 11 24H2，单屏/双屏，150% DPI 缩放
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清晰描述发生了什么，以及你预期的正常行为。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 按下 ...
+        2. 输入 / 点击 ...
+        3. 观察到 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 截图、日志或补充说明
+      description: 可直接粘贴截图（注意打码个人隐私或 API Key）。

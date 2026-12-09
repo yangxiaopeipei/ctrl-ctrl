@@ -1,0 +1,215 @@
+html:has(.pin-window),
+body:has(.pin-window),
+#root:has(.pin-window) {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+}
+
+.pin-window {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--fg);
+  font: 12.5px var(--font-sans, "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif);
+}
+
+.pin-window.pin-kind-text {
+  background: var(--surface);
+  color: var(--fg);
+  border-color: var(--border-strong);
+}
+
+.pin-window.pin-text-mode {
+  border-color: var(--border-strong);
+  background: var(--bg);
+}
+
+.pin-window.pin-through {
+  border: 1.5px solid var(--ok);
+}
+
+.pin-window.pin-locked {
+  border-color: rgba(245, 158, 11, 0.72);
+}
+
+/* Visible breathing accent strip along both edges when auto-hidden into the screen border */
+.pin-window.pin-docked-hidden::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 15;
+  box-shadow: inset 4px 0 0 var(--accent), inset -4px 0 0 var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.pin-surface {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+
+.pin-image-frame {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform-origin: center;
+}
+
+.pin-image-frame > canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pin-note {
+  box-sizing: border-box;
+  height: 100%;
+  overflow: auto;
+  padding: 16px 18px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+  color: var(--fg);
+  user-select: text;
+}
+
+.pin-toolbar {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface) 95%, transparent);
+  color: var(--fg);
+  box-shadow: var(--elev-shadow-md);
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.pin-window:hover .pin-toolbar,
+.pin-toolbar:focus-within,
+.pin-toolbar-editing {
+  opacity: 1;
+}
+
+.pin-toolbar-editing {
+  left: 6px;
+  right: 6px;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 60%;
+  overflow: auto;
+}
+
+.pin-toolbar-editing > div {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pin-toolbar button,
+.pin-menu button {
+  color: var(--fg);
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.pin-toolbar button:hover,
+.pin-menu button:hover {
+  background: var(--surface-3);
+  color: var(--fg);
+}
+
+.pin-toolbar .pin-btn-primary {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.pin-toolbar .pin-btn-primary:hover {
+  filter: brightness(1.06);
+}
+
+.pin-menu {
+  position: absolute;
+  top: 38px;
+  right: 6px;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+  min-width: 170px;
+  max-height: calc(100% - 44px);
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface) 97%, transparent);
+  color: var(--fg);
+  box-shadow: var(--elev-shadow-md);
+}
+
+.pin-menu button {
+  text-align: left;
+  padding: 5px 9px;
+}
+
+.pin-text-ui-host {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.pin-toast {
+  position: absolute;
+  left: 50%;
+  top: 8px;
+  transform: translateX(-50%);
+  z-index: 12;
+  padding: 4px 11px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  border: 1px solid var(--border-strong);
+  color: var(--fg);
+  font-size: 11.5px;
+  box-shadow: var(--elev-shadow-md);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.pin-error {
+  position: absolute;
+  bottom: 6px;
+  left: 6px;
+  right: 6px;
+  z-index: 12;
+  padding: 6px 10px;
+  border-radius: 6px;
+  color: #ffffff;
+  background: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 50%, #ffffff);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}

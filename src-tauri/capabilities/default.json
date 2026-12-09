@@ -1,0 +1,25 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default permissions for launcher and settings windows",
+  "windows": [
+    "main",
+    "clipboard",
+    "translate",
+    "settings",
+    "screenshot",
+    "capture-bar",
+    "capture-toast",
+    "gif-preview",
+    "scroll-preview",
+    "pin-*"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:window:allow-start-dragging",
+    "core:window:allow-close"
+  ]
+}

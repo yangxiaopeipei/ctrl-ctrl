@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer & Portable
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify versions
+        id: meta
+        run: |
+          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tauri = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($pkg -ne $tauri -or $pkg -ne $cargo) {
+            throw "Version mismatch: package.json=$pkg, tauri.conf.json=$tauri, Cargo.toml=$cargo"
+          }
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tagVer = "${{ github.ref_name }}".TrimStart("v")
+            if ($tagVer -ne $pkg) {
+              throw "Tag version ($tagVer) does not match package version ($pkg)"
+            }
+          }
+          "version=$pkg" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend & run Rust tests
+        run: |
+          npm run build
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri NSIS installer
+        run: npm run tauri -- build
+
+      - name: Package release assets & SHA256 checksums
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $outDir = "release-assets"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $nsis) {
+            throw "NSIS installer not found in src-tauri/target/release/bundle/nsis"
+          }
+          Copy-Item $nsis.FullName "$outDir/CtrlCtrl_${ver}_x64-setup.exe"
+
+          $exe = "src-tauri/target/release/CtrlCtrl.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Standalone executable not found at $exe"
+          }
+          $stage = Join-Path $env:RUNNER_TEMP "ctrl-ctrl-portable"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe "$stage/CtrlCtrl.exe"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          Compress-Archive -Path "$stage/*" -DestinationPath "$outDir/CtrlCtrl_${ver}_x64-portable.zip" -Force
+
+          $hashes = Get-ChildItem $outDir -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          $hashes | Out-File -FilePath "$outDir/SHA256SUMS.txt" -Encoding utf8NoBOM
+          Get-Content "$outDir/SHA256SUMS.txt"
+
+      - name: Upload workflow artifacts (manual dry run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctrl-ctrl-windows-${{ steps.meta.outputs.version }}
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Ctrl Ctrl ${{ github.ref_name }}
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          body: |
+            ### 下载说明 / Downloads
+
+            - **安装版（推荐）**：`CtrlCtrl_${{ steps.meta.outputs.version }}_x64-setup.exe`（NSIS 向导，支持当前用户免管理员安装）
+            - **便携版**：`CtrlCtrl_${{ steps.meta.outputs.version }}_x64-portable.zip`（解压即用，内置单文件 `CtrlCtrl.exe`）
+            - **校验文件**：`SHA256SUMS.txt`
+
+            > **Windows SmartScreen 提示**：本发行版由 GitHub Actions 从公开源码自动编译，暂未购买商业代码签名证书。首次运行若出现 SmartScreen 拦截，可点击「更多信息 → 仍要运行」，或核对 `SHA256SUMS.txt` / 自行从源码编译。
+          files: |
+            release-assets/CtrlCtrl_${{ steps.meta.outputs.version }}_x64-setup.exe
+            release-assets/CtrlCtrl_${{ steps.meta.outputs.version }}_x64-portable.zip
+            release-assets/SHA256SUMS.txt

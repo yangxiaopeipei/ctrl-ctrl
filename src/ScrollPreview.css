@@ -1,0 +1,453 @@
+html[data-window="scroll-preview"],
+html[data-window="scroll-preview"] body,
+html[data-window="scroll-preview"] #root {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--fg);
+  user-select: none;
+}
+
+.sp-root {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+}
+
+.sp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 42px;
+  padding: 0 10px 0 14px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  cursor: move;
+}
+
+.sp-head-left,
+.sp-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sp-badge {
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--ok) 15%, transparent);
+  color: var(--ok);
+  border: 1px solid color-mix(in srgb, var(--ok) 32%, transparent);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.sp-header strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.sp-meta-pill {
+  font-size: 11.5px;
+  color: var(--fg-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sp-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.sp-seg button {
+  height: 24px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg-2);
+  font: 500 11.5px/1 inherit;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.sp-seg button:hover {
+  color: var(--fg);
+}
+
+.sp-seg button.active {
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: var(--elev-shadow-sm);
+}
+
+.sp-head-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-2);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.sp-head-close:hover {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+
+/* ======================== STAGE & INTERACTIVE CROP ======================== */
+
+.sp-stage {
+  flex: 1;
+  min-height: 180px;
+  overflow: auto;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 22px 24px;
+  box-sizing: border-box;
+  background:
+    radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--fg) 8%, transparent) 1px, transparent 0)
+    0 0 / 16px 16px,
+    var(--surface-2);
+}
+
+.sp-stage.zoom-overview {
+  align-items: center;
+  overflow: hidden;
+  padding: 18px 24px;
+}
+
+.sp-img-wrap {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--elev-shadow-md);
+  background: var(--surface);
+}
+
+.sp-stage.zoom-fit-width .sp-img-wrap {
+  max-width: 100%;
+}
+
+.sp-stage.zoom-fit-width .sp-img-wrap img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.sp-stage.zoom-overview .sp-img-wrap {
+  max-width: 100%;
+  max-height: 100%;
+  display: flex;
+}
+
+.sp-stage.zoom-overview .sp-img-wrap img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100vh - 210px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.sp-stage.zoom-actual .sp-img-wrap img {
+  display: block;
+  width: auto;
+  height: auto;
+}
+
+.sp-scrim {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background: rgba(10, 12, 18, 0.56);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.sp-scrim-top {
+  top: 0;
+}
+
+.sp-scrim-bottom {
+  bottom: 0;
+}
+
+.sp-cut-line {
+  position: absolute;
+  left: -8px;
+  right: -8px;
+  height: 16px;
+  z-index: 4;
+  cursor: ns-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+}
+
+.sp-cut-top {
+  transform: translateY(-50%);
+}
+
+.sp-cut-bottom {
+  transform: translateY(50%);
+}
+
+.sp-cut-line::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.55), 0 1px 6px rgba(0, 0, 0, 0.4);
+}
+
+.sp-cut-pill {
+  position: relative;
+  z-index: 1;
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font: 600 11px/1.35 var(--font-mono);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  transition: transform 0.1s ease;
+}
+
+.sp-cut-line:hover .sp-cut-pill {
+  transform: scale(1.06);
+}
+
+.sp-loading {
+  margin: auto;
+  color: var(--fg-2);
+  font-size: 13px;
+}
+
+.sp-state-card {
+  margin: auto;
+  max-width: 380px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 20px 24px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--elev-shadow-md);
+  text-align: center;
+}
+
+.sp-state-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.sp-state-msg {
+  font-size: 12px;
+  color: var(--danger);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.sp-state-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.sp-state-acts button {
+  height: 29px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--elev-pill-bg);
+  color: var(--fg);
+  font: 500 12px/1 inherit;
+  cursor: pointer;
+}
+
+.sp-state-acts button:hover {
+  background: var(--surface-3);
+}
+
+.sp-state-acts button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+/* ======================== CONTROLS & FOOTER ======================== */
+
+.sp-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px 12px;
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.sp-crop-row,
+.sp-footer,
+.sp-foot-left,
+.sp-foot-right,
+.sp-success-acts {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.sp-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--fg-2);
+}
+
+.sp-num-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--fg-2);
+}
+
+.sp-num-field input {
+  width: 62px;
+  height: 25px;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--fg);
+  font: 11.5px var(--font-mono);
+}
+
+.sp-num-field input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.sp-hint-right {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--fg-3);
+}
+
+.sp-controls button {
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--elev-pill-bg);
+  color: var(--fg);
+  font: 500 12px/1 inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.sp-controls button.sp-mini-btn {
+  height: 25px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.sp-controls button:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: var(--elev-card-border-active);
+}
+
+.sp-controls button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.sp-controls button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.sp-controls button.primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.sp-success-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--ok) 12%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--ok) 36%, transparent);
+  color: var(--fg);
+  font-size: 12px;
+}
+
+.sp-success-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-success-acts button {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.sp-error-bar {
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--danger) 14%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--danger) 42%, transparent);
+  color: var(--danger);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.sp-footer {
+  justify-content: space-between;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.sp-tip {
+  font-size: 11.5px;
+  color: var(--ok);
+  font-weight: 500;
+}

@@ -1,0 +1,900 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { api, type Config } from "./api";
+import { useFonts, useTheme, XIcon } from "./ui";
+import { AnnotationEditor, type AnnotationEditorHandle } from "./screenshot/AnnotationEditor";
+import PinText, { type PinTextCache } from "./screenshot/PinText";
+import "./PinWindow.css";
+
+type Mode = "pin" | "ocr" | "translate";
+type Geometry = { x: number; y: number; width: number; height: number };
+type PinView = {
+  rotation: number;
+  flip_x: boolean;
+  flip_y: boolean;
+  gray: boolean;
+  invert: boolean;
+  previous: Geometry | null;
+};
+type Init = {
+  kind: "image" | "text";
+  mode: Mode;
+  text: string | null;
+  image_width: number;
+  image_height: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  work_x: number;
+  work_y: number;
+  work_w: number;
+  work_h: number;
+  scale_factor: number;
+  opacity: number;
+  locked: boolean;
+  dock: boolean;
+  view: PinView;
+};
+
+const PANEL_PREF_KEY = "pipe.pinTextPanelOpen";
+
+function loadPanelPref(): boolean {
+  try {
+    const v = localStorage.getItem(PANEL_PREF_KEY);
+    return v === null ? true : v === "1";
+  } catch {
+    return true;
+  }
+}
+
+function computeTextWindowGeom(
+  base: Geometry,
+  imgW: number,
+  imgH: number,
+  workW: number,
+  workH: number,
+  scale: number,
+  panelOpen: boolean,
+): Geometry {
+  const s = Math.max(1, scale || window.devicePixelRatio || 1);
+  const maxW = Math.max(520, Math.floor((workW / s) * 0.86));
+  const maxH = Math.max(360, Math.floor((workH / s) * 0.84));
+  const natW = imgW / s;
+  const natH = imgH / s;
+  const isWide = imgW / Math.max(1, imgH) >= 2.2 || imgH < 140;
+
+  let logW: number;
+  let logH: number;
+  if (!panelOpen) {
+    // External 38px header + 40px footer; image never obscured.
+    logW = Math.min(maxW, Math.max(460, Math.round(natW + 16)));
+    logH = Math.min(maxH, Math.max(220, Math.round(natH + 94)));
+  } else if (isWide) {
+    const stageH = Math.min(220, Math.max(82, Math.round(natH + 22)));
+    logW = Math.min(maxW, Math.max(580, Math.round(natW + 24)));
+    logH = Math.min(maxH, Math.max(400, stageH + 310 + 40));
+  } else {
+    const stageW = Math.min(Math.round(maxW * 0.48), Math.max(250, Math.round(natW + 24)));
+    const panelW = Math.min(Math.round(maxW * 0.48), 390);
+    logW = Math.min(maxW, Math.max(660, stageW + panelW));
+    logH = Math.min(maxH, Math.max(420, Math.round(Math.max(natH + 24, 380) + 42)));
+  }
+  return {
+    x: base.x,
+    y: base.y,
+    width: Math.round(logW * s),
+    height: Math.round(logH * s),
+  };
+}
+
+export default function PinWindow({ pinId }: { pinId: string }) {
+  const [config, setConfig] = useState<Config | null>(null);
+  const [init, setInit] = useState<Init | null>(null);
+  const [image, setImage] = useState<HTMLCanvasElement | null>(null);
+  const [geometry, setGeometry] = useState<Geometry>({ x: 0, y: 0, width: 1, height: 1 });
+  const [mode, setMode] = useState<Mode>("pin");
+  const [panelOpen, setPanelOpen] = useState<boolean>(loadPanelPref);
+  const [opacity, setOpacity] = useState(1);
+  const [locked, setLocked] = useState(false);
+  const [dock, setDock] = useState(false);
+  const [dockHidden, setDockHidden] = useState(false);
+  const [through, setThrough] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [rotation, setRotation] = useState(0);
+  const [flipX, setFlipX] = useState(false);
+  const [flipY, setFlipY] = useState(false);
+  const [gray, setGray] = useState(false);
+  const [invert, setInvert] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const [noteSize, setNoteSize] = useState(13.5);
+  const [menu, setMenu] = useState(false);
+  const [error, setError] = useState("");
+  const [toast, setToast] = useState("");
+  const [host, setHost] = useState<HTMLDivElement | null>(null);
+  const [viewSize, setViewSize] = useState({ width: 1, height: 1 });
+  const previous = useRef<Geometry | null>(null);
+  const editGeometry = useRef<Geometry | null>(null);
+  const pinGeometry = useRef<Geometry | null>(null);
+  const textCacheRef = useRef<PinTextCache | null>(null);
+  const imageCanvas = useRef<HTMLCanvasElement | null>(null);
+  const readyRef = useRef(false);
+  const toastTimer = useRef(0);
+  const editor = useRef<AnnotationEditorHandle>(null);
+  const surface = useRef<HTMLDivElement>(null);
+  const hidden = useRef(false);
+  const report = (e: unknown) => setError(String(e));
+
+  useTheme(config?.theme, false);
+  useFonts(config?.ui_font);
+
+  const notify = useCallback((msg: string, ms = 1700) => {
+    setToast(msg);
+    clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(""), ms);
+  }, []);
+
+  useEffect(() => {
+    const loadCfg = () => {
+      api.getConfig().then(setConfig).catch(() => {});
+    };
+    loadCfg();
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listen("config-changed", loadCfg)
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+      clearTimeout(toastTimer.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    readyRef.current = false;
+    (async () => {
+      const data = await invoke<Init>("pin_get_init");
+      let canvas: HTMLCanvasElement | null = null;
+      if (data.kind === "image") {
+        const bytes = new Uint8ClampedArray(await invoke<ArrayBuffer>("pin_get_image"));
+        canvas = document.createElement("canvas");
+        canvas.width = data.image_width;
+        canvas.height = data.image_height;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) throw new Error("无法显示图片");
+        ctx.putImageData(new ImageData(bytes, canvas.width, canvas.height), 0, 0);
+      }
+      if (!alive) return;
+      const origGeom: Geometry = { x: data.x, y: data.y, width: data.width, height: data.height };
+      let nextGeom = origGeom;
+      if (data.kind === "image" && data.mode !== "pin") {
+        pinGeometry.current = origGeom;
+        const want = computeTextWindowGeom(
+          origGeom,
+          data.image_width,
+          data.image_height,
+          data.work_w,
+          data.work_h,
+          data.scale_factor,
+          panelOpen,
+        );
+        nextGeom = await invoke<Geometry>("pin_fit_geometry", want);
+        await invoke("pin_set_resizable", { resizable: true }).catch(() => {});
+      }
+      setInit(data);
+      setImage(canvas);
+      setGeometry(nextGeom);
+      setMode(data.mode);
+      setOpacity(data.opacity);
+      setLocked(data.locked);
+      setDock(data.dock);
+      setRotation(data.view.rotation);
+      setFlipX(data.view.flip_x);
+      setFlipY(data.view.flip_y);
+      setGray(data.view.gray);
+      setInvert(data.view.invert);
+      previous.current = data.view.previous;
+      setCollapsed(data.view.previous !== null);
+      await invoke("pin_ready");
+      readyRef.current = true;
+      if (data.opacity < 1) await invoke("pin_set_opacity", { opacity: data.opacity });
+    })().catch((e) => {
+      if (!alive) return;
+      if (!readyRef.current) {
+        void invoke("pin_abort_init", { reason: String(e) }).catch(() => {});
+      } else {
+        report(e);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pinId]);
+
+  useEffect(() => {
+    const el = imageCanvas.current;
+    if (!el || !image) return;
+    el.width = image.width;
+    el.height = image.height;
+    el.getContext("2d")?.drawImage(image, 0, 0);
+  }, [image, mode, editing]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    let unlistenBlocked: (() => void) | undefined;
+    listen<boolean>("pin-click-through-changed", (e) => {
+      setThrough((prev) => {
+        if (prev && !e.payload) notify("已退出鼠标穿透");
+        return e.payload;
+      });
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(report);
+    listen("pin-close-blocked", () => {
+      notify("贴图已锁定，请先按 L 或点「解锁」后再关闭", 2400);
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenBlocked = fn;
+      })
+      .catch(report);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      unlistenBlocked?.();
+    };
+  }, [notify]);
+
+  useEffect(() => {
+    if (!init) return;
+    const view: PinView = {
+      rotation: ((rotation % 360) + 360) % 360,
+      flip_x: flipX,
+      flip_y: flipY,
+      gray,
+      invert,
+      previous: collapsed ? previous.current : null,
+    };
+    invoke("pin_set_view", { view }).catch(report);
+  }, [init, rotation, flipX, flipY, gray, invert, collapsed]);
+
+  useEffect(() => {
+    const el = surface.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() =>
+      setViewSize({ width: el.clientWidth, height: el.clientHeight }),
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [init, mode, editing]);
+
+  // Sync window geometry into Rust whenever the user resizes a dual-pane text window.
+  useEffect(() => {
+    if (mode === "pin") return;
+    let timer = 0;
+    const onResize = () => {
+      clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        invoke<Geometry>("pin_sync_geometry").then(setGeometry).catch(() => {});
+      }, 150);
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [mode]);
+
+  const move = useCallback(async (next: Geometry) => {
+    const safe = {
+      ...next,
+      x: Math.round(next.x),
+      y: Math.round(next.y),
+      width: Math.max(1, Math.round(next.width)),
+      height: Math.max(1, Math.round(next.height)),
+    };
+    await invoke("pin_set_geometry", safe);
+    setGeometry(safe);
+  }, []);
+
+  const fitMove = useCallback(async (next: Geometry) => {
+    const applied = await invoke<Geometry>("pin_fit_geometry", {
+      x: Math.round(next.x),
+      y: Math.round(next.y),
+      width: Math.max(1, Math.round(next.width)),
+      height: Math.max(1, Math.round(next.height)),
+    });
+    setGeometry(applied);
+    return applied;
+  }, []);
+
+  const snap = useCallback(async () => {
+    const [x, y] = await invoke<[number, number]>("pin_snap");
+    setGeometry((g) => ({ ...g, x, y }));
+  }, []);
+
+  const options = useCallback((l: boolean, d: boolean) => {
+    setLocked(l);
+    setDock(d);
+    if (!d) {
+      hidden.current = false;
+      setDockHidden(false);
+    }
+    invoke("pin_set_options", { locked: l, dock: d }).catch(report);
+  }, []);
+
+  const fold = useCallback(() => {
+    if (collapsed && previous.current) {
+      move({ ...previous.current, x: geometry.x, y: geometry.y }).catch(report);
+      previous.current = null;
+      setCollapsed(false);
+    } else if (!collapsed) {
+      previous.current = geometry;
+      const factor = Math.min(1, 120 / Math.max(geometry.width, geometry.height));
+      move({ ...geometry, width: geometry.width * factor, height: geometry.height * factor }).catch(
+        report,
+      );
+      setCollapsed(true);
+    }
+  }, [collapsed, geometry, move]);
+
+  const toggleThrough = useCallback(() => {
+    const next = !through;
+    invoke("pin_set_click_through", { enabled: next })
+      .then(() => {
+        setThrough(next);
+        notify(next ? "已开启鼠标穿透（右键托盘图标可恢复）" : "已退出鼠标穿透", next ? 2600 : 1500);
+      })
+      .catch(report);
+  }, [through, notify]);
+
+  const close = useCallback(() => {
+    if (locked) {
+      notify("贴图已锁定，请先按 L 或点「解锁」后再关闭", 2400);
+      return;
+    }
+    invoke("pin_close").catch(report);
+  }, [locked, notify]);
+
+  const beginEdit = useCallback(async () => {
+    setMode("pin");
+    await invoke("pin_set_resizable", { resizable: false }).catch(() => {});
+    editGeometry.current = geometry;
+    const minWidth = Math.round(560 * window.devicePixelRatio);
+    const minHeight = Math.round(240 * window.devicePixelRatio);
+    if (geometry.width < minWidth || geometry.height < minHeight) {
+      await fitMove({
+        ...geometry,
+        width: Math.max(minWidth, geometry.width),
+        height: Math.max(minHeight, geometry.height),
+      });
+    }
+    setEditing(true);
+  }, [geometry, fitMove]);
+
+  const endEdit = useCallback(async () => {
+    setEditing(false);
+    if (editGeometry.current) {
+      const original = editGeometry.current;
+      editGeometry.current = null;
+      await move(original);
+    }
+  }, [move]);
+
+  const finishEdit = useCallback(async () => {
+    if (!image || !editor.current) return;
+    const rgba = editor.current.exportRgba();
+    await invoke("pin_update_image", rgba);
+    const next = document.createElement("canvas");
+    next.width = image.width;
+    next.height = image.height;
+    next
+      .getContext("2d", { willReadFrequently: true })
+      ?.putImageData(new ImageData(new Uint8ClampedArray(rgba), image.width, image.height), 0, 0);
+    textCacheRef.current = null;
+    setImage(next);
+    await endEdit();
+    notify("标注已应用");
+  }, [image, endEdit, notify]);
+
+  const switchMode = useCallback(
+    async (m: Mode) => {
+      setEditing(false);
+      setMenu(false);
+      hidden.current = false;
+      setDockHidden(false);
+      if (m !== "pin" && mode === "pin" && init && image) {
+        pinGeometry.current = geometry;
+        const want = computeTextWindowGeom(
+          geometry,
+          image.width,
+          image.height,
+          init.work_w,
+          init.work_h,
+          init.scale_factor,
+          panelOpen,
+        );
+        await fitMove(want).catch(report);
+        await invoke("pin_set_resizable", { resizable: true }).catch(() => {});
+      } else if (m === "pin" && mode !== "pin") {
+        await invoke("pin_set_resizable", { resizable: false }).catch(() => {});
+        const orig = pinGeometry.current ?? (init ? { x: geometry.x, y: geometry.y, width: init.width, height: init.height } : null);
+        pinGeometry.current = null;
+        if (orig) {
+          await fitMove({ ...orig, x: geometry.x, y: geometry.y }).catch(report);
+        }
+      }
+      setMode(m);
+    },
+    [mode, init, image, geometry, panelOpen, fitMove],
+  );
+
+  const togglePanel = useCallback(() => {
+    const next = !panelOpen;
+    setPanelOpen(next);
+    try {
+      localStorage.setItem(PANEL_PREF_KEY, next ? "1" : "0");
+    } catch {}
+    if (mode !== "pin" && init && image) {
+      const want = computeTextWindowGeom(
+        geometry,
+        image.width,
+        image.height,
+        init.work_w,
+        init.work_h,
+        init.scale_factor,
+        next,
+      );
+      void fitMove(want).catch(report);
+    }
+  }, [panelOpen, mode, init, image, geometry, fitMove]);
+
+  const copyPin = useCallback(() => {
+    invoke("pin_copy").then(() => notify(image ? "已复制原图" : "已复制文本"), report);
+  }, [image, notify]);
+
+  const savePin = useCallback(
+    (saveAs: boolean) => {
+      invoke<string | null>("pin_save", { saveAs }).then((p) => {
+        if (p) notify("图片已保存");
+      }, report);
+    },
+    [notify],
+  );
+
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const inEditable =
+        e.target instanceof HTMLElement &&
+        (e.target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName));
+      if (e.key === "Escape") {
+        if (editing) {
+          endEdit().catch(report);
+          e.preventDefault();
+          return;
+        }
+        close();
+        return;
+      }
+      if (inEditable) return;
+      if (editing) return;
+      const k = e.key.toLowerCase();
+      if (e.ctrlKey && k === "3") {
+        e.preventDefault();
+        if (!e.repeat) invoke("pin_restore_last").catch(report);
+        return;
+      }
+      if (e.ctrlKey && !e.shiftKey && k === "c") {
+        if (mode === "pin" && !window.getSelection()?.toString()) {
+          e.preventDefault();
+          copyPin();
+        }
+        return;
+      }
+      if (e.ctrlKey && k === "s" && image) {
+        e.preventDefault();
+        savePin(e.shiftKey);
+        return;
+      }
+      if (e.ctrlKey && k === "t" && mode === "pin") {
+        e.preventDefault();
+        toggleThrough();
+        return;
+      }
+      if (k === "l" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        options(!locked, dock);
+        notify(!locked ? "贴图已锁定" : "已解锁贴图");
+        return;
+      }
+      if (k === "o" && image) {
+        void switchMode(mode === "ocr" ? "pin" : "ocr");
+        return;
+      }
+      if (k === "t" && image) {
+        void switchMode(mode === "translate" ? "pin" : "translate");
+        return;
+      }
+      if (mode !== "pin") return;
+      if (k === "r" && !locked) {
+        fold();
+        return;
+      }
+      if (e.key === " " && image) {
+        e.preventDefault();
+        beginEdit().catch(report);
+        return;
+      }
+      if (!image && (e.key === "=" || e.key === "+")) {
+        setNoteSize((s) => Math.min(24, s + 1.5));
+        return;
+      }
+      if (!image && e.key === "-") {
+        setNoteSize((s) => Math.max(11, s - 1.5));
+        return;
+      }
+      if (image) {
+        if (k === "1" || k === "2") {
+          setRotation((r) => r + (k === "1" ? 90 : -90));
+          return;
+        }
+        if (k === "3") {
+          setFlipX((v) => !v);
+          return;
+        }
+        if (k === "4") {
+          setFlipY((v) => !v);
+          return;
+        }
+        if (k === "5") {
+          setGray((v) => !v);
+          return;
+        }
+        if (k === "6") {
+          setInvert((v) => !v);
+          return;
+        }
+        if (k === "0") {
+          setRotation(0);
+          setFlipX(false);
+          setFlipY(false);
+          setGray(false);
+          setInvert(false);
+          return;
+        }
+      }
+      if (!locked && e.key.startsWith("Arrow")) {
+        e.preventDefault();
+        const d = e.shiftKey ? 10 : 1;
+        move({
+          ...geometry,
+          x: geometry.x + (e.key === "ArrowRight" ? d : e.key === "ArrowLeft" ? -d : 0),
+          y: geometry.y + (e.key === "ArrowDown" ? d : e.key === "ArrowUp" ? -d : 0),
+        }).catch(report);
+      }
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [
+    editing,
+    toggleThrough,
+    close,
+    locked,
+    dock,
+    options,
+    fold,
+    image,
+    mode,
+    geometry,
+    move,
+    collapsed,
+    rotation,
+    beginEdit,
+    endEdit,
+    switchMode,
+    copyPin,
+    savePin,
+    notify,
+  ]);
+
+  const wheel = (e: React.WheelEvent) => {
+    if (mode !== "pin") {
+      if (e.ctrlKey) {
+        e.preventDefault();
+        const next = Math.max(0.25, Math.min(1, opacity + (e.deltaY < 0 ? 0.05 : -0.05)));
+        setOpacity(next);
+        invoke("pin_set_opacity", { opacity: next }).catch(report);
+      }
+      return;
+    }
+    if (!e.ctrlKey && (e.target as HTMLElement).closest(".pin-note, .pin-toolbar-editing, .pin-menu")) return;
+    e.preventDefault();
+    if (e.ctrlKey) {
+      const next = Math.max(0.2, Math.min(1, opacity + (e.deltaY < 0 ? 0.05 : -0.05)));
+      setOpacity(next);
+      invoke("pin_set_opacity", { opacity: next }).catch(report);
+    } else if (!locked && !collapsed) {
+      const step = e.altKey ? 1.025 : 1.1;
+      const factor = e.deltaY < 0 ? step : 1 / step;
+      const baseW = init?.width || geometry.width;
+      const nextW = Math.max(baseW * 0.25, Math.min(baseW * 4, geometry.width * factor));
+      const ratio = nextW / geometry.width;
+      move({ ...geometry, width: nextW, height: geometry.height * ratio }).catch(report);
+    }
+  };
+
+  const startWindowDrag = useCallback(
+    (e: React.MouseEvent) => {
+      if (e.button !== 0 || locked || editing) return;
+      if ((e.target as HTMLElement).closest("button,textarea,input,select")) return;
+      invoke("pin_start_drag").then(snap).catch(report);
+    },
+    [locked, editing, snap],
+  );
+
+  const drag = (e: React.MouseEvent) => {
+    if (mode !== "pin") return;
+    if (e.button === 1 && init && !locked && !editing) e.preventDefault();
+    if (
+      e.button !== 0 ||
+      locked ||
+      editing ||
+      (e.target as HTMLElement).closest("button,textarea,input,select,.pin-note-text")
+    ) {
+      return;
+    }
+    invoke("pin_start_drag").then(snap).catch(report);
+  };
+
+  const dockHide = () => {
+    if (dock && mode === "pin" && !editing && !menu) {
+      hidden.current = true;
+      setDockHidden(true);
+      invoke("pin_set_docked", { hidden: true }).catch(report);
+    }
+  };
+  const dockShow = () => {
+    if (hidden.current) {
+      hidden.current = false;
+      setDockHidden(false);
+      invoke("pin_set_docked", { hidden: false }).catch(report);
+    }
+  };
+
+  const rotated = !editing && Math.abs(rotation / 90) % 2 === 1;
+  const scale = image
+    ? Math.min(
+        viewSize.width / (rotated ? image.height : image.width),
+        viewSize.height / (rotated ? image.width : image.height),
+      )
+    : 1;
+
+  const isTextWorkspace = Boolean(image && mode !== "pin" && !editing);
+
+  return (
+    <div
+      className={`pin-window${through ? " pin-through" : ""}${locked ? " pin-locked" : ""}${dockHidden ? " pin-docked-hidden" : ""}${!image ? " pin-kind-text" : ""}${isTextWorkspace ? " pin-text-mode" : ""}`}
+      onWheel={wheel}
+      onMouseDown={drag}
+      onAuxClick={(e) => {
+        if (e.button !== 1 || !init || locked || editing || mode !== "pin") return;
+        if ((e.target as HTMLElement).closest("button, input, textarea, select, .pin-menu")) return;
+        e.preventDefault();
+        move({ ...geometry, width: init.width, height: init.height })
+          .then(() => {
+            previous.current = null;
+            setCollapsed(false);
+            notify("已还原贴图尺寸");
+          })
+          .catch(report);
+      }}
+      onMouseEnter={dockShow}
+      onMouseLeave={dockHide}
+      onContextMenu={(e) => {
+        if (isTextWorkspace) return;
+        e.preventDefault();
+        setMenu((v) => !v);
+      }}
+      onDoubleClick={(e) => {
+        if (mode === "pin" && e.shiftKey && !locked) fold();
+      }}
+    >
+      {isTextWorkspace && image ? (
+        <PinText
+          pinId={pinId}
+          image={image}
+          mode={mode as "ocr" | "translate"}
+          panelOpen={panelOpen}
+          locked={locked}
+          cacheRef={textCacheRef}
+          onTogglePanel={togglePanel}
+          onUnlock={() => {
+            options(false, dock);
+            notify("已解锁贴图");
+          }}
+          onModeChange={(m) => void switchMode(m)}
+          onSwitchToPin={() => void switchMode("pin")}
+          onCloseWindow={close}
+          onStartDrag={startWindowDrag}
+        />
+      ) : (
+        <>
+          <div className="pin-surface" ref={surface}>
+            {image ? (
+              <div
+                className="pin-image-frame"
+                style={{
+                  width: image.width,
+                  height: image.height,
+                  transform: `translate(-50%, -50%) scale(${scale}) rotate(${editing ? 0 : rotation}deg) scale(${!editing && flipX ? -1 : 1}, ${!editing && flipY ? -1 : 1})`,
+                  filter: `${!editing && gray ? "grayscale(1)" : ""} ${!editing && invert ? "invert(1)" : ""}`,
+                }}
+              >
+                <canvas ref={imageCanvas} />
+                {editing && (
+                  <AnnotationEditor
+                    ref={editor}
+                    frame={image}
+                    rect={{ x: 0, y: 0, width: image.width, height: image.height }}
+                    toolbarHost={host}
+                  />
+                )}
+              </div>
+            ) : (
+              <div className="pin-note" style={{ fontSize: `${noteSize}px` }}>
+                <div className="pin-note-text">{init?.text}</div>
+              </div>
+            )}
+          </div>
+
+          <div
+            className={`pin-toolbar${editing ? " pin-toolbar-editing" : ""}`}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            {editing ? (
+              <>
+                <div ref={setHost} />
+                <button
+                  type="button"
+                  className="pin-btn-primary"
+                  onClick={() => finishEdit().catch(report)}
+                >
+                  完成
+                </button>
+                <button type="button" onClick={() => endEdit().catch(report)}>
+                  取消
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  title={image ? "复制原图 (Ctrl+C)" : "复制文本 (Ctrl+C)"}
+                  onClick={copyPin}
+                >
+                  复制
+                </button>
+                {image ? (
+                  <>
+                    <button
+                      type="button"
+                      title="OCR 提取文字 (O)"
+                      onClick={() => void switchMode("ocr")}
+                    >
+                      OCR
+                    </button>
+                    <button
+                      type="button"
+                      title="截图翻译 (T)"
+                      onClick={() => void switchMode("translate")}
+                    >
+                      翻译
+                    </button>
+                    <button
+                      type="button"
+                      title="原地补标注 (Space)"
+                      onClick={() => beginEdit().catch(report)}
+                    >
+                      标注
+                    </button>
+                  </>
+                ) : (
+                  init?.text && (
+                    <button
+                      type="button"
+                      title="送入 Ctrl Ctrl 翻译面板"
+                      onClick={() => api.openTranslate(init.text!, true).catch(report)}
+                    >
+                      翻译
+                    </button>
+                  )
+                )}
+                <button
+                  type="button"
+                  title={locked ? "解锁贴图 (L)" : "锁定贴图防误触 (L)"}
+                  onClick={() => {
+                    options(!locked, dock);
+                    notify(!locked ? "贴图已锁定" : "已解锁贴图");
+                  }}
+                >
+                  {locked ? "解锁" : "锁定"}
+                </button>
+                <button
+                  type="button"
+                  title={locked ? "贴图已锁定，请先解锁再关闭" : "关闭贴图 (Esc)"}
+                  aria-label="关闭贴图"
+                  onClick={close}
+                >
+                  <XIcon size={12} />
+                </button>
+              </>
+            )}
+          </div>
+
+          {menu && (
+            <div className="pin-menu" onMouseDown={(e) => e.stopPropagation()}>
+              {[
+                [image ? "复制原图 (Ctrl+C)" : "复制文本 (Ctrl+C)", copyPin],
+                ...(image
+                  ? [
+                      ["快速保存原图 (Ctrl+S)", () => savePin(false)],
+                      ["原图另存为… (Ctrl+Shift+S)", () => savePin(true)],
+                    ]
+                  : init?.text
+                    ? [["送入 Ctrl Ctrl 翻译", () => api.openTranslate(init.text!, true)]]
+                    : []),
+                ["恢复上次关闭 (Ctrl+3)", () => invoke("pin_restore_last")],
+                [collapsed ? "还原尺寸 (R)" : "缩略图折叠 (R)", () => fold()],
+                [
+                  dock ? "关闭贴边自动隐藏" : "开启贴边自动隐藏",
+                  () => {
+                    options(locked, !dock);
+                    notify(!dock ? "拖至屏幕左右边缘即可自动隐藏" : "已关闭贴边自动隐藏", 2200);
+                  },
+                ],
+                [through ? "退出鼠标穿透" : "鼠标穿透 (Ctrl+T)", toggleThrough],
+                [
+                  locked ? "解锁贴图 (L)" : "锁定贴图 (L)",
+                  () => {
+                    options(!locked, dock);
+                    notify(!locked ? "贴图已锁定" : "已解锁贴图");
+                  },
+                ],
+                ["关闭 (Esc)", close],
+              ].map(([label, action]) => (
+                <button
+                  key={label as string}
+                  type="button"
+                  onClick={() => {
+                    setMenu(false);
+                    Promise.resolve((action as () => unknown)()).catch(report);
+                  }}
+                >
+                  {label as string}
+                </button>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+
+      {toast && <div className="pin-toast">{toast}</div>}
+      {error && (
+        <div className="pin-error" onClick={() => setError("")}>
+          {error}
+        </div>
+      )}
+    </div>
+  );
+}
