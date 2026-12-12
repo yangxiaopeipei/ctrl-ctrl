@@ -104,6 +104,112 @@ static LAST_SELECTION: Mutex<Option<RectPx>> = Mutex::new(None);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 // Serialize capture/finish so stale commands cannot affect a newer session.
 static OPERATION: Mutex<()> = Mutex::new(());
+
+#[derive(Default)]
+struct CaptureDelay {
+    // None means no delay is active; Some(true) means it was cancelled.
+    state: Mutex<Option<bool>>,
+    wake: Condvar,
+}
+impl CaptureDelay {
+    fn begin(&self) -> CaptureDelayGuard<'_> {
+        *self.state.lock() = Some(false);
+        CaptureDelayGuard(self)
+    }
+    fn cancel(&self) -> bool {
+        let mut state = self.state.lock();
+        if let Some(cancelled) = state.as_mut() {
+            *cancelled = true;
+            self.wake.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+    fn wait(&self, duration: Duration) -> bool {
+        let mut state = self.state.lock();
+        let deadline = Instant::now() + duration;
+        while *state == Some(false) {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break };
+            self.wake.wait_for(&mut state, remaining);
+        }
+        let cancelled = *state == Some(true);
+        *state = None;
+        cancelled
+    }
+}
+struct CaptureDelayGuard<'a>(&'a CaptureDelay);
+impl Drop for CaptureDelayGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.state.lock() = None;
+    }
+}
+static CAPTURE_DELAY: CaptureDelay = CaptureDelay { state: Mutex::new(None), wake: Condvar::new() };
+
+#[derive(Default)]
+struct OverlayHideState {
+    pending: usize,
+    needs_flush: bool,
+    failed: bool,
+    failure_generation: u64,
+}
+#[derive(Default)]
+struct OverlayHideBarrier {
+    state: Mutex<OverlayHideState>,
+    wake: Condvar,
+}
+impl OverlayHideBarrier {
+    fn begin(&self) {
+        self.state.lock().pending += 1;
+    }
+    fn complete(&self, success: bool) {
+        self.complete_recovery(success, None);
+    }
+    fn complete_recovery(&self, success: bool, recovery: Option<u64>) {
+        let mut state = self.state.lock();
+        state.pending -= 1;
+        state.needs_flush |= success;
+        if !success {
+            state.failed = true;
+            state.failure_generation = state.failure_generation.wrapping_add(1);
+        } else if recovery == Some(state.failure_generation) {
+            state.failed = false;
+        }
+        self.wake.notify_all();
+    }
+    fn wait(&self, timeout: Duration) -> Result<(), String> {
+        let mut state = self.state.lock();
+        let deadline = Instant::now() + timeout;
+        while state.pending != 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("timed out waiting for screenshot overlay to hide".into());
+            };
+            self.wake.wait_for(&mut state, remaining);
+        }
+        Ok(())
+    }
+    fn failure_generation(&self) -> u64 {
+        self.state.lock().failure_generation
+    }
+    fn require_flush(&self) {
+        self.state.lock().needs_flush = true;
+    }
+    // Call while holding OPERATION, so another hide cannot be queued after this check.
+    fn take_flush(&self) -> Result<Option<bool>, String> {
+        let mut state = self.state.lock();
+        if state.pending != 0 { return Ok(None); }
+        if state.failed { return Err("screenshot overlay could not be hidden".into()); }
+        Ok(Some(std::mem::take(&mut state.needs_flush)))
+    }
+}
+static OVERLAY_HIDE: OverlayHideBarrier = OverlayHideBarrier {
+    state: Mutex::new(OverlayHideState { pending: 0, needs_flush: false, failed: false, failure_generation: 0 }),
+    wake: Condvar::new(),
+};
+
+pub(crate) fn cancel_capture_delay() -> bool {
+    CAPTURE_DELAY.cancel()
+}
 // Track the hidden screenshot overlay's pre-applied desktop bounds so show() avoids resizing WebView2.
 static OVERLAY_BOUNDS: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 // Monotonic sequence for latest-wins hit-testing so stale cursor probes abort immediately.
@@ -302,26 +408,25 @@ struct HitMailbox {
 static UIA_MAILBOX: OnceLock<Arc<HitMailbox>> = OnceLock::new();
 
 fn rect_contains_pt(r: RectPx, x: i32, y: i32) -> bool {
-    x >= r.x && y >= r.y && x < r.x.saturating_add(r.width as i32) && y < r.y.saturating_add(r.height as i32)
+    i64::from(x) >= i64::from(r.x)
+        && i64::from(y) >= i64::from(r.y)
+        && i64::from(x) < i64::from(r.x) + i64::from(r.width)
+        && i64::from(y) < i64::from(r.y) + i64::from(r.height)
 }
 
 fn rect_intersect(a: RectPx, b: RectPx) -> Option<RectPx> {
-    let left = a.x.max(b.x);
-    let top = a.y.max(b.y);
-    let right = a
-        .x
-        .saturating_add(a.width as i32)
-        .min(b.x.saturating_add(b.width as i32));
-    let bottom = a
-        .y
-        .saturating_add(a.height as i32)
-        .min(b.y.saturating_add(b.height as i32));
+    let left = i64::from(a.x.max(b.x));
+    let top = i64::from(a.y.max(b.y));
+    let right = (i64::from(a.x) + i64::from(a.width))
+        .min(i64::from(b.x) + i64::from(b.width));
+    let bottom = (i64::from(a.y) + i64::from(a.height))
+        .min(i64::from(b.y) + i64::from(b.height));
     if right <= left || bottom <= top {
         return None;
     }
     Some(RectPx {
-        x: left,
-        y: top,
+        x: left as i32,
+        y: top as i32,
         width: (right - left) as u32,
         height: (bottom - top) as u32,
     })
@@ -332,8 +437,8 @@ fn rect_area(r: RectPx) -> u64 {
 }
 
 fn rects_nearly_equal(a: RectPx, b: RectPx) -> bool {
-    (a.x - b.x).abs() <= 2
-        && (a.y - b.y).abs() <= 2
+    (i64::from(a.x) - i64::from(b.x)).abs() <= 2
+        && (i64::from(a.y) - i64::from(b.y)).abs() <= 2
         && (a.width as i64 - b.width as i64).abs() <= 4
         && (a.height as i64 - b.height as i64).abs() <= 4
 }
@@ -343,17 +448,8 @@ fn finalize_hit_rects(
     win_rect: RectPx,
     abs_x: i32,
     abs_y: i32,
-    origin_x: i32,
-    origin_y: i32,
-    width: u32,
-    height: u32,
+    desktop: RectPx,
 ) -> Vec<RectPx> {
-    let desktop = RectPx {
-        x: origin_x,
-        y: origin_y,
-        width,
-        height,
-    };
     let clipped_win = rect_intersect(win_rect, desktop);
     let mut abs_rects: Vec<RectPx> = Vec::with_capacity(raw.len() + 1);
     for r in raw {
@@ -373,8 +469,8 @@ fn finalize_hit_rects(
     let mut deduped: Vec<RectPx> = Vec::with_capacity(abs_rects.len());
     for r in abs_rects {
         let rel = RectPx {
-            x: r.x - origin_x,
-            y: r.y - origin_y,
+            x: r.x - desktop.x,
+            y: r.y - desktop.y,
             width: r.width,
             height: r.height,
         };
@@ -696,10 +792,7 @@ impl UiaRuntime {
     unsafe fn probe_hwnd(
         &self,
         hwnd: isize,
-        abs_x: i32,
-        abs_y: i32,
-        win_rect: RectPx,
-        seq: u64,
+        req: &HitTestReq,
         deadline: Instant,
         out: &mut Vec<RectPx>,
     ) {
@@ -709,10 +802,10 @@ impl UiaRuntime {
         let mut search = UiaSearch {
             true_cond: &self.true_cond,
             cache_req: &self.cache_req,
-            abs_x,
-            abs_y,
-            win_rect,
-            seq,
+            abs_x: req.abs_x,
+            abs_y: req.abs_y,
+            win_rect: req.win_rect,
+            seq: req.seq,
             deadline,
             expansions: 0,
             out,
@@ -783,10 +876,7 @@ unsafe fn perform_hit_test(rt: Option<&UiaRuntime>, req: &HitTestReq) -> Vec<Rec
             let before_uia = collected.len();
             rt.probe_hwnd(
                 deepest_hwnd,
-                req.abs_x,
-                req.abs_y,
-                req.win_rect,
-                req.seq,
+                req,
                 deadline,
                 &mut collected,
             );
@@ -801,10 +891,7 @@ unsafe fn perform_hit_test(rt: Option<&UiaRuntime>, req: &HitTestReq) -> Vec<Rec
             {
                 rt.probe_hwnd(
                     req.hwnd,
-                    req.abs_x,
-                    req.abs_y,
-                    req.win_rect,
-                    req.seq,
+                    req,
                     deadline,
                     &mut collected,
                 );
@@ -953,11 +1040,21 @@ fn do_hide_overlay_on_ui_thread(raw_hwnd: isize, restore_hwnd: isize) {
 /// Hides the screenshot overlay atomically on its owning UI thread without DWM fade-out,
 /// cloak races, or lingering click-through / no-activate flags.
 fn hide_overlay(window: &WebviewWindow, restore_hwnd: isize) -> Result<(), String> {
-    let _ = window.hwnd().map_err(|e| e.to_string())?;
-    crate::input::run_on_window_thread(window, move |raw_hwnd| {
+    dispatch_overlay_hide(window, restore_hwnd, None)
+}
+
+fn dispatch_overlay_hide(window: &WebviewWindow, restore_hwnd: isize, recovery: Option<u64>) -> Result<(), String> {
+    OVERLAY_HIDE.begin();
+    let result = crate::input::try_run_on_window_thread(window, move |raw_hwnd| {
         do_hide_overlay_on_ui_thread(raw_hwnd, restore_hwnd);
+        let hwnd = HWND(raw_hwnd as *mut c_void);
+        let hidden = unsafe { !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() };
+        OVERLAY_HIDE.complete_recovery(hidden, recovery);
     });
-    Ok(())
+    if result.is_err() {
+        OVERLAY_HIDE.complete(false);
+    }
+    result
 }
 
 fn ensure_overlay_bounds(raw_hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
@@ -986,26 +1083,17 @@ fn ensure_overlay_bounds(raw_hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
-/// Pre-sizes the hidden screenshot overlay window to the current virtual desktop, disables DWM
-/// transitions, and warms the hit-test worker so screenshots appear without flash or cold-start lag.
-pub fn prepare_overlay(app: &tauri::AppHandle) {
-    let _ = hit_mailbox();
-    let Some(overlay) = app.get_webview_window("screenshot") else {
-        return;
-    };
-    let Ok(hwnd) = overlay.hwnd() else {
-        return;
-    };
-    configure_overlay_dwm(hwnd.0 as isize);
-    let (x, y, w, h) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        )
-    };
-    ensure_overlay_bounds(hwnd.0 as isize, x, y, w, h);
+// Serialized by OPERATION on a worker. A freshly loaded overlay retrieves
+// the session via screenshot_pending if it missed screenshot-start.
+fn capture_overlay(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(window) = app.get_webview_window("screenshot") {
+        return Ok(window);
+    }
+    let config = app.config().app.windows.iter().find(|w| w.label == "screenshot")
+        .ok_or("screenshot window unavailable")?;
+    tauri::WebviewWindowBuilder::from_config(app, config)
+        .and_then(|builder| builder.build())
+        .map_err(|e| e.to_string())
 }
 pub(crate) unsafe fn capture_pixels(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<u8>, String> {
     capture_pixels_opts(x, y, width, height, false)
@@ -1028,14 +1116,16 @@ pub(crate) unsafe fn capture_pixels_opts(
         ReleaseDC(None, dc);
         return Err("CreateCompatibleDC failed".into());
     }
-    let mut info = BITMAPINFO::default();
-    info.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width as i32,
-        biHeight: -(height as i32),
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut bits = std::ptr::null_mut();
@@ -1115,7 +1205,37 @@ pub fn start_capture_from_launcher(app: &tauri::AppHandle, intent: &str) -> Resu
 }
 
 fn start_capture_inner(app: &tauri::AppHandle, intent: &str, hide_main: bool) -> Result<(), String> {
-    let _op = OPERATION.lock();
+    // Never wait for the UI thread while holding OPERATION: UI callbacks may need it.
+    let mut retried_hide = false;
+    let (_op, overlay_needs_flush) = loop {
+        OVERLAY_HIDE.wait(Duration::from_secs(2))?;
+        let Some(op) = OPERATION.try_lock() else { return Ok(()) };
+        match OVERLAY_HIDE.take_flush() {
+            Ok(Some(flush)) => break (op, flush),
+            Ok(None) => drop(op),
+            Err(error) => {
+                if retried_hide { return Err(error); }
+                retried_hide = true;
+                let generation = OVERLAY_HIDE.failure_generation();
+                if let Some(window) = app.get_webview_window("screenshot") {
+                    dispatch_overlay_hide(&window, 0, Some(generation))?;
+                } else {
+                    // A destroyed overlay cannot appear in the next frame, but DWM may
+                    // still have its last frame queued.
+                    OVERLAY_HIDE.begin();
+                    OVERLAY_HIDE.complete_recovery(true, Some(generation));
+                }
+                drop(op);
+            }
+        }
+    };
+    if overlay_needs_flush {
+        let flushed = unsafe { DwmFlush().is_ok() && DwmFlush().is_ok() };
+        if !flushed {
+            OVERLAY_HIDE.require_flush();
+            return Err("could not synchronize screenshot overlay with compositor".into());
+        }
+    }
     if !matches!(intent, "capture" | "ocr" | "translate" | "scroll" | "gif" | "color") {
         return Err("invalid capture intent".into());
     }
@@ -1126,9 +1246,10 @@ fn start_capture_inner(app: &tauri::AppHandle, intent: &str, hide_main: bool) ->
     if SESSION.lock().is_some() {
         return Ok(());
     }
-    let overlay = app
-        .get_webview_window("screenshot")
-        .ok_or("screenshot window unavailable")?;
+    let delay = Duration::from_secs(config::get().screenshot_delay_secs as u64);
+    // Register before cold WebView creation, which can take longer than the delay itself.
+    let mut delay_guard = (!delay.is_zero()).then(|| CAPTURE_DELAY.begin());
+    let overlay = capture_overlay(app)?;
     let overlay_hwnd = overlay.hwnd().map(|h| h.0 as isize).unwrap_or(0);
     let toast_hwnd = app
         .get_webview_window("capture-toast")
@@ -1136,7 +1257,9 @@ fn start_capture_inner(app: &tauri::AppHandle, intent: &str, hide_main: bool) ->
         .map(|h| h.0 as isize)
         .unwrap_or(0);
     let mut hidden = Vec::new();
-    let captured = (|| -> Result<(CaptureMeta, Vec<u8>, Vec<(isize, RectPx)>, isize), String> {
+    let mut cancelled = false;
+    type CapturedFrame = (CaptureMeta, Vec<u8>, Vec<(isize, RectPx)>, isize);
+    let captured = (|| -> Result<CapturedFrame, String> {
         let mut hid_any = false;
         if let Some(toast) = app.get_webview_window("capture-toast") {
             if toast.is_visible().unwrap_or(false) {
@@ -1151,6 +1274,14 @@ fn start_capture_inner(app: &tauri::AppHandle, intent: &str, hide_main: bool) ->
                     hidden.push(main_win);
                     hid_any = true;
                 }
+            }
+        }
+        if !delay.is_zero() {
+            let was_cancelled = CAPTURE_DELAY.wait(delay);
+            drop(delay_guard.take());
+            if was_cancelled {
+                cancelled = true;
+                return Err("capture cancelled".into());
             }
         }
         // Only wait for DWM to drop just-hidden windows when something was actually hidden.
@@ -1229,6 +1360,11 @@ fn start_capture_inner(app: &tauri::AppHandle, intent: &str, hide_main: bool) ->
             for win in hidden {
                 let _ = win.show();
             }
+            if cancelled {
+                drop(_op);
+                crate::capture_toast::show(app, "success", "已取消截图", "", 1800, vec![], crate::capture_toast::ToastContext::default());
+                return Ok(());
+            }
             return Err(error);
         }
     };
@@ -1295,6 +1431,9 @@ fn start_capture_inner(app: &tauri::AppHandle, intent: &str, hide_main: bool) ->
 pub fn current_session_id() -> Option<u64> {
     SESSION.lock().as_ref().map(|s| s.meta.id)
 }
+pub(crate) fn hook_session_id() -> Option<u64> {
+    SESSION.try_lock().and_then(|session| session.as_ref().map(|s| s.meta.id))
+}
 pub fn abort_capture(app: &tauri::AppHandle, expected_id: Option<u64>) {
     let _op = OPERATION.lock();
     let hide_restore = {
@@ -1318,14 +1457,12 @@ pub fn abort_capture(app: &tauri::AppHandle, expected_id: Option<u64>) {
 /// - Color picker has no selection state to undo, so Escape exits immediately.
 /// - Other screenshot modes give the overlay DOM a brief window to handle Escape first
 ///   (e.g. clearing a selection), then force-abort if the overlay lacked keyboard focus.
-pub fn handle_global_escape(app: &tauri::AppHandle) {
+pub fn handle_global_escape(app: &tauri::AppHandle, id: u64) {
     let active = {
         let guard = SESSION.lock();
-        guard
-            .as_ref()
-            .map(|s| (s.meta.id, s.meta.intent == "color"))
+        guard.as_ref().filter(|s| s.meta.id == id).map(|s| s.meta.intent == "color")
     };
-    let Some((id, immediate)) = active else {
+    let Some(immediate) = active else {
         return;
     };
     if immediate {
@@ -1397,11 +1534,15 @@ pub async fn screenshot_hit_test(
     y: i32,
 ) -> Result<Vec<RectPx>, String> {
     screenshot_only(&window)?;
-    let (origin_x, origin_y, width, height, target) = {
+    let (origin_x, origin_y, width, height, target, seq) = {
         let guard = SESSION.lock();
         let Some(s) = guard.as_ref().filter(|s| s.meta.id == session_id) else {
             return Ok(Vec::new());
         };
+        let seq = LATEST_HIT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        if x < 0 || y < 0 || x as u32 >= s.meta.width || y as u32 >= s.meta.height {
+            return Ok(Vec::new());
+        }
         let abs_x = s.meta.origin_x.saturating_add(x);
         let abs_y = s.meta.origin_y.saturating_add(y);
         let hit = s
@@ -1409,14 +1550,13 @@ pub async fn screenshot_hit_test(
             .iter()
             .find(|(_, r)| rect_contains_pt(*r, abs_x, abs_y))
             .copied();
-        (s.meta.origin_x, s.meta.origin_y, s.meta.width, s.meta.height, hit)
+        (s.meta.origin_x, s.meta.origin_y, s.meta.width, s.meta.height, hit, seq)
     };
     let Some((hwnd, win_rect)) = target else {
         return Ok(Vec::new());
     };
     let abs_x = origin_x.saturating_add(x);
     let abs_y = origin_y.saturating_add(y);
-    let seq = LATEST_HIT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let rects = tauri::async_runtime::spawn_blocking(move || {
         let (tx, rx) = mpsc::channel();
         let mailbox = hit_mailbox();
@@ -1449,10 +1589,42 @@ pub async fn screenshot_hit_test(
     .await
     .unwrap_or_else(|_| vec![win_rect]);
 
+    if SESSION.lock().as_ref().map(|s| s.meta.id) != Some(session_id)
+        || LATEST_HIT_SEQ.load(Ordering::Relaxed) != seq
+    {
+        return Ok(Vec::new());
+    }
     Ok(finalize_hit_rects(
-        rects, win_rect, abs_x, abs_y, origin_x, origin_y, width, height,
+        rects, win_rect, abs_x, abs_y, RectPx { x: origin_x, y: origin_y, width, height },
     ))
 }
+/// Refresh the frozen color-picker frame without capturing the overlay itself.
+#[tauri::command]
+pub async fn screenshot_refresh_color(window: WebviewWindow, session_id: u64) -> Result<(), String> {
+    screenshot_only(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _op = OPERATION.try_lock().ok_or("screenshot busy")?;
+        let (meta, _) = session(session_id)?;
+        if meta.intent != "color" { return Err("color picker session required".into()); }
+        let current = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
+        if current != (meta.origin_x, meta.origin_y, meta.width as i32, meta.height as i32) {
+            return Err("display topology changed during capture".into());
+        }
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        struct CloakGuard(isize);
+        impl Drop for CloakGuard { fn drop(&mut self) { set_overlay_cloaked(self.0, false); } }
+        set_overlay_cloaked(hwnd, true);
+        let _cloak = CloakGuard(hwnd);
+        unsafe { let _ = DwmFlush(); let _ = DwmFlush(); }
+        let rgba = unsafe { capture_pixels(meta.origin_x, meta.origin_y, meta.width, meta.height)? };
+        let mut guard = SESSION.lock();
+        let active = guard.as_mut().filter(|s| s.meta.id == session_id).ok_or("stale screenshot session")?;
+        active.rgba = Arc::new(rgba);
+        active.staged = None;
+        Ok(())
+    }).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn screenshot_frame(
     window: WebviewWindow,
@@ -1490,6 +1662,8 @@ pub fn screenshot_stage(
     if bytes.is_empty() || bytes.len() > s.rgba.len() || bytes.len() % 4 != 0 {
         return Err("invalid composited image length".into());
     }
+    // Release a previous staging buffer before allocating its replacement.
+    drop(s.staged.take());
     s.staged = Some(bytes.clone());
     Ok(())
 }
@@ -1589,7 +1763,7 @@ pub async fn screenshot_cancel(window: WebviewWindow, session_id: u64) -> Result
         let mut guard = SESSION.lock();
         let hide_restore = match guard.as_ref() {
             None => Some(0),
-            Some(s) if s.meta.id <= session_id => guard.take().map(|s| s.prev_foreground),
+            Some(s) if s.meta.id == session_id => guard.take().map(|s| s.prev_foreground),
             Some(_) => None,
         };
         drop(guard);
@@ -1631,26 +1805,29 @@ pub async fn screenshot_copy_color(
     window: WebviewWindow,
     session_id: u64,
     color: String,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     screenshot_only(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _op = OPERATION.try_lock().ok_or("screenshot busy")?;
-        let prev_fg = {
+        let (prev_fg, is_color) = {
             let guard = SESSION.lock();
             let s = guard
                 .as_ref()
                 .filter(|s| s.meta.id == session_id)
                 .ok_or("stale screenshot session")?;
-            s.prev_foreground
+            (s.prev_foreground, s.meta.intent == "color")
         };
         if color.is_empty() || color.len() > 64 || color.chars().any(char::is_control) {
             return Err("invalid color".into());
         }
         crate::clipboard::set_text(&color)?;
-        hide_overlay(&window, prev_fg)?;
-        *SESSION.lock() = None;
-        crate::capture_toast::show_color(window.app_handle(), color);
-        Ok(())
+        let continuous = is_color && config::get().screenshot_color_continuous;
+        if !continuous {
+            hide_overlay(&window, prev_fg)?;
+            *SESSION.lock() = None;
+            crate::capture_toast::show_color(window.app_handle(), color);
+        }
+        Ok(continuous)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1706,24 +1883,77 @@ fn encode(
     };
     do_encode().map_err(|e| e.to_string())
 }
+fn format_ocr_text(text: &str, keep_lines: bool) -> String {
+    if keep_lines {
+        text.trim().to_string()
+    } else {
+        fn cjk(c: char) -> bool {
+            matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ac00}'..='\u{d7af}')
+        }
+        fn punctuation(c: char) -> bool {
+            matches!(c, '\u{3001}'..='\u{303f}' | '\u{ff01}'..='\u{ff60}' | '\u{2014}' | '\u{2018}' | '\u{2019}' | '\u{201c}' | '\u{201d}' | '\u{2026}')
+        }
+        let mut out = String::new();
+        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if let (Some(a), Some(b)) = (out.chars().last(), line.chars().next()) {
+                if !punctuation(a) && !punctuation(b) && !(cjk(a) && cjk(b)) {
+                    out.push(' ');
+                }
+            }
+            out.push_str(line);
+        }
+        out
+    }
+}
+
+fn filename_from_template(
+    template: &str,
+    format: &str,
+    t: windows::Win32::Foundation::SYSTEMTIME,
+) -> String {
+    let date = format!("{:04}{:02}{:02}", t.wYear, t.wMonth, t.wDay);
+    let time = format!("{:02}{:02}{:02}", t.wHour, t.wMinute, t.wSecond);
+    let timestamp = format!("{date}_{time}");
+    let mut stem = template.to_string();
+    for (token, value) in [
+        ("{timestamp}", timestamp.clone()), ("{date}", date), ("{time}", time),
+        ("{year}", format!("{:04}", t.wYear)), ("{month}", format!("{:02}", t.wMonth)),
+        ("{day}", format!("{:02}", t.wDay)), ("{hour}", format!("{:02}", t.wHour)),
+        ("{minute}", format!("{:02}", t.wMinute)), ("{second}", format!("{:02}", t.wSecond)),
+    ] {
+        stem = stem.replace(token, &value);
+    }
+    let mut units = 0;
+    let safe: String = stem.chars().map(|c| {
+        if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }
+    }).take_while(|c| {
+        units += c.len_utf16();
+        units <= 120
+    }).collect();
+    let safe = safe.trim().trim_end_matches(['.', ' ']);
+    let reserved = safe.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let is_reserved = matches!(reserved.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (reserved.len() == 4 && (reserved.starts_with("COM") || reserved.starts_with("LPT"))
+            && matches!(reserved.as_bytes()[3], b'1'..=b'9'));
+    let stem = if safe.is_empty() || is_reserved { format!("CtrlCtrl_{timestamp}") } else { safe.to_string() };
+    format!("{stem}.{format}")
+}
+
 fn filename(format: &str) -> String {
-    let t = unsafe { GetLocalTime() };
-    format!(
-        "CtrlCtrl_{:04}{:02}{:02}_{:02}{:02}{:02}.{}",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, format
-    )
+    filename_from_template(&config::get().screenshot_filename_template, format, unsafe { GetLocalTime() })
+}
+fn collision_filename(name: &str, format: &str, n: u32) -> String {
+    if n == 0 { return name.to_owned(); }
+    let suffix = format!(".{format}");
+    let stem = name.strip_suffix(&suffix).unwrap_or(name);
+    format!("{stem}_{n}.{format}")
 }
 pub(crate) fn save_new(dir: &Path, bytes: &[u8], format: &str) -> Result<PathBuf, String> {
     use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let name = filename(format);
-    let stem = name.trim_end_matches(&format!(".{format}"));
     for n in 0..10000 {
-        let name = if n == 0 {
-            name.clone()
-        } else {
-            format!("{stem}_{n}.{format}")
-        };
+        let name = collision_filename(&name, format, n);
         let path = dir.join(name);
         match std::fs::OpenOptions::new()
             .write(true)
@@ -1835,14 +2065,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let base = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("screenshot");
     let pid = std::process::id();
     let mut tmp = None;
     for attempt in 0..1000u32 {
-        let candidate = dir.join(format!(".{base}.{pid}.{attempt}.tmp"));
+        let candidate = dir.join(format!(".ctrlctrl-{pid}-{attempt}.tmp"));
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1876,7 +2102,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 /// Show a native save dialog and save a GIF animation. Blocking.
-pub fn save_gif_as(bytes: &[u8]) -> Result<Option<String>, String> {
+pub fn save_gif_as(bytes: &[u8], cancel: &std::sync::atomic::AtomicBool) -> Result<Option<String>, String> {
     let Some(path) = std::thread::spawn(move || unsafe {
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let run = || -> windows::core::Result<Option<PathBuf>> {
@@ -1916,6 +2142,9 @@ pub fn save_gif_as(bytes: &[u8]) -> Result<Option<String>, String> {
     else {
         return Ok(None);
     };
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
     atomic_write(&path, bytes)?;
     Ok(Some(path.to_string_lossy().into_owned()))
 }
@@ -2041,8 +2270,7 @@ fn finish(
                     label: "打开目录".into(),
                     primary: false,
                 }],
-                Some(path.clone()),
-                None,
+                crate::capture_toast::ToastContext { reveal_path: Some(path.clone()), ocr_ctx: None, ..Default::default() },
             );
             Some(path)
         }
@@ -2075,16 +2303,19 @@ fn finish(
                 let cfg = config::get();
                 let w = rect.width;
                 let h = rect.height;
-                let engine = if cfg.ocr_engine == "vision_api" {
+                let engine = if cfg.ocr_engine == "vision_api" && crate::ocr::vision_ready(&cfg)
+                {
                     "vision_api".to_string()
                 } else {
                     "windows".to_string()
                 };
                 let lang = cfg.ocr_lang.clone();
+                let keep_lines = cfg.screenshot_ocr_keep_lines;
                 tauri::async_runtime::spawn(async move {
+                    let rgba = Arc::new(rgba);
                     let res = crate::ocr::recognize(
                         cfg,
-                        rgba.clone(),
+                        Arc::clone(&rgba),
                         w,
                         h,
                         engine,
@@ -2093,7 +2324,7 @@ fn finish(
                     )
                     .await;
                     let ctx = crate::capture_toast::SilentOcrContext {
-                        rgba,
+                        rgba: Arc::unwrap_or_clone(rgba),
                         width: w,
                         height: h,
                         x,
@@ -2101,8 +2332,23 @@ fn finish(
                     };
                     match res {
                         Ok(r) if !r.full_text.trim().is_empty() => {
-                            let clean = r.full_text.trim().to_string();
-                            let _ = crate::clipboard::set_text(&clean);
+                            let clean = format_ocr_text(&r.full_text, keep_lines);
+                            if let Err(err) = crate::clipboard::set_text(&clean) {
+                                crate::capture_toast::show(
+                                    &app,
+                                    "warn",
+                                    "OCR 已识别，但复制失败",
+                                    err,
+                                    4800,
+                                    vec![crate::capture_toast::ToastAction {
+                                        id: "open_ocr".into(),
+                                        label: "打开窗口".into(),
+                                        primary: true,
+                                    }],
+                                    crate::capture_toast::ToastContext { reveal_path: None, ocr_ctx: Some(ctx), ..Default::default() },
+                                );
+                                return;
+                            }
                             let char_count = clean.chars().count();
                             let preview: String = clean
                                 .replace('\n', " ")
@@ -2127,8 +2373,7 @@ fn finish(
                                         primary: false,
                                     },
                                 ],
-                                None,
-                                Some(ctx),
+                                crate::capture_toast::ToastContext { reveal_path: None, ocr_ctx: Some(ctx), ..Default::default() },
                             );
                         }
                         Ok(_) => {
@@ -2143,8 +2388,7 @@ fn finish(
                                     label: "打开窗口".into(),
                                     primary: true,
                                 }],
-                                None,
-                                Some(ctx),
+                                crate::capture_toast::ToastContext { reveal_path: None, ocr_ctx: Some(ctx), ..Default::default() },
                             );
                         }
                         Err(err) => {
@@ -2159,8 +2403,7 @@ fn finish(
                                     label: "打开窗口".into(),
                                     primary: true,
                                 }],
-                                None,
-                                Some(ctx),
+                                crate::capture_toast::ToastContext { reveal_path: None, ocr_ctx: Some(ctx), ..Default::default() },
                             );
                         }
                     }
@@ -2196,6 +2439,141 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filename_templates_expand_and_stay_in_save_directory() {
+        let t = windows::Win32::Foundation::SYSTEMTIME {
+            wYear: 2026, wMonth: 3, wDay: 4, wHour: 5, wMinute: 6, wSecond: 7,
+            ..Default::default()
+        };
+        assert_eq!(filename_from_template("CtrlCtrl_{timestamp}", "png", t), "CtrlCtrl_20260304_050607.png");
+        assert_eq!(filename_from_template("../{date}:{time}", "jpg", t), ".._20260304_050607.jpg");
+        assert_eq!(filename_from_template("CON", "png", t), "CtrlCtrl_20260304_050607.png");
+        assert_eq!(filename_from_template("{year}-{month}-{day}_{hour}-{minute}-{second}", "png", t), "2026-03-04_05-06-07.png");
+    }
+
+    #[test]
+    fn delay_cancellation_wakes_and_does_not_affect_next_wait() {
+        let delay = Arc::new(CaptureDelay::default());
+        let guard = delay.begin();
+        let worker = delay.clone();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            tx.send(worker.wait(Duration::from_secs(10))).unwrap();
+        });
+        assert!(delay.cancel());
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        thread.join().unwrap();
+        assert!(!delay.cancel());
+        drop(guard);
+        let _guard = delay.begin();
+        assert!(!delay.wait(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn cancellation_during_initialization_and_early_cleanup() {
+        let delay = CaptureDelay::default();
+        {
+            let _guard = delay.begin();
+            assert!(delay.cancel()); // Escape before WebView creation returns.
+            assert!(delay.wait(Duration::from_secs(10)));
+        }
+        assert!(!delay.cancel());
+        {
+            let _guard = delay.begin(); // Creation fails before wait.
+            assert!(delay.cancel());
+        }
+        assert!(!delay.cancel());
+        let _guard = delay.begin();
+        assert!(!delay.wait(Duration::ZERO));
+    }
+
+    #[test]
+    fn next_capture_waits_for_hide_then_requires_compositor_flush() {
+        let barrier = Arc::new(OverlayHideBarrier::default());
+        barrier.begin();
+        assert_eq!(barrier.take_flush().unwrap(), None);
+        let (tx, rx) = mpsc::channel();
+        let worker = barrier.clone();
+        let thread = std::thread::spawn(move || {
+            worker.wait(Duration::from_secs(2)).unwrap();
+            tx.send(worker.take_flush()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
+        barrier.complete(true);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(), Some(true));
+        thread.join().unwrap();
+        assert_eq!(barrier.take_flush().unwrap(), Some(false));
+    }
+
+    #[test]
+    fn failed_hide_cannot_be_mistaken_for_a_clean_capture() {
+        let barrier = OverlayHideBarrier::default();
+        barrier.begin();
+        barrier.complete(false);
+        barrier.wait(Duration::from_secs(1)).unwrap();
+        assert!(barrier.take_flush().is_err());
+        let generation = barrier.failure_generation();
+        barrier.begin();
+        barrier.complete_recovery(false, Some(generation));
+        assert!(barrier.take_flush().is_err());
+        let generation = barrier.failure_generation();
+        barrier.begin();
+        barrier.complete_recovery(true, Some(generation));
+        assert_eq!(barrier.take_flush().unwrap(), Some(true));
+        barrier.require_flush(); // A failed compositor synchronization must be retried.
+        assert_eq!(barrier.take_flush().unwrap(), Some(true));
+    }
+
+    #[test]
+    fn recovery_does_not_clear_a_newer_failure() {
+        let barrier = OverlayHideBarrier::default();
+        barrier.begin();
+        barrier.complete(false);
+        let generation = barrier.failure_generation();
+        barrier.begin();
+        barrier.begin();
+        barrier.complete(false);
+        barrier.complete_recovery(true, Some(generation));
+        assert!(barrier.take_flush().is_err());
+    }
+
+    #[test]
+    fn pending_hide_wait_is_bounded_and_can_complete_later() {
+        let barrier = OverlayHideBarrier::default();
+        barrier.begin();
+        assert!(barrier.wait(Duration::from_millis(1)).is_err());
+        barrier.complete(true);
+        barrier.wait(Duration::from_secs(1)).unwrap();
+        assert_eq!(barrier.take_flush().unwrap(), Some(true));
+    }
+
+    #[test]
+    fn long_unicode_filename_and_repeated_extension_are_safe() {
+        let t = windows::Win32::Foundation::SYSTEMTIME::default();
+        let name = filename_from_template(&"😀".repeat(200), "png", t);
+        assert_eq!(name.encode_utf16().count(), 124);
+        assert_eq!(collision_filename("example.png.png", "png", 1), "example.png_1.png");
+    }
+
+    #[test]
+    fn atomic_save_accepts_long_destination_component() {
+        let dir = std::env::temp_dir().join(format!("ctrlctrl-test-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::fs::canonicalize(&dir).unwrap().join(format!("{}.png", "a".repeat(240)));
+        atomic_write(&path, b"first").unwrap();
+        atomic_write(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn silent_ocr_text_respects_line_setting() {
+        assert_eq!(format_ocr_text("  one\r\n two \n\nthree  ", true), "one\r\n two \n\nthree");
+        assert_eq!(format_ocr_text("  one\r\n two \n\nthree  ", false), "one two three");
+        assert_eq!(format_ocr_text("中文\n文字\n，\nhello\nworld", false), "中文文字，hello world");
+    }
+
     #[test]
     fn bgra_to_rgba_swaps_channels_and_sets_opaque_alpha() {
         let bgra = [10u8, 20, 30, 0, 100, 150, 200, 42];
@@ -2217,7 +2595,7 @@ mod tests {
             // Tiny noise rect (< 6px)
             RectPx { x: 249, y: 219, width: 4, height: 4 },
         ];
-        let out = finalize_hit_rects(raw, win, 250, 220, 100, 50, 1920, 1080);
+        let out = finalize_hit_rects(raw, win, 250, 220, RectPx { x: 100, y: 50, width: 1920, height: 1080 });
         assert_eq!(out.len(), 3);
         // Innermost button first (relative to origin (100, 50))
         assert_eq!(out[0].width, 99);
@@ -2226,6 +2604,20 @@ mod tests {
         assert_eq!(out[1], RectPx { x: 0, y: 70, width: 400, height: 600 });
         // Whole window outermost
         assert_eq!(out[2], RectPx { x: 0, y: 50, width: 1000, height: 800 });
+    }
+    #[test]
+    fn negative_desktop_boundaries_and_large_rectangles_are_half_open() {
+        let left = RectPx { x: -1920, y: -200, width: 1920, height: 1080 };
+        let right = RectPx { x: 0, y: -200, width: 2560, height: 1440 };
+        assert!(rect_contains_pt(left, -1, 0));
+        assert!(!rect_contains_pt(left, 0, 0));
+        assert!(rect_contains_pt(right, 0, 0));
+        assert_eq!(rect_intersect(left, right), None);
+        let wide = RectPx { x: i32::MIN, y: 0, width: u32::MAX, height: 1 };
+        assert!(rect_contains_pt(wide, i32::MAX - 1, 0));
+        assert!(!rect_contains_pt(wide, i32::MAX, 0));
+        assert_eq!(rect_intersect(wide, right), Some(RectPx { x: 0, y: 0, width: 2560, height: 1 }));
+        assert!(!rects_nearly_equal(wide, right));
     }
     #[test]
     fn presentation_timeout_only_targets_unpresented_matching_session() {

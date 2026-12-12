@@ -4,11 +4,14 @@ import { listen } from "@tauri-apps/api/event";
 import { api, type Config } from "./api";
 import { useFonts, useTheme, XIcon } from "./ui";
 import { AnnotationEditor, type AnnotationEditorHandle } from "./screenshot/AnnotationEditor";
+import type { Annotation } from "./screenshot/annotation";
 import PinText, { type PinTextCache } from "./screenshot/PinText";
 import "./PinWindow.css";
 
 type Mode = "pin" | "ocr" | "translate";
 type Geometry = { x: number; y: number; width: number; height: number };
+type PinCapacity = { active_count: number; active_count_limit: number; active_bytes: number; active_bytes_limit: number };
+type BulkCloseResult = { closed: number; locked: number; failed: number };
 type PinView = {
   rotation: number;
   flip_x: boolean;
@@ -39,6 +42,21 @@ type Init = {
 };
 
 const PANEL_PREF_KEY = "pipe.pinTextPanelOpen";
+const APPEARANCE_KEY = "pipe.pinAppearance";
+
+type Appearance = { border: boolean; shadow: boolean; zoomStep: number };
+function loadAppearance(): Appearance {
+  try {
+    const value = JSON.parse(localStorage.getItem(APPEARANCE_KEY) || "{}");
+    return {
+      border: value.border !== false,
+      shadow: value.shadow !== false,
+      zoomStep: [1.05, 1.1, 1.2].includes(value.zoomStep) ? value.zoomStep : 1.1,
+    };
+  } catch {
+    return { border: true, shadow: true, zoomStep: 1.1 };
+  }
+}
 
 function loadPanelPref(): boolean {
   try {
@@ -96,6 +114,10 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   const [geometry, setGeometry] = useState<Geometry>({ x: 0, y: 0, width: 1, height: 1 });
   const [mode, setMode] = useState<Mode>("pin");
   const [panelOpen, setPanelOpen] = useState<boolean>(loadPanelPref);
+  const [appearance, setAppearance] = useState<Appearance>(loadAppearance);
+  useEffect(() => {
+    try { localStorage.setItem(APPEARANCE_KEY, JSON.stringify(appearance)); } catch {}
+  }, [appearance]);
   const [opacity, setOpacity] = useState(1);
   const [locked, setLocked] = useState(false);
   const [dock, setDock] = useState(false);
@@ -119,6 +141,9 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   const pinGeometry = useRef<Geometry | null>(null);
   const textCacheRef = useRef<PinTextCache | null>(null);
   const imageCanvas = useRef<HTMLCanvasElement | null>(null);
+  const originalImage = useRef<HTMLCanvasElement | null>(null);
+  const annotations = useRef<Annotation[]>([]);
+  const annotationNextStep = useRef<number | null>(null);
   const readyRef = useRef(false);
   const toastTimer = useRef(0);
   const editor = useRef<AnnotationEditorHandle>(null);
@@ -187,6 +212,9 @@ export default function PinWindow({ pinId }: { pinId: string }) {
         nextGeom = await invoke<Geometry>("pin_fit_geometry", want);
         await invoke("pin_set_resizable", { resizable: true }).catch(() => {});
       }
+      originalImage.current = canvas;
+      annotations.current = [];
+      annotationNextStep.current = null;
       setInit(data);
       setImage(canvas);
       setGeometry(nextGeom);
@@ -201,9 +229,9 @@ export default function PinWindow({ pinId }: { pinId: string }) {
       setInvert(data.view.invert);
       previous.current = data.view.previous;
       setCollapsed(data.view.previous !== null);
+      if (data.opacity < 1) await invoke("pin_set_opacity", { opacity: data.opacity });
       await invoke("pin_ready");
       readyRef.current = true;
-      if (data.opacity < 1) await invoke("pin_set_opacity", { opacity: data.opacity });
     })().catch((e) => {
       if (!alive) return;
       if (!readyRef.current) {
@@ -221,9 +249,10 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   useEffect(() => {
     const el = imageCanvas.current;
     if (!el || !image) return;
-    el.width = image.width;
-    el.height = image.height;
-    el.getContext("2d")?.drawImage(image, 0, 0);
+    const frame = editing ? originalImage.current ?? image : image;
+    el.width = frame.width;
+    el.height = frame.height;
+    el.getContext("2d")?.drawImage(frame, 0, 0);
   }, [image, mode, editing]);
 
   useEffect(() => {
@@ -351,6 +380,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
 
   const toggleThrough = useCallback(() => {
     const next = !through;
+    if (next && !window.confirm("开启后此贴图将无法接收鼠标操作。可右键系统托盘图标，选择「关闭全部贴图的鼠标穿透」来恢复。继续吗？")) return;
     invoke("pin_set_click_through", { enabled: next })
       .then(() => {
         setThrough(next);
@@ -366,6 +396,39 @@ export default function PinWindow({ pinId }: { pinId: string }) {
     }
     invoke("pin_close").catch(report);
   }, [locked, notify]);
+
+  const restoreLast = useCallback(async () => {
+    try {
+      await invoke("pin_restore_last");
+    } catch (e) {
+      const message = String(e);
+      if (message.includes("上限")) {
+        setError("贴图数量或内存已达上限。请关闭部分贴图后重试；调整窗口显示尺寸不会减少图片占用的内存。");
+      } else report(e);
+    }
+  }, []);
+
+  const showCapacity = useCallback(async () => {
+    try {
+      const c = await invoke<PinCapacity>("pin_capacity");
+      const mb = (bytes: number) => (bytes / 1048576).toFixed(1);
+      window.alert(`当前贴图：${c.active_count} / ${c.active_count_limit} 个\n图片内存：${mb(c.active_bytes)} / ${mb(c.active_bytes_limit)} MiB\n关闭贴图可释放容量。`);
+    } catch (e) { report(e); }
+  }, []);
+
+  const closeAll = useCallback(async () => {
+    if (!window.confirm("确定关闭全部未锁定的贴图吗？已锁定的贴图会保留。")) return;
+    try {
+      const result = await invoke<BulkCloseResult>("pin_close_all");
+      notify(`已关闭 ${result.closed} 个，保留 ${result.locked} 个锁定贴图${result.failed ? `，${result.failed} 个关闭失败` : ""}`, 3500);
+    } catch (e) { report(e); }
+  }, [notify]);
+
+  const hideAll = useCallback(async () => {
+    if (!window.confirm("隐藏全部贴图后，可从系统托盘恢复。确定隐藏吗？")) return;
+    try { await invoke("pin_set_all_hidden", { hidden: true }); }
+    catch (e) { report(e); }
+  }, []);
 
   const beginEdit = useCallback(async () => {
     setMode("pin");
@@ -395,7 +458,11 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   const finishEdit = useCallback(async () => {
     if (!image || !editor.current) return;
     const rgba = editor.current.exportRgba();
+    const nextAnnotations = editor.current.getAnnotations();
+    const nextStep = editor.current.getNextStep();
     await invoke("pin_update_image", rgba);
+    annotations.current = nextAnnotations;
+    annotationNextStep.current = nextStep;
     const next = document.createElement("canvas");
     next.width = image.width;
     next.height = image.height;
@@ -489,11 +556,12 @@ export default function PinWindow({ pinId }: { pinId: string }) {
         return;
       }
       if (inEditable) return;
+      if (e.target instanceof HTMLElement && e.target.closest("button") && e.key === " ") return;
       if (editing) return;
       const k = e.key.toLowerCase();
       if (e.ctrlKey && k === "3") {
         e.preventDefault();
-        if (!e.repeat) invoke("pin_restore_last").catch(report);
+        if (!e.repeat) void restoreLast();
         return;
       }
       if (e.ctrlKey && !e.shiftKey && k === "c") {
@@ -606,6 +674,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
     copyPin,
     savePin,
     notify,
+    restoreLast,
   ]);
 
   const wheel = (e: React.WheelEvent) => {
@@ -618,14 +687,19 @@ export default function PinWindow({ pinId }: { pinId: string }) {
       }
       return;
     }
-    if (!e.ctrlKey && (e.target as HTMLElement).closest(".pin-note, .pin-toolbar-editing, .pin-menu")) return;
+    if (!e.ctrlKey) {
+      const target = e.target as HTMLElement;
+      if (target.closest(".pin-note, .pin-toolbar-editing, .pin-menu")) return;
+      const toolbar = target.closest(".pin-toolbar");
+      if (toolbar && toolbar.scrollHeight > toolbar.clientHeight) return;
+    }
     e.preventDefault();
     if (e.ctrlKey) {
       const next = Math.max(0.2, Math.min(1, opacity + (e.deltaY < 0 ? 0.05 : -0.05)));
       setOpacity(next);
       invoke("pin_set_opacity", { opacity: next }).catch(report);
     } else if (!locked && !collapsed) {
-      const step = e.altKey ? 1.025 : 1.1;
+      const step = e.altKey ? 1.025 : appearance.zoomStep;
       const factor = e.deltaY < 0 ? step : 1 / step;
       const baseW = init?.width || geometry.width;
       const nextW = Math.max(baseW * 0.25, Math.min(baseW * 4, geometry.width * factor));
@@ -684,7 +758,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
 
   return (
     <div
-      className={`pin-window${through ? " pin-through" : ""}${locked ? " pin-locked" : ""}${dockHidden ? " pin-docked-hidden" : ""}${!image ? " pin-kind-text" : ""}${isTextWorkspace ? " pin-text-mode" : ""}`}
+      className={`pin-window${!appearance.border ? " pin-no-border" : ""}${appearance.shadow ? " pin-shadow" : ""}${through ? " pin-through" : ""}${locked ? " pin-locked" : ""}${dockHidden ? " pin-docked-hidden" : ""}${!image ? " pin-kind-text" : ""}${isTextWorkspace ? " pin-text-mode" : ""}`}
       onWheel={wheel}
       onMouseDown={drag}
       onAuxClick={(e) => {
@@ -745,7 +819,9 @@ export default function PinWindow({ pinId }: { pinId: string }) {
                 {editing && (
                   <AnnotationEditor
                     ref={editor}
-                    frame={image}
+                    frame={originalImage.current ?? image}
+                    initialAnnotations={annotations.current}
+                    initialNextStep={annotationNextStep.current}
                     rect={{ x: 0, y: 0, width: image.width, height: image.height }}
                     toolbarHost={host}
                   />
@@ -854,7 +930,11 @@ export default function PinWindow({ pinId }: { pinId: string }) {
                   : init?.text
                     ? [["送入 Ctrl Ctrl 翻译", () => api.openTranslate(init.text!, true)]]
                     : []),
-                ["恢复上次关闭 (Ctrl+3)", () => invoke("pin_restore_last")],
+                ["恢复上次关闭 (Ctrl+3)", restoreLast],
+                ["贴图容量", showCapacity],
+                ["隐藏全部贴图", hideAll],
+                ["恢复全部隐藏的贴图", () => invoke("pin_set_all_hidden", { hidden: false })],
+                ["关闭全部贴图…", closeAll],
                 [collapsed ? "还原尺寸 (R)" : "缩略图折叠 (R)", () => fold()],
                 [
                   dock ? "关闭贴边自动隐藏" : "开启贴边自动隐藏",
@@ -863,6 +943,9 @@ export default function PinWindow({ pinId }: { pinId: string }) {
                     notify(!dock ? "拖至屏幕左右边缘即可自动隐藏" : "已关闭贴边自动隐藏", 2200);
                   },
                 ],
+                [appearance.border ? "隐藏边框" : "显示边框", () => setAppearance((a) => ({ ...a, border: !a.border }))],
+                [appearance.shadow ? "关闭阴影" : "显示阴影", () => setAppearance((a) => ({ ...a, shadow: !a.shadow }))],
+                [`缩放步长：${Math.round((appearance.zoomStep - 1) * 100)}%`, () => setAppearance((a) => ({ ...a, zoomStep: a.zoomStep === 1.05 ? 1.1 : a.zoomStep === 1.1 ? 1.2 : 1.05 }))],
                 [through ? "退出鼠标穿透" : "鼠标穿透 (Ctrl+T)", toggleThrough],
                 [
                   locked ? "解锁贴图 (L)" : "锁定贴图 (L)",

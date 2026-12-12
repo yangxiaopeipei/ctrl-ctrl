@@ -18,6 +18,7 @@ interface GifPreviewMeta {
 }
 
 interface GifEncodeProgress {
+  id: number;
   done: number;
   total: number;
 }
@@ -25,7 +26,10 @@ interface GifEncodeProgress {
 interface GifExportResult {
   path: string;
   size_bytes: number;
+  clipboard_error: string | null;
 }
+
+const FRAME_CACHE_BYTES = 32 * 1024 * 1024;
 
 function fmtSec(ms: number): string {
   const tenths = Math.max(0, Math.round(ms / 100));
@@ -36,7 +40,7 @@ function fmtSec(ms: number): string {
 }
 
 function scaledDelayMs(rawCs: number, speedMul: number): number {
-  return Math.max(2, Math.min(500, Math.round(rawCs / speedMul))) * 10;
+  return Math.max(2, Math.round(rawCs / speedMul)) * 10;
 }
 
 export default function GifPreview() {
@@ -44,15 +48,19 @@ export default function GifPreview() {
   const [meta, setMeta] = useState<GifPreviewMeta | null>(null);
   const [loadState, setLoadState] = useState<"loading" | "ready" | "empty" | "error">("loading");
   const [frameIdx, setFrameIdx] = useState(0);
+  const [drawnFrame, setDrawnFrame] = useState<number | null>(null);
   const [playing, setPlaying] = useState(true);
   const [startFrame, setStartFrame] = useState(0);
   const [endFrame, setEndFrame] = useState(0);
-  const [maxDim, setMaxDim] = useState<number>(0);
+  const [outputWidth, setOutputWidth] = useState<number>(0);
+  const [loopCount, setLoopCount] = useState<number>(0);
+  const defaultsLoaded = useRef(false);
   const [speedMul, setSpeedMul] = useState<number>(1);
   const [quality, setQuality] = useState<"high" | "medium" | "small">("medium");
   const [exportAction, setExportAction] = useState<"save" | "save_as" | null>(null);
   const [progress, setProgress] = useState<GifEncodeProgress | null>(null);
   const [exported, setExported] = useState<GifExportResult | null>(null);
+  const [estimateBase, setEstimateBase] = useState<{ bytes: number; pixels: number; frames: number; quality: string } | null>(null);
   const [error, setError] = useState("");
   const [tip, setTip] = useState("");
   const exporting = exportAction !== null;
@@ -63,6 +71,9 @@ export default function GifPreview() {
   const frameCacheRef = useRef<Map<number, ImageData>>(new Map());
   const inflightRef = useRef<Map<number, Promise<ImageData | null>>>(new Map());
   const sessionIdRef = useRef<number>(0);
+  const loadGenerationRef = useRef(0);
+  const loadingMetaRef = useRef(false);
+  const pendingCloseRef = useRef<number | null>(null);
   const tipTimerRef = useRef(0);
 
   useTheme(config?.theme, false);
@@ -75,14 +86,30 @@ export default function GifPreview() {
   }, []);
 
   const loadMeta = useCallback(() => {
+    const generation = ++loadGenerationRef.current;
+    sessionIdRef.current = 0;
+    loadingMetaRef.current = true;
+    pendingCloseRef.current = null;
     frameCacheRef.current.clear();
     inflightRef.current.clear();
+    setMeta(null);
+    setDrawnFrame(null);
+    setPlaying(false);
+    setExportAction(null);
     setLoadState("loading");
     setExported(null);
+    setEstimateBase(null);
     setError("");
     setProgress(null);
     invoke<GifPreviewMeta | null>("gif_preview_get_meta")
       .then((m) => {
+        if (loadGenerationRef.current !== generation) return;
+        loadingMetaRef.current = false;
+        if (pendingCloseRef.current === generation) {
+          pendingCloseRef.current = null;
+          void invoke("gif_preview_close", { id: m?.id ?? null });
+          return;
+        }
         if (!m) {
           sessionIdRef.current = 0;
           setMeta(null);
@@ -90,7 +117,14 @@ export default function GifPreview() {
           setError("GIF 预览数据已失效或已被关闭");
           return;
         }
-        sessionIdRef.current = m.id;
+        if (Number.isSafeInteger(m.id) && m.id > 0) sessionIdRef.current = m.id;
+        if (![m.id, m.width, m.height, m.preview_width, m.preview_height, m.frame_count].every(Number.isSafeInteger)
+          || m.id <= 0 || m.width <= 0 || m.height <= 0 || m.preview_width <= 0 || m.preview_height <= 0
+          || m.frame_count <= 0 || !Array.isArray(m.delays_cs) || m.delays_cs.length !== m.frame_count
+          || !m.delays_cs.every((delay) => Number.isFinite(delay) && delay >= 0)
+          || !Number.isFinite(m.fps) || m.fps <= 0 || !Number.isFinite(m.total_ms) || m.total_ms < 0) {
+          throw new Error("GIF 预览数据无效");
+        }
         setMeta(m);
         setFrameIdx(0);
         setStartFrame(0);
@@ -98,51 +132,94 @@ export default function GifPreview() {
         setPlaying(true);
         setLoadState("ready");
       })
-      .catch((e) => {
+      .catch(async (e) => {
+        if (loadGenerationRef.current !== generation) return;
+        if (!sessionIdRef.current) {
+          loadingMetaRef.current = true;
+          const current = await invoke<number | null>("preview_session_id").catch(() => null);
+          if (loadGenerationRef.current !== generation) return;
+          sessionIdRef.current = current ?? 0;
+        }
+        loadingMetaRef.current = false;
+        if (pendingCloseRef.current === generation) {
+          pendingCloseRef.current = null;
+          void invoke("gif_preview_close", { id: sessionIdRef.current || null });
+          return;
+        }
         setLoadState("error");
         setError(errText(e));
       });
   }, []);
 
+  const closeWin = useCallback(() => {
+    if (loadingMetaRef.current) pendingCloseRef.current = loadGenerationRef.current;
+    else void invoke("gif_preview_close", { id: sessionIdRef.current || null });
+  }, []);
+
   useEffect(() => {
-    const loadCfg = () => api.getConfig().then(setConfig).catch(() => {});
+    const loadCfg = () => api.getConfig().then((cfg) => {
+      setConfig(cfg);
+      if (!defaultsLoaded.current) {
+        defaultsLoaded.current = true;
+        setOutputWidth(cfg.gif_output_width);
+        setLoopCount(cfg.gif_loop_count);
+      }
+    }).catch(() => {});
     loadCfg();
     loadMeta();
     const unReady = listen("gif-preview-ready", loadMeta);
     const unProg = listen<GifEncodeProgress>("gif-encode-progress", ({ payload }) => {
-      setProgress(payload);
+      if (payload.id === sessionIdRef.current) setProgress(payload);
     });
+    const unClose = listen("gif-preview-close-requested", closeWin);
     const unCfg = listen("config-changed", loadCfg);
     return () => {
+      ++loadGenerationRef.current;
+      sessionIdRef.current = 0;
+      frameCacheRef.current.clear();
+      inflightRef.current.clear();
       clearTimeout(tipTimerRef.current);
       unReady.then((f) => f());
       unProg.then((f) => f());
+      unClose.then((f) => f());
       unCfg.then((f) => f());
     };
-  }, [loadMeta]);
+  }, [loadMeta, closeWin]);
 
   const fetchFrame = useCallback(
     (idx: number): Promise<ImageData | null> => {
-      if (!meta || idx < 0 || idx >= meta.frame_count) return Promise.resolve(null);
+      if (!meta || sessionIdRef.current !== meta.id || idx < 0 || idx >= meta.frame_count) return Promise.resolve(null);
       const cached = frameCacheRef.current.get(idx);
-      if (cached) return Promise.resolve(cached);
+      if (cached) {
+        frameCacheRef.current.delete(idx);
+        frameCacheRef.current.set(idx, cached);
+        return Promise.resolve(cached);
+      }
       const pending = inflightRef.current.get(idx);
       if (pending) return pending;
       const pw = meta.preview_width;
       const ph = meta.preview_height;
       const reqSessionId = meta.id;
-      const p = invoke<ArrayBuffer>("gif_preview_get_frame", { index: idx })
+      const generation = loadGenerationRef.current;
+      const p = invoke<ArrayBuffer>("gif_preview_get_frame", { id: reqSessionId, index: idx })
         .then((buf) => {
-          if (sessionIdRef.current !== reqSessionId) return null;
+          if (loadGenerationRef.current !== generation || sessionIdRef.current !== reqSessionId) return null;
           const bytes = new Uint8ClampedArray(buf);
           if (bytes.length !== pw * ph * 4) return null;
           const img = new ImageData(bytes, pw, ph);
-          frameCacheRef.current.set(idx, img);
+          const cache = frameCacheRef.current;
+          cache.set(idx, img);
+          const maxFrames = Math.floor(FRAME_CACHE_BYTES / bytes.byteLength);
+          while (cache.size > maxFrames) {
+            const oldest = cache.keys().next().value;
+            if (oldest === undefined) break;
+            cache.delete(oldest);
+          }
           return img;
         })
         .catch(() => null)
         .finally(() => {
-          if (sessionIdRef.current === reqSessionId) {
+          if (inflightRef.current.get(idx) === p) {
             inflightRef.current.delete(idx);
           }
         });
@@ -156,14 +233,28 @@ export default function GifPreview() {
   useEffect(() => {
     if (!meta) return;
     let alive = true;
+    const generation = loadGenerationRef.current;
     const canvas = canvasRef.current;
     if (canvas && (canvas.width !== meta.preview_width || canvas.height !== meta.preview_height)) {
       canvas.width = meta.preview_width;
       canvas.height = meta.preview_height;
     }
     void fetchFrame(frameIdx).then((img) => {
-      if (!alive || !img || !canvasRef.current) return;
-      canvasRef.current.getContext("2d")?.putImageData(img, 0, 0);
+      if (!alive || loadGenerationRef.current !== generation) return;
+      const context = canvasRef.current?.getContext("2d");
+      if (!img || !context) {
+        ++loadGenerationRef.current;
+        frameCacheRef.current.clear();
+        inflightRef.current.clear();
+        setPlaying(false);
+        setDrawnFrame(null);
+        setMeta(null);
+        setLoadState("error");
+        setError("加载 GIF 帧失败，请重新加载");
+        return;
+      }
+      context.putImageData(img, 0, 0);
+      setDrawnFrame(frameIdx);
     });
     const next1 = frameIdx + 1 > endFrame ? startFrame : frameIdx + 1;
     const next2 = next1 + 1 > endFrame ? startFrame : next1 + 1;
@@ -176,26 +267,19 @@ export default function GifPreview() {
 
   // Playback timer respecting per-frame delays and exported speed clamping.
   useEffect(() => {
-    if (!meta || !playing || meta.frame_count <= 1 || endFrame <= startFrame) return;
+    if (!meta || !playing || drawnFrame !== frameIdx || meta.frame_count <= 1 || endFrame <= startFrame) return;
     const rawCs = meta.delays_cs[frameIdx] ?? Math.round(100 / Math.max(1, meta.fps));
     const waitMs = scaledDelayMs(rawCs, speedMul);
     const timer = window.setTimeout(() => {
       setFrameIdx((cur) => (cur >= endFrame || cur < startFrame ? startFrame : cur + 1));
     }, waitMs);
     return () => clearTimeout(timer);
-  }, [meta, playing, frameIdx, startFrame, endFrame, speedMul]);
+  }, [meta, playing, frameIdx, drawnFrame, startFrame, endFrame, speedMul]);
 
   useEffect(() => {
     if (frameIdx < startFrame) setFrameIdx(startFrame);
     else if (frameIdx > endFrame) setFrameIdx(endFrame);
   }, [frameIdx, startFrame, endFrame]);
-
-  const closeWin = useCallback(() => {
-    if (exporting) {
-      void invoke("gif_preview_cancel_encode");
-    }
-    void invoke("gif_preview_close");
-  }, [exporting]);
 
   const trimmedMs = useMemo(() => {
     if (!meta) return 0;
@@ -211,25 +295,37 @@ export default function GifPreview() {
   const doExport = useCallback(
     (action: "save" | "save_as") => {
       if (!meta || exporting) return;
+      const generation = loadGenerationRef.current;
       setError("");
       setExported(null);
       setExportAction(action);
-      setProgress({ done: 0, total: trimmedCount });
+      setProgress({ id: meta.id, done: 0, total: trimmedCount });
       invoke<GifExportResult | null>("gif_preview_export", {
-        startFrame,
-        endFrame,
-        maxDim,
-        speedMul,
-        quality,
-        action,
+        id: meta.id,
+        options: {
+          startFrame,
+          endFrame,
+          maxDim: outputWidth > 0 && outputWidth < meta.width
+            ? Math.max(1, Math.round(Math.max(meta.width, meta.height) * outputWidth / meta.width))
+            : 0,
+          speedMul,
+          quality,
+          loopCount,
+          action,
+        },
       })
         .then((res) => {
+          if (generation !== loadGenerationRef.current) return;
           if (res) {
             setExported(res);
-            flashTip("已保存并复制 GIF 文件到剪贴板");
+            const scale = outputWidth > 0 && outputWidth < meta.width ? outputWidth / meta.width : 1;
+            setEstimateBase({ bytes: res.size_bytes, pixels: meta.width * meta.height * scale * scale, frames: trimmedCount, quality });
+            if (res.clipboard_error) setError(`文件已保存，但复制文件失败：${res.clipboard_error}`);
+            else flashTip("已保存并复制 GIF 文件到剪贴板");
           }
         })
         .catch((e) => {
+          if (generation !== loadGenerationRef.current) return;
           const msg = errText(e);
           if (msg.includes("已取消导出")) {
             flashTip("已取消编码");
@@ -238,11 +334,12 @@ export default function GifPreview() {
           }
         })
         .finally(() => {
+          if (generation !== loadGenerationRef.current) return;
           setExportAction(null);
           setProgress(null);
         });
     },
-    [meta, exporting, trimmedCount, startFrame, endFrame, maxDim, speedMul, quality, flashTip],
+    [meta, exporting, trimmedCount, startFrame, endFrame, outputWidth, loopCount, speedMul, quality, flashTip],
   );
 
   useEffect(() => {
@@ -250,6 +347,7 @@ export default function GifPreview() {
       if (e.target instanceof HTMLElement && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) {
         if (e.key !== "Escape") return;
       }
+      if (e.target instanceof Element && e.target.closest("button") && (e.key === "Enter" || e.key === " ")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         closeWin();
@@ -329,13 +427,20 @@ export default function GifPreview() {
   };
 
   const rerecord = () => {
-    if (exporting) return;
-    void invoke("gif_preview_rerecord").catch((e) => setError(errText(e)));
+    if (exporting || !meta) return;
+    const generation = loadGenerationRef.current;
+    void invoke("gif_preview_rerecord", { id: meta.id }).catch((e) => {
+      if (generation === loadGenerationRef.current) setError(errText(e));
+    });
   };
 
   const fileName = exported?.path.split(/[\\/]/).pop() ?? "";
   const isTrimmed = Boolean(meta && (startFrame > 0 || endFrame < meta.frame_count - 1));
   const pct = (i: number) => (maxIdx > 0 ? (i / maxIdx) * 100 : 0);
+  const estimateScale = meta && outputWidth > 0 && outputWidth < meta.width ? outputWidth / meta.width : 1;
+  const estimatedBytes = meta && estimateBase && estimateBase.quality === quality
+    ? Math.round(estimateBase.bytes * (meta.width * meta.height * estimateScale ** 2 / estimateBase.pixels) * (trimmedCount / estimateBase.frames))
+    : null;
 
   return (
     <div className="gp-root">
@@ -364,6 +469,7 @@ export default function GifPreview() {
           <canvas
             ref={canvasRef}
             className="gp-canvas"
+            style={{ visibility: drawnFrame === frameIdx ? "visible" : "hidden" }}
             onClick={() => setPlaying((p) => !p)}
             title={playing ? "点击暂停 (Space)" : "点击播放 (Space)"}
           />
@@ -459,7 +565,7 @@ export default function GifPreview() {
             </div>
 
             <span className="gp-frame-num tabular">
-              {frameIdx + 1} / {meta.frame_count}
+              {drawnFrame === frameIdx ? `${frameIdx + 1} / ${meta.frame_count}` : "加载中…"}
             </span>
           </div>
 
@@ -504,19 +610,20 @@ export default function GifPreview() {
           {/* Export Options (Segmented Pills) */}
           <div className="gp-opts-row">
             <div className="gp-opt-group">
-              <span className="gp-label">尺寸</span>
+              <span className="gp-label" title="录制最长边最多 1280 px，导出只缩小不放大">宽度（0 为录制尺寸）</span>
+              <input type="number" min={0} max={1280} value={outputWidth} disabled={exporting} onChange={(e) => setOutputWidth(Math.max(0, Math.min(1280, Math.floor(Number(e.target.value) || 0))))} />
               <div className="gp-seg">
                 {([
-                  [0, "原尺寸"],
-                  [720, "720p"],
-                  [480, "480p"],
+                  [0, "录制尺寸"],
+                  [720, "宽 720"],
+                  [480, "宽 480"],
                 ] as const).map(([v, label]) => (
                   <button
                     key={v}
                     type="button"
                     disabled={exporting}
-                    className={maxDim === v ? "active" : undefined}
-                    onClick={() => setMaxDim(v)}
+                    className={outputWidth === v ? "active" : undefined}
+                    onClick={() => setOutputWidth(v)}
                   >
                     {label}
                   </button>
@@ -524,6 +631,10 @@ export default function GifPreview() {
               </div>
             </div>
 
+            <label className="gp-opt-group" title="0 为无限循环；其他数字为重复播放次数">
+              <span className="gp-label">重复次数（0 为无限）</span>
+              <input type="number" min={0} max={65535} value={loopCount} disabled={exporting} onChange={(e) => setLoopCount(Math.max(0, Math.min(65535, Math.floor(Number(e.target.value) || 0))))} />
+            </label>
             <div className="gp-opt-group">
               <span className="gp-label">倍速</span>
               <div className="gp-seg">
@@ -563,6 +674,10 @@ export default function GifPreview() {
             </div>
           </div>
 
+          <div className="gp-estimate" title="按本次录制上次导出的大小、帧数和尺寸粗略推算；画面变化和压缩效果会影响实际大小">
+            {estimatedBytes !== null ? `预计大小约 ${formatBytes(estimatedBytes)}（基于上次导出，仅供参考）` : "导出一次后可按当前画质粗略估算大小"}
+          </div>
+
           {/* Progress or Result Feedback */}
           {exporting && progress && (
             <div className="gp-progress-bar">
@@ -578,7 +693,7 @@ export default function GifPreview() {
                   : `编码中 ${progress.done} / ${progress.total} 帧`}
               </span>
               {!(exportAction === "save_as" && progress.done >= progress.total) && (
-                <button type="button" onClick={() => void invoke("gif_preview_cancel_encode")}>
+                <button type="button" onClick={() => void invoke("gif_preview_cancel_encode", { id: meta?.id })}>
                   取消编码
                 </button>
               )}
@@ -588,7 +703,7 @@ export default function GifPreview() {
           {exported && !exporting && (
             <div className="gp-success-bar">
               <span className="gp-success-text" title={exported.path}>
-                ✓ {fileName} ({formatBytes(exported.size_bytes)}) · 已复制文件到剪贴板
+                ✓ {fileName} ({formatBytes(exported.size_bytes)}) · {exported.clipboard_error ? "复制文件失败" : "已复制文件到剪贴板"}
               </span>
               <div className="gp-success-acts">
                 <button type="button" onClick={() => api.revealPath(exported.path).catch((e) => setError(errText(e)))}>
@@ -624,7 +739,7 @@ export default function GifPreview() {
 
           {/* Footer Export Buttons */}
           <footer className="gp-footer">
-            <span className="gp-tip">{tip || "保存后自动复制文件到剪贴板，可直接粘贴到聊天或文档"}</span>
+            <span className="gp-tip">{tip || "录制时最长边已限制为 1280 px；保存后复制 GIF 文件（非静态图片）"}</span>
             <div className="gp-foot-btns">
               <button type="button" disabled={exporting} onClick={() => doExport("save_as")}>
                 另存为…
@@ -638,7 +753,7 @@ export default function GifPreview() {
               >
                 {exporting ? "编码中…" : "保存并复制"}
               </button>
-              <button type="button" onClick={closeWin}>
+              <button type="button" className={exported ? undefined : "danger"} onClick={closeWin}>
                 {exported ? "完成关闭" : "丢弃"}
               </button>
             </div>

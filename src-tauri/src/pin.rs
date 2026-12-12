@@ -6,7 +6,7 @@ use std::{
     io::BufReader,
     sync::{
         atomic::{AtomicU64, Ordering},
-        LazyLock,
+        Arc, LazyLock,
     },
 };
 use tauri::{
@@ -20,6 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SIDE: u32 = 8192;
+const ACTIVE_COUNT: usize = 20;
+const ACTIVE_BYTES: usize = 256 * 1024 * 1024;
 const HISTORY_BYTES: usize = 128 * 1024 * 1024;
 const HISTORY_COUNT: usize = 10;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -47,7 +49,7 @@ impl PinMode {
 #[derive(Clone)]
 enum Content {
     Image {
-        rgba: Vec<u8>,
+        rgba: Arc<Vec<u8>>,
         width: u32,
         height: u32,
     },
@@ -159,19 +161,20 @@ fn fit_initial_pin_rect(app: &AppHandle, raw_w: u32, raw_h: u32) -> (i32, i32, u
 }
 fn create(app: &AppHandle, item: PinItem) -> Result<String, String> {
     let id = format!("pin-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    let (x, y, width, height) = (item.x, item.y, item.width, item.height);
     {
         let mut pins = PINS.lock();
-        if pins.len() >= 20
+        if pins.len() >= ACTIVE_COUNT
             || pins
                 .values()
                 .map(PinItem::bytes)
                 .sum::<usize>()
                 .saturating_add(item.bytes())
-                > 256 * 1024 * 1024
+                > ACTIVE_BYTES
         {
             return Err("贴图数量或内存已达上限".into());
         }
-        pins.insert(id.clone(), item.clone());
+        pins.insert(id.clone(), item);
     }
     let result = WebviewWindowBuilder::new(app, &id, WebviewUrl::App("index.html".into()))
         .title("Ctrl Ctrl Pin")
@@ -180,7 +183,7 @@ fn create(app: &AppHandle, item: PinItem) -> Result<String, String> {
         .skip_taskbar(true)
         .resizable(false)
         .visible(false)
-        .inner_size(item.width as f64, item.height as f64)
+        .inner_size(width as f64, height as f64)
         .build();
     let window = match result {
         Ok(w) => w,
@@ -211,29 +214,49 @@ fn create(app: &AppHandle, item: PinItem) -> Result<String, String> {
         tauri::WindowEvent::Destroyed => archive(&event_id),
         _ => {}
     });
-    let _ = window.set_position(PhysicalPosition::new(item.x, item.y));
-    let _ = window.set_size(PhysicalSize::new(item.width, item.height));
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+    let _ = window.set_size(PhysicalSize::new(width, height));
     Ok(id)
 }
+fn pin_max_dimension(w: u32, h: u32) -> u32 {
+    // fit_dims rounds the short side, so reserve one row/column of rounding slack.
+    let ratio = w.min(h) as f64 / w.max(h) as f64;
+    let pixels = (MAX_BYTES / 4) as f64;
+    let mut side = ((pixels / ratio).sqrt() as u32).min(MAX_SIDE);
+    while side as f64 * (side as f64 * ratio).round() > pixels { side -= 1; }
+    side
+}
+
 fn create_image_pin_sized(
     app: &AppHandle,
     rgba: Vec<u8>,
     image_w: u32,
     image_h: u32,
-    x: i32,
-    y: i32,
-    win_w: u32,
-    win_h: u32,
+    geometry: PinGeometry,
     mode: PinMode,
 ) -> Result<String, String> {
+    let PinGeometry { x, y, width: win_w, height: win_h } = geometry;
     if !valid_image(image_w, image_h, rgba.len()) {
-        return Err("图片尺寸超出限制或像素数据无效".into());
+        if image_w == 0 || image_h == 0 || (image_w as usize).checked_mul(image_h as usize)
+            .and_then(|n| n.checked_mul(4)) != Some(rgba.len()) || !matches!(mode, PinMode::Pin) {
+            return Err("图片尺寸超出限制或像素数据无效".into());
+        }
+        use windows::{core::{w, HSTRING}, Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_YESNO, MB_DEFBUTTON2, MB_ICONQUESTION, MB_TOPMOST}};
+        let limit = pin_max_dimension(image_w, image_h);
+        let message = HSTRING::from(format!("图片为 {image_w}×{image_h}，超过贴图上限。是否将副本的最长边缩小至 {limit} 像素后贴图？原图不会改变。"));
+        let answer = unsafe { MessageBoxW(None, &message, w!("Ctrl Ctrl 缩小贴图"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_TOPMOST) };
+        if answer != IDYES { return Err("已取消缩小贴图".into()); }
+        let (scaled, w, h) = crate::capture_live::resize_pixels(&rgba, image_w, image_h, limit, true);
+        if !valid_image(w, h, scaled.len()) { return Err("缩放后的图片仍超出限制".into()); }
+        let (x, y, win_w, win_h) = fit_initial_pin_rect(app, w, h);
+        return create_image_pin_sized(app, scaled, w, h, PinGeometry { x, y, width: win_w, height: win_h }, mode);
     }
+    let defaults = crate::config::get();
     create(
         app,
         PinItem {
             content: Content::Image {
-                rgba,
+                rgba: Arc::new(rgba),
                 width: image_w,
                 height: image_h,
             },
@@ -242,10 +265,10 @@ fn create_image_pin_sized(
             y,
             width: win_w.max(1),
             height: win_h.max(1),
-            opacity: 1.0,
+            opacity: (defaults.pin_default_opacity as f64 / 100.0).clamp(0.2, 1.0),
             click_through: false,
-            locked: false,
-            dock: false,
+            locked: defaults.pin_default_locked,
+            dock: defaults.pin_default_dock,
             view: PinView::default(),
             dock_generation: 0,
         },
@@ -260,9 +283,9 @@ pub fn create_image_pin(
     y: i32,
     mode: PinMode,
 ) -> Result<String, String> {
-    create_image_pin_sized(app, rgba, width, height, x, y, width, height, mode)
+    create_image_pin_sized(app, rgba, width, height, PinGeometry { x, y, width, height }, mode)
 }
-pub fn image_rgba(id: &str) -> Result<(Vec<u8>, u32, u32), String> {
+pub fn image_rgba(id: &str) -> Result<(Arc<Vec<u8>>, u32, u32), String> {
     let pins = PINS.lock();
     match &pins.get(id).ok_or("贴图不存在")?.content {
         Content::Image {
@@ -278,6 +301,7 @@ fn make_text(app: &AppHandle, text: String) -> Result<String, String> {
         return Err("剪贴板文本为空或过大".into());
     }
     let (x, y, width, height) = fit_initial_pin_rect(app, 320, 220);
+    let defaults = crate::config::get();
     create(
         app,
         PinItem {
@@ -287,10 +311,10 @@ fn make_text(app: &AppHandle, text: String) -> Result<String, String> {
             y,
             width,
             height,
-            opacity: 1.0,
+            opacity: (defaults.pin_default_opacity as f64 / 100.0).clamp(0.2, 1.0),
             click_through: false,
-            locked: false,
-            dock: false,
+            locked: defaults.pin_default_locked,
+            dock: defaults.pin_default_dock,
             view: PinView::default(),
             dock_generation: 0,
         },
@@ -309,10 +333,7 @@ pub fn pin_from_clipboard(app: AppHandle) -> Result<String, String> {
             image.bytes.into_owned(),
             w,
             h,
-            x,
-            y,
-            win_w,
-            win_h,
+            PinGeometry { x, y, width: win_w, height: win_h },
             PinMode::Pin,
         );
     }
@@ -335,17 +356,25 @@ fn decode_png(path: &str) -> Result<(Vec<u8>, u32, u32), String> {
         .checked_mul(h as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or("图片过大")?;
-    if !valid_image(w, h, len) || reader.output_buffer_size() > MAX_BYTES {
+    let size = reader.output_buffer_size().ok_or("图片过大")?;
+    if !valid_image(w, h, len) || size > MAX_BYTES {
         return Err("图片尺寸超出限制".into());
     }
-    let mut buf = vec![0; reader.output_buffer_size()];
+    let mut buf = vec![0; size];
     let frame = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
-    let src = &buf[..frame.buffer_size()];
+    let frame_len = frame.buffer_size();
+    if frame.color_type == png::ColorType::Rgba {
+        buf.truncate(frame_len);
+        if !valid_image(w, h, buf.len()) {
+            return Err("无效图片".into());
+        }
+        return Ok((buf, w, h));
+    }
+    let src = &buf[..frame_len];
     let mut rgba = Vec::with_capacity(len);
     match frame.color_type {
-        png::ColorType::Rgba => rgba.extend_from_slice(src),
         png::ColorType::Rgb => {
-            for p in src.chunks_exact(3) {
+            for p in src.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
             }
         }
@@ -355,7 +384,7 @@ fn decode_png(path: &str) -> Result<(Vec<u8>, u32, u32), String> {
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for p in src.chunks_exact(2) {
+            for p in src.as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
             }
         }
@@ -373,7 +402,7 @@ pub fn pin_from_clip(app: AppHandle, clip_id: i64, mode: String) -> Result<Strin
     if clip.kind == "image" {
         let (rgba, w, h) = decode_png(&clip.content)?;
         let (x, y, win_w, win_h) = fit_initial_pin_rect(&app, w, h);
-        create_image_pin_sized(&app, rgba, w, h, x, y, win_w, win_h, mode)
+        create_image_pin_sized(&app, rgba, w, h, PinGeometry { x, y, width: win_w, height: win_h }, mode)
     } else if clip.kind == "text" && matches!(mode, PinMode::Pin) {
         make_text(&app, clip.content)
     } else {
@@ -440,7 +469,7 @@ fn monitor_work_area(window: &WebviewWindow) -> (i32, i32, u32, u32, f64) {
 #[tauri::command(async)]
 pub fn pin_get_image(window: WebviewWindow) -> Result<tauri::ipc::Response, String> {
     let id = own(&window)?;
-    Ok(tauri::ipc::Response::new(image_rgba(&id)?.0))
+    Ok(tauri::ipc::Response::new((*image_rgba(&id)?.0).clone()))
 }
 #[tauri::command]
 pub fn pin_ready(window: WebviewWindow) -> Result<(), String> {
@@ -477,7 +506,7 @@ pub fn pin_update_image(
         return Err("无效图片".into());
     }
     pins.get_mut(&id).ok_or("贴图不存在")?.content = Content::Image {
-        rgba: rgba.clone(),
+        rgba: Arc::new(rgba.clone()),
         width,
         height,
     };
@@ -682,22 +711,21 @@ pub fn pin_snap(window: WebviewWindow) -> Result<(i32, i32), String> {
 #[tauri::command(async)]
 pub fn pin_copy(window: WebviewWindow) -> Result<(), String> {
     let id = own(&window)?;
-    let pins = PINS.lock();
-    let p = pins.get(&id).ok_or("贴图不存在")?;
+    let content = PINS.lock().get(&id).ok_or("贴图不存在")?.content.clone();
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    match &p.content {
+    match content {
         Content::Image {
             rgba,
             width,
             height,
         } => cb
             .set_image(arboard::ImageData {
-                width: *width as usize,
-                height: *height as usize,
-                bytes: std::borrow::Cow::Borrowed(rgba),
+                width: width as usize,
+                height: height as usize,
+                bytes: std::borrow::Cow::Borrowed(&rgba),
             })
             .map_err(|e| e.to_string()),
-        Content::Text(s) => cb.set_text(s.clone()).map_err(|e| e.to_string()),
+        Content::Text(s) => cb.set_text(s).map_err(|e| e.to_string()),
     }
 }
 struct PinTopmostGuard(WebviewWindow);
@@ -783,17 +811,102 @@ pub fn pin_set_docked(window: WebviewWindow, hidden: bool) -> Result<(), String>
     });
     Ok(())
 }
+fn trim_history(history: &mut VecDeque<PinItem>) {
+    while history.len() > HISTORY_COUNT
+        || history.iter().map(PinItem::bytes).sum::<usize>() > HISTORY_BYTES
+    {
+        history.pop_front();
+    }
+}
+
 fn archive(id: &str) {
     if let Some(mut item) = PINS.lock().remove(id) {
         item.click_through = false;
         let mut history = HISTORY.lock();
         history.push_back(item);
-        while history.len() > HISTORY_COUNT
-            || history.iter().map(PinItem::bytes).sum::<usize>() > HISTORY_BYTES
-        {
-            history.pop_front();
+        trim_history(&mut history);
+    }
+}
+
+#[derive(Serialize)]
+pub struct PinCapacity {
+    active_count: usize,
+    active_bytes: usize,
+    active_count_limit: usize,
+    active_bytes_limit: usize,
+    history_count: usize,
+    history_bytes: usize,
+    history_count_limit: usize,
+    history_bytes_limit: usize,
+}
+
+#[tauri::command]
+pub fn pin_capacity() -> PinCapacity {
+    let pins = PINS.lock();
+    let history = HISTORY.lock();
+    PinCapacity {
+        active_count: pins.len(),
+        active_bytes: pins.values().map(PinItem::bytes).sum(),
+        active_count_limit: ACTIVE_COUNT,
+        active_bytes_limit: ACTIVE_BYTES,
+        history_count: history.len(),
+        history_bytes: history.iter().map(PinItem::bytes).sum(),
+        history_count_limit: HISTORY_COUNT,
+        history_bytes_limit: HISTORY_BYTES,
+    }
+}
+
+#[derive(Serialize)]
+pub struct PinBulkCloseResult {
+    closed: usize,
+    locked: usize,
+    failed: usize,
+}
+
+#[tauri::command]
+pub fn pin_set_all_hidden(app: AppHandle, hidden: bool) -> Result<(), String> {
+    let ids: Vec<String> = PINS.lock().keys().cloned().collect();
+    let mut errors = Vec::new();
+    for id in ids {
+        if let Some(window) = app.get_webview_window(&id) {
+            let result = if hidden { window.hide() } else { window.show() };
+            if let Err(error) = result {
+                errors.push(format!("{id}: {error}"));
+            }
         }
     }
+    if !hidden {
+        if let Err(error) = disable_all_click_through(&app) {
+            errors.push(error);
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
+
+#[tauri::command]
+pub fn pin_close_all(app: AppHandle) -> PinBulkCloseResult {
+    let ids: Vec<String> = PINS.lock().keys().cloned().collect();
+    let mut result = PinBulkCloseResult {
+        closed: 0,
+        locked: 0,
+        failed: 0,
+    };
+    for id in ids {
+        let Some(window) = app.get_webview_window(&id) else {
+            result.failed += 1;
+            continue;
+        };
+        let locked = PINS.lock().get(&id).map(|item| item.locked);
+        match locked {
+            Some(true) => result.locked += 1,
+            Some(false) => match pin_close(window) {
+                Ok(()) => result.closed += 1,
+                Err(_) => result.failed += 1,
+            },
+            None => {}
+        }
+    }
+    result
 }
 #[tauri::command]
 pub fn pin_close(window: WebviewWindow) -> Result<(), String> {
@@ -817,14 +930,74 @@ pub fn pin_abort_init(window: WebviewWindow, reason: String) -> Result<(), Strin
     }
     Ok(())
 }
+fn reinsert_history(history: &mut VecDeque<PinItem>, index: usize, item: PinItem) {
+    history.insert(index.min(history.len()), item);
+    trim_history(history);
+}
+
 #[tauri::command(async)]
 pub fn pin_restore_last(app: AppHandle) -> Result<String, String> {
-    let item = HISTORY.lock().pop_back().ok_or("没有可恢复的贴图")?;
+    let (item, index) = {
+        let mut history = HISTORY.lock();
+        let item = history.pop_back().ok_or("没有可恢复的贴图")?;
+        (item, history.len())
+    };
     match create(&app, item.clone()) {
         Ok(id) => Ok(id),
         Err(e) => {
-            HISTORY.lock().push_back(item);
+            reinsert_history(&mut HISTORY.lock(), index, item);
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_pin_fits_side_and_memory_limits() {
+        for (w, h) in [(20000, 100), (1053, 20000), (9000, 9000), (5800, 4017), (1, 20000)] {
+            let side = pin_max_dimension(w, h);
+            let ratio = side as f64 / w.max(h) as f64;
+            let width = (w as f64 * ratio).round().max(1.0) as u32;
+            let height = (h as f64 * ratio).round().max(1.0) as u32;
+            assert!(valid_image(width, height, width as usize * height as usize * 4));
+        }
+    }
+
+    fn text_item(text: &str) -> PinItem {
+        PinItem {
+            content: Content::Text(text.into()),
+            mode: PinMode::Pin,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            opacity: 1.0,
+            click_through: false,
+            locked: false,
+            dock: false,
+            view: PinView::default(),
+            dock_generation: 0,
+        }
+    }
+
+    #[test]
+    fn failed_restore_preserves_newer_history_and_capacity() {
+        let mut history: VecDeque<_> = (0..HISTORY_COUNT)
+            .map(|n| text_item(&n.to_string()))
+            .collect();
+        let restored = history.pop_back().unwrap();
+        let index = history.len();
+        history.push_back(text_item("new"));
+        reinsert_history(&mut history, index, restored);
+        assert_eq!(history.len(), HISTORY_COUNT);
+        let texts: Vec<_> = history.iter().map(|item| match &item.content {
+            Content::Text(text) => text.as_str(),
+            _ => unreachable!(),
+        }).collect();
+        assert_eq!(texts.first(), Some(&"1"));
+        assert_eq!(&texts[texts.len() - 2..], &["9", "new"]);
     }
 }

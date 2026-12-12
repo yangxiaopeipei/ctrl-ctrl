@@ -11,6 +11,16 @@ export function within(rect: Rect, bounds: Rect): Rect {
   const height = clamp(Math.round(rect.height), 1, bounds.height);
   return { x: clamp(Math.round(rect.x), bounds.x, bounds.x + bounds.width - width), y: clamp(Math.round(rect.y), bounds.y, bounds.y + bounds.height - height), width, height };
 }
+// Keep the opposite corner fixed when a locked selection is resized.
+export function fitRatio(rect: Rect, ratio: number, handle: string, bounds: Rect): Rect {
+  const west = handle.includes('w'), north = handle.includes('n');
+  const x = west ? rect.x + rect.width : rect.x, y = north ? rect.y + rect.height : rect.y;
+  const maxWidth = west ? x - bounds.x : bounds.x + bounds.width - x;
+  const maxHeight = north ? y - bounds.y : bounds.y + bounds.height - y;
+  const requested = handle === 'n' || handle === 's' ? rect.height * ratio : rect.width;
+  const width = Math.min(requested, maxWidth, maxHeight * ratio), height = width / ratio;
+  return within({ x: west ? x - width : x, y: north ? y - height : y, width, height }, bounds);
+}
 export function intersect(rect: Rect, bounds: Rect): Rect | null {
   const left = Math.max(Math.round(rect.x), bounds.x);
   const top = Math.max(Math.round(rect.y), bounds.y);

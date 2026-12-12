@@ -1,0 +1,57 @@
+.ann-properties {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 5px 2px 1px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border-top: 1px solid var(--border);
+  color: var(--fg-2);
+  font-size: var(--text-caption, 12px);
+  scrollbar-width: thin;
+}
+.ann-format-row, .ann-prop-footer { display: contents; }
+.ann-samples, .floating-properties [data-field='arrowStyle'], .floating-properties [data-field='stepShape'] { display: none; }
+.floating-properties .ann-samples { display: flex; flex: 1 0 100%; gap: 4px; flex-wrap: wrap; }
+.ann-samples button { display: grid; place-items: center; width: 40px; height: 30px; padding: 0; }
+.ann-samples button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.ann-sample-step { display: grid; place-items: center; width: 19px; height: 19px; font-weight: 600; background: var(--fg); color: var(--surface); }
+.ann-sample-step.is-circle, .ann-sample-step.is-hollow { border-radius: 50%; }
+.ann-sample-step.is-rounded { border-radius: 5px; }
+.ann-sample-step.is-hollow, .ann-sample-step.is-plain { background: transparent; color: inherit; }
+.ann-sample-step.is-hollow { border: 1.5px solid currentColor; }
+.ann-prop-field, .ann-prop-toggle {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.ann-properties input, .ann-properties select, .ann-properties button {
+  box-sizing: border-box;
+  min-height: 25px;
+  padding: 2px 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control, 5px);
+  background: var(--surface);
+  color: var(--fg);
+  font: inherit;
+  transition: background-color var(--motion-fast, 120ms ease), border-color var(--motion-fast, 120ms ease), color var(--motion-fast, 120ms ease);
+}
+.ann-properties input[type='number'] { width: 59px; }
+.ann-properties input[type='color'] { width: 27px; padding: 2px; cursor: pointer; }
+.ann-properties input[type='checkbox'] { min-height: 0; margin: 0; accent-color: var(--accent); }
+.ann-properties .ann-prop-text { width: 90px; }
+.ann-properties button { flex: 0 0 auto; cursor: pointer; white-space: nowrap; }
+.ann-properties button:hover:not(:disabled, [aria-pressed=true], .ann-prop-swatch) { background: var(--surface-3); }
+.ann-properties button:disabled { opacity: .4; cursor: default; }
+.ann-properties :is(button, input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ann-prop-divider { flex: 0 0 1px; height: 18px; background: var(--border-strong); }
+.ann-prop-swatches { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 3px; }
+.ann-properties .ann-prop-swatch { width: 17px; min-height: 17px; height: 17px; padding: 0; border-radius: 50%; border: 1px solid var(--border-strong); }
+.ann-properties .ann-prop-swatch[aria-pressed='true'] { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) {
+  .ann-properties :is(input, select, button) { transition: none; }
+}

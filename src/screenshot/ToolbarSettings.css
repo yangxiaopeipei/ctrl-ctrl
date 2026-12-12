@@ -1,0 +1,23 @@
+.toolbar-settings { display: grid; gap: 12px; padding: 14px; font-size: var(--text-body, inherit); }
+.toolbar-settings .toolbar-settings__list { max-height: 310px; overflow: auto; scrollbar-width: thin; }
+.ss-operation-panel .toolbar-settings { padding: 6px 10px; }
+.ss-operation-panel .toolbar-settings .toolbar-settings__list { max-height: 145px; }
+.ss-operation-panel .toolbar-settings select { background: var(--surface-2); color: var(--fg); border: 1px solid var(--border-strong); border-radius: var(--radius-control, 5px); padding: 4px; }
+.toolbar-settings__item .btn { padding: 4px 7px; }
+.toolbar-settings__item .toolbar-settings__handle { padding: 5px; }
+.toolbar-settings__item .toolbar-settings__name { min-width: 54px; }
+.toolbar-settings p { margin: 0; color: var(--fg-3, #777); font-size: var(--text-caption, 12px); line-height: 1.5; }
+.toolbar-settings__presets, .toolbar-settings__actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.toolbar-settings button { cursor: pointer; }
+.toolbar-settings button:focus-visible, .toolbar-settings input:focus-visible, .toolbar-settings select:focus-visible { outline: 2px solid var(--accent, #5785f5); outline-offset: 2px; }
+.toolbar-settings button:disabled { cursor: default; opacity: .45; }
+.toolbar-settings__list { display: grid; gap: 6px; padding: 0; margin: 0; list-style: none; }
+.toolbar-settings__list:empty { display: none; }
+.toolbar-settings__item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; padding: 7px 9px; border: 1px solid var(--border, #d8d8d8); border-radius: var(--radius-control, 6px); }
+.toolbar-settings .toolbar-settings__presets button.btn[aria-pressed="true"] { border-color: var(--accent); background: var(--sel-bg); color: var(--fg); box-shadow: inset 0 0 0 1px var(--accent); }
+.toolbar-settings__item--dragging { opacity: .5; }
+.toolbar-settings__handle { color: var(--fg-3, #777); cursor: grab; touch-action: none; user-select: none; }
+.toolbar-settings__handle:active { cursor: grabbing; }
+.toolbar-settings__name { flex: 1; min-width: 0; }
+.toolbar-settings__group { color: var(--fg-3, #777); font-size: var(--text-caption, 12px); }
+.toolbar-settings__remember { display: flex; align-items: center; gap: 8px; }

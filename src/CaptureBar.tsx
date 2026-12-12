@@ -17,10 +17,13 @@ import "./CaptureBar.css";
 interface LiveState {
   id: number;
   kind: "scroll" | "gif";
-  phase: "ready" | "countdown" | "recording" | "paused" | "encoding";
+  phase: "ready" | "countdown" | "recording" | "paused";
   width: number;
   height: number;
   frames: number;
+  skipped_frames: number;
+  scroll_problem_y: number | null;
+  can_undo: boolean;
   elapsed_ms: number;
   fps: number;
   paused: boolean;
@@ -28,6 +31,7 @@ interface LiveState {
   scroll_dir: number;
   encoding: boolean;
   countdown: number;
+  countdown_secs: number;
   capture_cursor: boolean;
   countdown_enabled: boolean;
   hotkey: string;
@@ -109,6 +113,7 @@ export default function CaptureBar() {
         return;
       }
       if (!cur) return;
+      if (e.key === "Enter" && e.target instanceof HTMLButtonElement) return;
       if (e.key === "Enter" && !busyRef.current && !cur.encoding) {
         e.preventDefault();
         if (cur.kind === "gif") {
@@ -151,6 +156,16 @@ export default function CaptureBar() {
     setLocalError("");
     setBusy(true);
     invoke("live_scroll_stop_to_preview")
+      .catch((e) => setLocalError(String(e)))
+      .finally(() => setBusy(false));
+  };
+
+  const undoScroll = () => {
+    if (busy || state?.encoding || !state?.can_undo) return;
+    setLocalError("");
+    setBusy(true);
+    invoke<LiveState>("live_scroll_undo")
+      .then(setState)
       .catch((e) => setLocalError(String(e)))
       .finally(() => setBusy(false));
   };
@@ -204,35 +219,48 @@ export default function CaptureBar() {
           ? "amber"
           : "red";
 
-  const isWarnGuide =
-    (state.kind === "gif" && state.phase === "paused" && state.hint.includes("上限")) ||
-    (state.kind === "scroll" &&
-      (state.hint.includes("底部") || state.hint.includes("顶部") || state.hint.includes("最大")));
+  const isLimitPaused = state.kind === "gif" && state.phase === "paused" && state.hint.includes("上限");
+  const isScrollWarning = state.kind === "scroll" &&
+    (state.hint.includes("底部") || state.hint.includes("顶部") || state.hint.includes("最大") || state.hint.includes("无法匹配"));
 
   const isScrollAutoPaused =
     state.kind === "scroll" &&
     !state.auto_scroll &&
-    (state.hint.includes("暂停自动滚动") || state.hint.includes("已停止自动滚动"));
+    (state.hint.includes("暂停自动滚动") || state.hint.includes("已停止自动滚动") || state.hint.includes("撤销") || state.scroll_problem_y != null);
 
   const scrollUp = state.scroll_dir < 0;
+  const remainingFrames = Math.max(0, Math.min(600 - state.frames, Math.floor((512 - state.approx_mb) * 1024 * 1024 / Math.max(1, state.width * state.height * 4))));
+  const remainingSeconds = Math.floor(remainingFrames / Math.max(1, state.fps));
+  const skipped = state.skipped_frames > 0 ? ` · 跳过 ${state.skipped_frames} 帧` : "";
+  const budget = `剩余约 ${remainingFrames} 帧 / ${remainingSeconds} 秒${skipped} · 内存 ${state.approx_mb.toFixed(0)}/512 MB（静止画面可更久）`;
+  const scrollHint = state.scroll_problem_y != null
+    ? `位置约 ${state.scroll_problem_y} px · ${state.hint}`
+    : state.hint;
+  const isResourceWarning = state.kind === "gif" && state.phase === "recording" && remainingSeconds <= 10;
+  const isScrollSizeWarning = state.kind === "scroll" && state.height >= 18_000;
+  const isWarnGuide = isLimitPaused || isScrollWarning || isResourceWarning || isScrollSizeWarning;
 
   const guideLeft = errMsg
     ? errMsg
     : state.encoding
       ? state.hint || "正在处理导出，请稍候…"
-      : isWarnGuide || isScrollAutoPaused
-        ? state.hint
+      : isLimitPaused || isScrollWarning || isScrollAutoPaused
+        ? state.kind === "scroll" ? scrollHint : `${state.hint}${skipped}`
+        : isResourceWarning
+          ? `即将达到录制上限 · ${budget}`
+        : isScrollSizeWarning
+          ? `长图高度 ${state.height} / 20000 px，即将达到拼接上限 · 可完成预览或直接保存`
         : state.kind === "scroll"
           ? state.auto_scroll
             ? `自动${scrollUp ? "向上" : "向下"}滚动拼接中 · 移动鼠标、点击任意处或点「停止滚动」可停下`
-            : "绿框内上下滚轮均可手动拼接，或点「自动滚动」自动拼接"
+            : "限高 20000 px；动画、固定栏或滚动过快可能无法拼接。可手动滚动或自动滚动"
           : state.phase === "ready"
-            ? `青框为录制区 · 调好参数后点「开始录制」${hk ? `或按 ${hk}` : ""}`
+            ? `最长边录制前缩至 1280 px · 上限 600 帧 / 512 MB · ${budget}`
             : state.phase === "countdown"
               ? "倒计时中：请准备好目标窗口，马上开始录制"
               : state.paused
-                ? "已暂停录制 · 点「继续」补录，或点「结束录制」进入剪辑"
-                : `红框正在录制 · 操作完点「结束录制」${hk ? `或再按 ${hk}` : ""} 进入剪辑`;
+                ? `已暂停 · ${budget}`
+                : budget;
 
   const guideRight =
     state.kind === "scroll"
@@ -291,7 +319,10 @@ export default function CaptureBar() {
                 title={scrollUp ? "自动在绿框内向上滚轮拼接，到顶自动停止" : "自动在绿框内向下滚轮拼接，到底自动停止"}
                 onClick={() => void invoke("live_toggle_auto_scroll")}
               >
-                {state.auto_scroll ? "停止滚动" : "自动滚动"}
+                {state.auto_scroll ? "停止滚动" : isScrollWarning ? "重试滚动" : "自动滚动"}
+              </button>
+              <button type="button" disabled={disabled || !state.can_undo} title="撤销最后一次拼接" onClick={undoScroll}>
+                撤销
               </button>
               <button type="button" disabled={disabled} title="结束拼接并直接复制到剪贴板" onClick={() => finishScroll("copy")}>
                 复制
@@ -335,12 +366,12 @@ export default function CaptureBar() {
                 type="button"
                 disabled={disabled}
                 className={state.countdown_enabled ? "active" : undefined}
-                title="开始前 3 秒倒计时，方便切回目标应用"
+                title={`开始前 ${state.countdown_secs} 秒倒计时，可在设置中调整`}
                 onClick={() =>
                   void invoke("live_gif_set_options", { countdownEnabled: !state.countdown_enabled })
                 }
               >
-                {state.countdown_enabled ? "3秒倒计时" : "立即开录"}
+                {state.countdown_enabled ? `${state.countdown_secs}秒倒计时` : "立即开录"}
               </button>
               <button
                 type="button"
@@ -433,7 +464,7 @@ export default function CaptureBar() {
         <span className="cb-guide-left" title={guideLeft} data-tauri-drag-region={errMsg ? undefined : true}>
           {guideLeft}
         </span>
-        {!errMsg && !isWarnGuide && !isScrollAutoPaused && (
+        {!errMsg && !isWarnGuide && !isScrollAutoPaused && (state.kind === "scroll" || state.phase === "countdown") && (
           <span className="cb-guide-right" data-tauri-drag-region>
             {guideRight}
           </span>

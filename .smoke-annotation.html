@@ -1,0 +1,11 @@
+<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0} #stage{position:relative;width:800px;height:500px;background:white} #root{position:absolute;inset:0}</style></head><body><div id="stage"><div id="root"></div></div><script type="module">
+import React, {createRef} from 'react';
+import {createRoot} from 'react-dom/client';
+import {AnnotationEditor} from '/src/screenshot/AnnotationEditor.tsx';
+import '/src/styles.css';
+window.__TAURI_INTERNALS__={invoke:async()=>null,transformCallback:()=>0,unregisterCallback:()=>{}};
+const frame=document.createElement('canvas');frame.width=800;frame.height=500;const ctx=frame.getContext('2d');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,800,500);
+const ref=createRef(), root=createRoot(document.getElementById('root')), rect={x:0,y:0,width:800,height:500};
+window.smoke={ref, mount(){root.render(React.createElement(AnnotationEditor,{ref,frame,rect}));}, unmount(){root.render(null)}, rgba(){return Array.from(ref.current.exportRgba())}, storage(){return Object.fromEntries(Object.entries(localStorage).filter(([k])=>k.startsWith('pipe.annotation.')))}};
+window.smoke.mount();
+</script></body></html>

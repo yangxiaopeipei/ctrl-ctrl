@@ -1,23 +1,19 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import { ToolIcon } from './screenshot/ToolIcon';
 import { api, type Config } from './api';
 import { useFonts, useTheme } from './ui';
 import { AnnotationEditor, type AnnotationEditorHandle } from './screenshot/AnnotationEditor';
-import { clamp, contains, formatColor, intersect, monitorAt, normalize, placeMagnifier, placeTip, placeToolbar, snapPoint, snapSelection, within, type Monitor, type Point, type Rect } from './screenshot/geometry';
+import { clamp, contains, fitRatio, formatColor, intersect, monitorAt, normalize, placeMagnifier, placeTip, placeToolbar, snapPoint, snapSelection, within, type Monitor, type Point, type Rect } from './screenshot/geometry';
 import './screenshot/overlay.css';
-
-const ActIco = ({ children }: { children: ReactNode }) => (
-  <svg className="ss-act-ico" width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.65} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    {children}
-  </svg>
-);
+import { SelectionSize } from './screenshot/SelectionSize';
+import { ToolbarSettings } from './screenshot/ToolbarSettings';
 
 type Intent = 'capture' | 'ocr' | 'translate' | 'scroll' | 'gif' | 'color';
 type Finish = 'copy' | 'save' | 'save_as' | 'pin' | 'ocr' | 'translate';
 interface Session { id: number; origin_x: number; origin_y: number; width: number; height: number; cursor_x: number; cursor_y: number; monitors: Monitor[]; windows: Rect[]; intent: Intent }
-type Drag = { kind: string; start: Point; original: Rect | null; moved: boolean };
+type Drag = { kind: string; start: Point; original: Rect | null; preview?: Rect };
 interface PixelBuffer { data: Uint8ClampedArray; width: number; height: number }
 const handles = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
 
@@ -25,6 +21,7 @@ export default function ScreenshotOverlay() {
   const [config, setConfig] = useState<Config | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [frameReady, setFrameReady] = useState(false);
+  const [frameVersion, setFrameVersion] = useState(0);
   const [selection, setSelection] = useState<Rect | null>(null);
   const [cursor, setCursor] = useState<Point>({ x: 0, y: 0 });
   const [hoverIndex, setHoverIndex] = useState(0);
@@ -35,8 +32,15 @@ export default function ScreenshotOverlay() {
   const [dragging, setDragging] = useState(false);
   const [annotationActive, setAnnotationActive] = useState(false);
   const [toolbarHost, setToolbarHost] = useState<HTMLDivElement | null>(null);
+  const [panel, setPanel] = useState<'actions' | 'customize' | null>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const [manualPosition, setManualPosition] = useState<Point | null>(null);
+  const grip = useRef<Point | null>(null);
   const [editingSize, setEditingSize] = useState(false);
-  const [sizeText, setSizeText] = useState('');
+  const [ratio, setRatio] = useState(0);
+  const [history, setHistory] = useState<string[]>(() => (localStorage.getItem('pipe.pickedColors') || '').split('|').filter(Boolean));
+  const configRef = useRef(config);
+  configRef.current = config;
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [viewport, setViewport] = useState({ width: window.innerWidth, height: window.innerHeight });
@@ -151,7 +155,9 @@ export default function ScreenshotOverlay() {
       setSelection(null);
       setUiaRects([]);
       setSnapGuide({ x: null, y: null });
-      setGuides(false);
+      setGuides(configRef.current?.screenshot_guides ?? false);
+      setRatio(0);
+      setColorFormat(Math.max(0, ['hex', 'rgb', 'hsl'].indexOf(configRef.current?.screenshot_color_format ?? 'hex')));
       setError('');
       setBusy(false);
       busyRef.current = false;
@@ -161,7 +167,7 @@ export default function ScreenshotOverlay() {
       setViewport({ width: window.innerWidth, height: window.innerHeight });
 
       // Start probing the element under the initial cursor in parallel with frame transfer.
-      if (payload.intent !== 'color') {
+      if (payload.intent !== 'color' && configRef.current?.screenshot_smart_select !== false) {
         scheduleHitTest(payload.id, payload.cursor_x, payload.cursor_y);
       }
 
@@ -248,6 +254,13 @@ export default function ScreenshotOverlay() {
     return () => { alive = false; generation.current++; clearWarmRetry(); dispose?.(); disposeAbort?.(); };
   }, [clearWarmRetry, scheduleHitTest]);
 
+  useLayoutEffect(() => {
+    if (!session && !sessionRef.current && visibleCanvas.current) {
+      visibleCanvas.current.width = 0;
+      visibleCanvas.current.height = 0;
+    }
+  }, [session]);
+
   useEffect(() => {
     const resize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
     window.addEventListener('resize', resize);
@@ -261,7 +274,7 @@ export default function ScreenshotOverlay() {
     measure();
     const observer = new ResizeObserver(measure); observer.observe(element);
     return () => observer.disconnect();
-  }, [selection, dragging, toolbarHost]);
+  }, [selection, dragging, toolbarHost, editingSize]);
 
   const finish = useCallback(async (mode: Finish, rect: Rect, composite = true) => {
     const current = sessionRef.current;
@@ -279,13 +292,25 @@ export default function ScreenshotOverlay() {
     finally { if (sessionRef.current?.id === current.id || !sessionRef.current) { busyRef.current = false; setBusy(false); } }
   }, [clearWarmRetry]);
 
-  const startLive = useCallback(async (kind: 'scroll' | 'gif', rect: Rect) => {
+  const [liveWarning, setLiveWarning] = useState<'scroll' | 'gif' | null>(null);
+  const warningDialog = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    if (liveWarning) warningDialog.current?.showModal();
+  }, [liveWarning]);
+  useEffect(() => { setLiveWarning(null); }, [session]);
+
+  const startLive = useCallback(async (kind: 'scroll' | 'gif', rect: Rect, confirmed = false) => {
     const current = sessionRef.current;
     if (!current || busyRef.current) return;
+    setPanel(null);
+    if (!confirmed && editor.current?.hasAnnotations()) {
+      setLiveWarning(kind);
+      return;
+    }
     busyRef.current = true; setBusy(true); setError('');
     try {
       const cmd = kind === 'scroll' ? 'screenshot_start_scroll' : 'screenshot_start_gif';
-      await invoke(cmd, kind === 'gif' ? { sessionId: current.id, rect, fps: 12 } : { sessionId: current.id, rect });
+      await invoke(cmd, kind === 'gif' ? { sessionId: current.id, rect, fps: configRef.current?.gif_default_fps ?? 12 } : { sessionId: current.id, rect });
       if (sessionRef.current?.id !== current.id) return;
       generation.current++; sessionRef.current = null; pixelsRef.current = null; clearWarmRetry();
       setSession(null); setFrameReady(false); setSelection(null);
@@ -293,14 +318,29 @@ export default function ScreenshotOverlay() {
     finally { if (sessionRef.current?.id === current.id || !sessionRef.current) { busyRef.current = false; setBusy(false); } }
   }, [clearWarmRetry]);
 
+  const intent = session?.intent;
+  const preferred = config?.screenshot_default_action;
+  const primaryAction = !intent || intent === 'capture' || intent === 'color'
+    ? preferred === 'save' || preferred === 'pin' ? preferred : 'copy'
+    : intent;
+  const primaryLabel = { copy: '复制', save: '保存', pin: '贴图', ocr: '识别文字', translate: '翻译选区', scroll: '开始长截图', gif: '进入录制准备' }[primaryAction];
+  const confirmSelection = (rect: Rect) => {
+    if (primaryAction === 'scroll' || primaryAction === 'gif') return startLive(primaryAction, rect);
+    return finish(primaryAction, rect);
+  };
+
   const pickColor = useCallback((text: string) => {
     const current = sessionRef.current;
     if (!current || !text || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
-    void invoke('screenshot_copy_color', { sessionId: current.id, color: text })
-      .then(() => {
+    void invoke<boolean>('screenshot_copy_color', { sessionId: current.id, color: text })
+      .then(keepOpen => {
         if (sessionRef.current?.id === current.id) {
+          const recent = [text, ...history.filter(value => value !== text)].slice(0, 8);
+          localStorage.setItem('pipe.pickedColors', recent.join('|'));
+          setHistory(recent);
+          if (keepOpen) return;
           generation.current++;
           sessionRef.current = null;
           pixelsRef.current = null;
@@ -319,7 +359,26 @@ export default function ScreenshotOverlay() {
           setBusy(false);
         }
       });
-  }, [clearWarmRetry]);
+  }, [clearWarmRetry, history]);
+
+  const refreshColor = useCallback(async () => {
+    const current = sessionRef.current;
+    if (!current || current.intent !== 'color' || busyRef.current) return;
+    busyRef.current = true; setBusy(true); setError('');
+    try {
+      await invoke('screenshot_refresh_color', { sessionId: current.id });
+      const bytes = await invoke<ArrayBuffer>('screenshot_frame', { sessionId: current.id });
+      if (sessionRef.current?.id !== current.id) return;
+      const pixels = new Uint8ClampedArray(bytes);
+      const canvas = visibleCanvas.current;
+      const ctx = canvas?.getContext('2d', { alpha: false });
+      if (!canvas || !ctx || pixels.length !== current.width * current.height * 4) throw new Error('Invalid screenshot frame');
+      ctx.putImageData(new ImageData(pixels, current.width, current.height), 0, 0);
+      pixelsRef.current = { data: pixels, width: current.width, height: current.height };
+      setFrameVersion(v => v + 1);
+    } catch (e) { if (sessionRef.current?.id === current.id) setError(String(e)); }
+    finally { if (sessionRef.current?.id === current.id) { busyRef.current = false; setBusy(false); } }
+  }, []);
 
   const cancel = useCallback(async () => {
     const current = sessionRef.current;
@@ -341,7 +400,10 @@ export default function ScreenshotOverlay() {
   const monitors = (session?.monitors ?? []).map(m => ({ ...m, x: m.x - (session?.origin_x ?? 0), y: m.y - (session?.origin_y ?? 0), work_x: m.work_x - (session?.origin_x ?? 0), work_y: m.work_y - (session?.origin_y ?? 0) }));
   const windows = (session?.windows ?? []).map(w => intersect({ ...w, x: w.x - (session?.origin_x ?? 0), y: w.y - (session?.origin_y ?? 0) }, bounds)).filter((w): w is Rect => w !== null);
   const snapTargets = [...monitors.flatMap(m => [m, { x: m.work_x, y: m.work_y, width: m.work_w, height: m.work_h }]), ...windows, ...uiaRects];
-  const rawCandidates = [
+  // Both drag points and snap targets are already in captured-image pixels.
+  const snapDist = config?.screenshot_snap_distance ?? 10;
+  const smartSelect = config?.screenshot_smart_select !== false;
+  const rawCandidates = !smartSelect ? [] : [
     ...uiaRects.filter(r => contains(r, cursor)),
     ...windows.filter(w => contains(w, cursor)),
     monitorAt(cursor, monitors) ?? bounds,
@@ -360,7 +422,10 @@ export default function ScreenshotOverlay() {
   const sx = viewport.width / bounds.width, sy = viewport.height / bounds.height;
   const dpr = Math.max(1, window.devicePixelRatio || 1);
   const activeMonitor = monitorAt(selection ? { x: selection.x + selection.width / 2, y: selection.y + selection.height / 2 } : cursor, monitors);
-  const work = activeMonitor ? { x: activeMonitor.work_x * sx, y: activeMonitor.work_y * sy, width: activeMonitor.work_w * sx, height: activeMonitor.work_h * sy } : { x: 0, y: 0, width: viewport.width, height: viewport.height };
+  const viewportBounds = { x: 0, y: 0, width: viewport.width, height: viewport.height };
+  const work = activeMonitor
+    ? intersect({ x: activeMonitor.work_x * sx, y: activeMonitor.work_y * sy, width: activeMonitor.work_w * sx, height: activeMonitor.work_h * sy }, viewportBounds) ?? viewportBounds
+    : viewportBounds;
   // CSS pixels already account for the WebView's DPI. Keep controls readable on every monitor.
   const selectLast = () => {
     const id = session?.id;
@@ -373,7 +438,8 @@ export default function ScreenshotOverlay() {
   const isColorPick = session?.intent === 'color';
   const displayRect = selection ?? hovered;
   const magMonitor = monitorAt(cursor, monitors);
-  const magScale = clamp((magMonitor?.scale_factor ?? dpr) / dpr, 1, 1.5);
+  const magScale = Math.min(clamp((magMonitor?.scale_factor ?? dpr) / dpr, 1, 1.5) * (config?.screenshot_loupe_scale ?? 1), work.width / 214, work.height / (isColorPick ? 344 : 260));
+  const zoom = clamp(config?.screenshot_loupe_zoom ?? 12, 6, 22);
   const magBounds = magMonitor ? { x: magMonitor.x * sx, y: magMonitor.y * sy, width: magMonitor.width * sx, height: magMonitor.height * sy } : { x: 0, y: 0, width: viewport.width, height: viewport.height };
   const magPos = placeMagnifier(
     { x: cursor.x * sx, y: cursor.y * sy },
@@ -405,24 +471,64 @@ export default function ScreenshotOverlay() {
     if (!canvas || !src || !frameReady) return;
     const ctx = canvas.getContext('2d'); if (!ctx) return;
     ctx.clearRect(0, 0, 132, 132); ctx.imageSmoothingEnabled = false;
-    const x = cursor.x - 5, y = cursor.y - 5;
-    const left = Math.max(0, x), top = Math.max(0, y), right = Math.min(src.width, x + 11), bottom = Math.min(src.height, y + 11);
-    if (right > left && bottom > top) ctx.drawImage(src, left, top, right - left, bottom - top, (left - x) * 12, (top - y) * 12, (right - left) * 12, (bottom - top) * 12);
+    const half = Math.floor(66 / zoom);
+    const x = cursor.x - half, y = cursor.y - half;
+    const offset = 66 - (half + .5) * zoom;
+    const left = Math.max(0, x), top = Math.max(0, y), right = Math.min(src.width, x + 2 * half + 1), bottom = Math.min(src.height, y + 2 * half + 1);
+    if (right > left && bottom > top) ctx.drawImage(src, left, top, right - left, bottom - top, offset + (left - x) * zoom, offset + (top - y) * zoom, (right - left) * zoom, (bottom - top) * zoom);
     ctx.strokeStyle = 'rgba(0,0,0,.28)'; ctx.lineWidth = 1;
-    for (let i = 0; i <= 11; i++) { ctx.beginPath(); ctx.moveTo(i * 12 + .5, 0); ctx.lineTo(i * 12 + .5, 132); ctx.moveTo(0, i * 12 + .5); ctx.lineTo(132, i * 12 + .5); ctx.stroke(); }
-    ctx.strokeStyle = '#ff4c55'; ctx.lineWidth = 2; ctx.strokeRect(60, 60, 12, 12);
-  }, [frameReady, cursor, dragging, selection]);
+    for (let i = offset + .5; i <= 132; i += zoom) { ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, 132); ctx.moveTo(0, i); ctx.lineTo(132, i); ctx.stroke(); }
+    ctx.strokeStyle = '#ff4c55'; ctx.lineWidth = 2; ctx.strokeRect(66 - zoom / 2, 66 - zoom / 2, zoom, zoom);
+  }, [frameReady, frameVersion, cursor, dragging, selection, zoom, config?.screenshot_loupe_enabled]);
 
   useEffect(() => {
-    if (!session || session.intent === 'color' || selection || dragging) return;
+    if (!session || !smartSelect || session.intent === 'color' || selection || dragging) return;
     scheduleHitTest(session.id, cursor.x, cursor.y);
-  }, [session, selection, dragging, cursor.x, cursor.y, scheduleHitTest]);
+  }, [session, smartSelect, selection, dragging, cursor.x, cursor.y, scheduleHitTest]);
+
+  useEffect(() => {
+    if (!selection || !session) {
+      setPanel(null);
+      setManualPosition(null);
+      setEditingSize(false);
+      setRatio(0);
+    }
+  }, [selection, session]);
+
+  useEffect(() => {
+    if (!panel) return;
+    const close = () => setPanel(null);
+    const dismiss = (e: PointerEvent) => {
+      if (!(e.target instanceof Element) || panelRef.current?.contains(e.target) || e.target.closest('[data-ss-toggle]')) return;
+      close();
+      if (e.target.closest('.ss-input, canvas')) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      void invoke('screenshot_ack_escape').catch(() => {});
+      close();
+      overlayRef.current?.focus();
+    };
+    document.addEventListener('hybrid-popup-open', close);
+    window.addEventListener('pointerdown', dismiss, true);
+    window.addEventListener('keydown', escape, true);
+    return () => {
+      document.removeEventListener('hybrid-popup-open', close);
+      window.removeEventListener('pointerdown', dismiss, true);
+      window.removeEventListener('keydown', escape, true);
+    };
+  }, [panel]);
 
   const keyHandlersRef = useRef<{ down: (e: KeyboardEvent) => void; up: (e: KeyboardEvent) => void }>({ down: () => {}, up: () => {} });
   keyHandlersRef.current = {
     down: (e: KeyboardEvent) => {
-      if (!session || !frameReady) return;
-      if (editingSize || (e.target instanceof HTMLElement && ['INPUT', 'TEXTAREA'].includes(e.target.tagName))) return;
+      if (!session || !frameReady || e.isComposing || e.keyCode === 229) return;
+      if (panel || document.querySelector('[data-hybrid-popup]') || editingSize || (e.target instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName))) return;
       if (e.key === 'Shift') { shiftUsed.current = false; return; }
       if (e.shiftKey) shiftUsed.current = true;
       const key = e.key.toLowerCase();
@@ -438,6 +544,7 @@ export default function ScreenshotOverlay() {
         return;
       }
       if (session.intent === 'color') {
+        if (key === 'r' && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); void refreshColor(); return; }
         if (key === 'enter' || key === 'c' || key === ' ') {
           e.preventDefault();
           if (colorText) pickColor(colorText);
@@ -463,7 +570,7 @@ export default function ScreenshotOverlay() {
         }
         return;
       }
-      if (key === 'tab' && !selection) { e.preventDefault(); hierarchyAnchorRef.current = cursorRef.current; setHoverIndex(i => i + (e.shiftKey ? -1 : 1)); return; }
+      if (key === 'tab' && !selection && smartSelect) { e.preventDefault(); hierarchyAnchorRef.current = cursorRef.current; setHoverIndex(i => i + (e.shiftKey ? -1 : 1)); return; }
       if (e.target instanceof HTMLButtonElement && (key === 'enter' || key === ' ')) return;
       if (key === 'g') { setGuides(v => !v); return; }
       if (!selection && key === ',' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); selectLast(); return; }
@@ -476,9 +583,7 @@ export default function ScreenshotOverlay() {
       if ((e.ctrlKey || e.metaKey) && key === 's') { e.preventDefault(); void finish(e.shiftKey ? 'save_as' : 'save', selection); return; }
       if (key === 'enter') {
         e.preventDefault();
-        if (session.intent === 'gif') void startLive('gif', selection);
-        else if (session.intent === 'scroll') void startLive('scroll', selection);
-        else void finish('copy', selection);
+        void confirmSelection(selection);
         return;
       }
       if (!e.ctrlKey && !e.metaKey && ['p', 'o', 't'].includes(key)) { e.preventDefault(); void finish(key === 'p' ? 'pin' : key === 'o' ? 'ocr' : 'translate', selection); return; }
@@ -493,7 +598,7 @@ export default function ScreenshotOverlay() {
           if (dx < 0) { next.x -= expand; next.width += expand; } else if (dx > 0) next.width += expand;
           if (dy < 0) { next.y -= expand; next.height += expand; } else if (dy > 0) next.height += expand;
           if (next.width < 1 || next.height < 1 || next.x < 0 || next.y < 0 || next.x + next.width > bounds.width || next.y + next.height > bounds.height) return r;
-          return next;
+          return ratio ? fitRatio(next, ratio, dx < 0 ? 'w' : dx > 0 ? 'e' : dy < 0 ? 'n' : 's', bounds) : next;
         }
         next.x += dx * (e.altKey ? 10 : 1); next.y += dy * (e.altKey ? 10 : 1); return within(next, bounds);
       });
@@ -511,6 +616,7 @@ export default function ScreenshotOverlay() {
 
   const onDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!activeOverlay || e.button !== 0 || annotationActive || busy) return;
+    if (editingSize) { setEditingSize(false); return; }
     const sample = relative(e.clientX, e.clientY);
     if (isColorPick) {
       e.preventDefault();
@@ -526,7 +632,7 @@ export default function ScreenshotOverlay() {
     const point = dragPoint(e.clientX, e.clientY);
     const handle = (e.target as HTMLElement).dataset.handle;
     const kind = handle ?? (selection && contains(selection, sample) ? 'move' : 'new');
-    drag.current = { kind, start: point, original: selection, moved: false }; setDragging(true);
+    drag.current = { kind, start: point, original: selection }; setDragging(true);
     e.currentTarget.setPointerCapture(e.pointerId); e.preventDefault();
   };
   const onMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -544,10 +650,8 @@ export default function ScreenshotOverlay() {
     }
     const point = dragPoint(e.clientX, e.clientY);
     const dx = point.x - d.start.x, dy = point.y - d.start.y;
-    if (Math.abs(dx) + Math.abs(dy) > 2) d.moved = true;
-    if (!d.moved) return;
+    if (!d.preview && Math.abs(dx) + Math.abs(dy) <= 2) return;
     let next: Rect;
-    const snapDist = Math.max(8, Math.round(10 / Math.max(0.25, sx)));
     let nextGuide: { x: number | null; y: number | null } = { x: null, y: null };
     if (d.kind === 'new') {
       let end = point;
@@ -555,7 +659,7 @@ export default function ScreenshotOverlay() {
         const size = Math.max(Math.abs(dx), Math.abs(dy));
         end = { x: clamp(d.start.x + Math.sign(dx || 1) * size, 0, bounds.width), y: clamp(d.start.y + Math.sign(dy || 1) * size, 0, bounds.height) };
       } else {
-        const snapped = snapPoint(end, snapTargets, e.altKey, snapDist);
+        const snapped = snapPoint(end, snapTargets, e.altKey || config?.screenshot_snap_enabled === false, snapDist);
         end = snapped.point;
         nextGuide = { x: snapped.snapX, y: snapped.snapY };
       }
@@ -567,27 +671,36 @@ export default function ScreenshotOverlay() {
       next = { x: left, y: top, width: right - left, height: bottom - top };
     } else return;
     if (d.kind !== 'new') {
-      const snapped = snapSelection(next, snapTargets, e.altKey, d.kind, snapDist);
+      const snapped = snapSelection(next, snapTargets, e.altKey || config?.screenshot_snap_enabled === false, d.kind, snapDist);
       next = snapped.rect;
       nextGuide = { x: snapped.snapX, y: snapped.snapY };
     }
     setSnapGuide(nextGuide);
-    setSelection(within(next, bounds));
+    const handle = d.kind === 'new' ? `${dy < 0 ? 'n' : 's'}${dx < 0 ? 'w' : 'e'}` : d.kind;
+    d.preview = ratio && d.kind !== 'move' && !(d.kind === 'new' && e.shiftKey) ? fitRatio(next, ratio, handle, bounds) : within(next, bounds);
+    setSelection(d.preview);
   };
-  const onUp = (e: React.PointerEvent<HTMLDivElement>) => {
+  const onUp = () => {
     const d = drag.current; if (!d || !session) return;
     drag.current = null; setDragging(false); setSnapGuide({ x: null, y: null });
-    const immediateIntent = session.intent === 'ocr' || session.intent === 'translate';
-    if (!d.moved && d.kind === 'new') { setSelection(hovered); if (immediateIntent) void finish(session.intent as Finish, hovered, false); }
-    else if (d.moved && d.kind === 'new' && immediateIntent) {
-      let end = dragPoint(e.clientX, e.clientY);
-      const snapDist = Math.max(8, Math.round(10 / Math.max(0.25, sx)));
-      if (e.shiftKey) { const dx = end.x - d.start.x, dy = end.y - d.start.y, size = Math.max(Math.abs(dx), Math.abs(dy)); end = { x: clamp(d.start.x + Math.sign(dx || 1) * size, 0, bounds.width), y: clamp(d.start.y + Math.sign(dy || 1) * size, 0, bounds.height) }; }
-      else end = snapPoint(end, snapTargets, e.altKey, snapDist).point;
-      void finish(session.intent as Finish, within(normalize(d.start, end), bounds), false);
-    }
+    const { intent } = session;
+    const immediateIntent = !config?.screenshot_ocr_review && (intent === 'ocr' || intent === 'translate');
+    if (d.kind !== 'new' || (!d.preview && !smartSelect)) return;
+    // Use the exact preview, including its ratio, snapping and modifier keys.
+    const region = d.preview ?? hovered;
+    if (!d.preview) setSelection(region);
+    if (immediateIntent) void finish(intent, region, false);
   };
-  const toolbarPos = selection ? placeToolbar({ x: selection.x * sx, y: selection.y * sy, width: selection.width * sx, height: selection.height * sy }, toolbarSize.width, toolbarSize.height, work) : { x: 0, y: 0 };
+  const toolbarPos = manualPosition ? {
+    x: clamp(manualPosition.x, work.x, Math.max(work.x, work.x + work.width - toolbarSize.width)),
+    y: clamp(manualPosition.y, work.y, Math.max(work.y, work.y + work.height - toolbarSize.height)),
+  } : selection ? placeToolbar({ x: selection.x * sx, y: selection.y * sy, width: selection.width * sx, height: selection.height * sy }, toolbarSize.width, toolbarSize.height, work) : { x: 0, y: 0 };
+  const panelWidth = Math.min(panel === 'customize' ? 480 : 190, work.width);
+  const panelHeight = Math.min(panel === 'customize' ? 460 : 278, work.height);
+  const panelPosition = panel === 'customize'
+    ? { x: work.x + (work.width - panelWidth) / 2, y: work.y + (work.height - panelHeight) / 2 }
+    : placeToolbar({ ...toolbarPos, ...toolbarSize }, panelWidth, panelHeight, work);
+  const customize = () => setPanel('customize');
   const tipPos = placeTip(cursor.y * sy, 34, work);
   const sizeTopRaw = displayRect.y * sy - 27;
   const sizeInside = sizeTopRaw < 4;
@@ -596,31 +709,39 @@ export default function ScreenshotOverlay() {
     top: sizeInside ? displayRect.y * sy + 6 : sizeTopRaw,
   };
   const sizePassive = !selection || dragging;
+  const copyButton = selection && <button type="button" title="复制图片" aria-label="复制图片" disabled={busy} onClick={() => void finish('copy', selection)}><ToolIcon name="copy" />{primaryAction !== 'pin' && primaryAction !== 'save' && '复制图片'}</button>;
   return <div
     ref={overlayRef}
     tabIndex={-1}
     className="ss-overlay"
     style={activeOverlay ? undefined : { visibility: 'hidden', pointerEvents: 'none' }}
-    onContextMenu={e => { e.preventDefault(); if (!activeOverlay) return; if (selection) { setSelection(null); setAnnotationActive(false); } else void cancel(); }}
+    onContextMenu={e => { e.preventDefault(); if (!activeOverlay) return; if (e.target instanceof Element && e.target.closest('.ss-toolbar, .ss-size, [data-hybrid-popup], .floating-properties')) return; if (selection) { setSelection(null); setAnnotationActive(false); } else void cancel(); }}
   >
     <canvas className="ss-frame" ref={visibleCanvas} />
     {activeOverlay && session && <>
-      <div className="ss-input" onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={() => { drag.current = null; setDragging(false); setSnapGuide({ x: null, y: null }); }} onAuxClick={e => { if (!isColorPick && e.button === 1 && e.target === e.currentTarget && selection && !annotationActive && !busy && contains(selection, relative(e.clientX, e.clientY))) { e.preventDefault(); void finish('pin', selection); } }} onDoubleClick={() => { if (!isColorPick && selection && !annotationActive) { if (session.intent === 'gif') void startLive('gif', selection); else if (session.intent === 'scroll') void startLive('scroll', selection); else void finish('copy', selection); } }} onWheel={e => { if (annotationActive) return; e.preventDefault(); if (isColorPick) { setColorFormat(v => (v + (e.deltaY > 0 ? 1 : 2)) % 3); return; } if (!selection) { hierarchyAnchorRef.current = cursorRef.current; setHoverIndex(i => i + (e.deltaY > 0 ? 1 : -1)); return; } const factor = e.deltaY < 0 ? 1.05 : 1 / 1.05, w = clamp(Math.round(selection.width * factor), 1, bounds.width), h = clamp(Math.round(selection.height * factor), 1, bounds.height); setSelection(within({ x: selection.x + (selection.width - w) / 2, y: selection.y + (selection.height - h) / 2, width: w, height: h }, bounds)); }}>
+      <div className="ss-input" onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={() => { drag.current = null; setDragging(false); setSnapGuide({ x: null, y: null }); }} onAuxClick={e => { if (!isColorPick && e.button === 1 && e.target === e.currentTarget && selection && !annotationActive && !busy && contains(selection, relative(e.clientX, e.clientY))) { e.preventDefault(); void finish('pin', selection); } }} onDoubleClick={() => { if (!isColorPick && selection && !annotationActive) void confirmSelection(selection); }} onWheel={e => { if (annotationActive) return; e.preventDefault(); if (isColorPick) { setColorFormat(v => (v + (e.deltaY > 0 ? 1 : 2)) % 3); return; } if (!selection) { hierarchyAnchorRef.current = cursorRef.current; setHoverIndex(i => i + (e.deltaY > 0 ? 1 : -1)); return; } const factor = e.deltaY < 0 ? 1.05 : 1 / 1.05, w = clamp(Math.round(selection.width * factor), 1, bounds.width), h = clamp(Math.round(selection.height * factor), 1, bounds.height); const scaled = within({ x: selection.x + (selection.width - w) / 2, y: selection.y + (selection.height - h) / 2, width: w, height: h }, bounds); setSelection(ratio ? fitRatio(scaled, ratio, 'se', bounds) : scaled); }}>
         <svg className="ss-shapes" viewBox={`0 0 ${bounds.width} ${bounds.height}`} preserveAspectRatio="none">
-          {!isColorPick && <>
+          {!isColorPick && (selection || smartSelect) && <>
             <defs><mask id="ss-mask"><rect width="100%" height="100%" fill="white"/><rect x={displayRect.x} y={displayRect.y} width={displayRect.width} height={displayRect.height} fill="black"/></mask></defs>
-            <rect width="100%" height="100%" fill="rgba(0,0,0,.5)" mask="url(#ss-mask)" />
+            <rect width="100%" height="100%" fill={config?.screenshot_mask_color ?? '#000000'} fillOpacity={(config?.screenshot_mask_opacity ?? 50) / 100} mask="url(#ss-mask)" />
             <rect x={displayRect.x} y={displayRect.y} width={displayRect.width} height={displayRect.height} fill="none" stroke="var(--accent, #3b82f6)" strokeWidth={Math.max(1, 1.5 / sx)} vectorEffect="non-scaling-stroke" />
             {dragging && snapGuide.x !== null && <line x1={snapGuide.x} y1={0} x2={snapGuide.x} y2={bounds.height} stroke="#38bdf8" strokeWidth="1" strokeDasharray="4 3" vectorEffect="non-scaling-stroke" />}
             {dragging && snapGuide.y !== null && <line x1={0} y1={snapGuide.y} x2={bounds.width} y2={snapGuide.y} stroke="#38bdf8" strokeWidth="1" strokeDasharray="4 3" vectorEffect="non-scaling-stroke" />}
           </>}
-          {guides && (selection && !isColorPick ? <g stroke="rgba(255,255,255,.65)" strokeWidth="1" vectorEffect="non-scaling-stroke"><path d={`M ${selection.x + selection.width / 3} ${selection.y} v ${selection.height} M ${selection.x + selection.width * 2 / 3} ${selection.y} v ${selection.height} M ${selection.x} ${selection.y + selection.height / 3} h ${selection.width} M ${selection.x} ${selection.y + selection.height * 2 / 3} h ${selection.width} M ${selection.x + selection.width / 2} ${selection.y} v ${selection.height} M ${selection.x} ${selection.y + selection.height / 2} h ${selection.width}`} /></g> : <path d={`M ${cursor.x} 0 v ${bounds.height} M 0 ${cursor.y} h ${bounds.width}`} stroke="rgba(255,255,255,.65)" strokeWidth="1" vectorEffect="non-scaling-stroke" />)}
+          {guides && (selection && !isColorPick ? <g stroke={config?.screenshot_guide_color ?? '#ffffff'} strokeOpacity={.75} strokeWidth="1" vectorEffect="non-scaling-stroke">
+            {(config?.screenshot_guide_mode === 'center' ? [.5] : config?.screenshot_guide_mode === 'thirds' ? [1/3, 2/3] : [1/3, .5, 2/3]).map(f => <path key={f} d={`M ${selection.x + selection.width*f} ${selection.y} v ${selection.height} M ${selection.x} ${selection.y + selection.height*f} h ${selection.width}`} />)}
+          </g> : <path d={`M ${cursor.x} 0 v ${bounds.height} M 0 ${cursor.y} h ${bounds.width}`} stroke={config?.screenshot_guide_color ?? '#ffffff'} strokeOpacity={.75} strokeWidth="1" vectorEffect="non-scaling-stroke" />)}
         </svg>
         {!isColorPick && selection && !annotationActive && handles.map(h => <div key={h} data-handle={h} className={`ss-handle ss-${h}`} style={{ left: (selection.x + (h.includes('w') ? 0 : h.includes('e') ? selection.width : selection.width / 2)) * sx, top: (selection.y + (h.includes('n') ? 0 : h.includes('s') ? selection.height : selection.height / 2)) * sy }} />)}
       </div>
-      {!isColorPick && selection && visibleCanvas.current && <AnnotationEditor key={session.id} ref={editor} frame={visibleCanvas.current} rect={selection} toolbarHost={toolbarHost} onActiveChange={setAnnotationActive} />}
-      {!isColorPick && <div className={`ss-size${sizePassive ? ' ss-size-passive' : ''}`} style={sizePos} title={selection ? '双击输入精确尺寸（如 1280x720）' : undefined} onDoubleClick={e => { e.stopPropagation(); if (selection) { setSizeText(`${selection.width}x${selection.height}`); setEditingSize(true); } }}>
-        {editingSize && selection ? <input autoFocus value={sizeText} onChange={e => setSizeText(e.target.value)} onBlur={() => setEditingSize(false)} onKeyDown={e => { if (e.key === 'Enter') { const match = /^\s*(\d+)\s*[x×]\s*(\d+)\s*$/i.exec(sizeText); if (match && +match[1] > 0 && +match[2] > 0) setSelection(within({ ...selection, width: +match[1], height: +match[2] }, bounds)); setEditingSize(false); } else if (e.key === 'Escape') { void invoke('screenshot_ack_escape').catch(() => {}); setEditingSize(false); } e.stopPropagation(); }} /> : <span className="tabular">{displayRect.width} × {displayRect.height}{!selection && safeCandidates.length > 1 ? ` · 层级 ${candidateIdx + 1}/${safeCandidates.length}` : ''}{guides ? ' · 网格' : ''}</span>}
+      {!isColorPick && selection && visibleCanvas.current && <AnnotationEditor
+        key={session.id} ref={editor} frame={visibleCanvas.current} rect={selection} toolbarHost={toolbarHost}
+        hybrid={{ work, toolbar: toolbar.current, busy, onLive: kind => void startLive(kind, selection), onCustomize: customize }}
+        onToolChange={() => { setPanel(null); overlayRef.current?.focus(); }} onActiveChange={setAnnotationActive}
+      />}
+      {!isColorPick && (selection || smartSelect) && <div className={`ss-size${sizePassive ? ' ss-size-passive' : ''}`} style={editingSize ? { left: clamp(sizePos.left, work.x, work.x + work.width - 316), top: clamp(sizePos.top, work.y, work.y + work.height - 244) } : sizePos}>
+        {editingSize && selection ? <SelectionSize rect={selection} bounds={bounds} ratio={ratio} apply={(r, lock) => { setSelection(r); setRatio(lock); setEditingSize(false); overlayRef.current?.focus(); }} close={() => { void invoke('screenshot_ack_escape').catch(() => {}); setEditingSize(false); overlayRef.current?.focus(); }} /> :
+          <button className="ss-size-label tabular" title="设置位置、尺寸和比例" onClick={() => setEditingSize(true)}>{displayRect.width} × {displayRect.height}{!selection && safeCandidates.length > 1 ? ` · 层级 ${candidateIdx + 1}/${safeCandidates.length}` : ''}{guides ? ' · 网格' : ''}{selection && ' ▾'}</button>}
       </div>}
       {!selection && !dragging && <div className={`ss-discovery${session.intent !== 'capture' ? ` ss-intent-${session.intent}` : ''}`} style={{ left: tipPos.x, top: tipPos.y, maxWidth: Math.max(0, work.width - 32) }}>
         <strong>
@@ -639,19 +760,19 @@ export default function ScreenshotOverlay() {
         <span className="ss-disc-sep" aria-hidden="true" />
         <span className="ss-disc-text">
           {session.intent === 'color'
-            ? '左键/Enter 取色复制 · 滚轮/Shift/1-3 切格式 · 方向键/WASD 1px微调 · Esc 退出'
+            ? '左键/Enter 取色复制 · R 刷新画面 · 滚轮/Shift/1-3 切格式 · 方向键/WASD 1px微调 · Esc 退出'
             : session.intent === 'ocr'
-              ? (config?.ocr_silent ? '框选松手即识别并复制 · 滚轮/Tab 切层级 · F 全屏 · Esc 退出' : '框选松手即识别 · 滚轮/Tab 切层级 · F 全屏 · Esc 退出')
+              ? config?.screenshot_ocr_review ? '框选后按 Enter 识别 · F 全屏 · Esc 退出' : (config?.ocr_silent ? '框选松手即识别并复制 · 滚轮/Tab 切层级 · F 全屏 · Esc 退出' : '框选松手即识别 · 滚轮/Tab 切层级 · F 全屏 · Esc 退出')
               : session.intent === 'translate'
-                ? '框选松手即翻译 · 滚轮/Tab 切层级 · F 全屏 · Esc 退出'
+                ? config?.screenshot_ocr_review ? '框选后按 Enter 翻译 · F 全屏 · Esc 退出' : '框选松手即翻译 · 滚轮/Tab 切层级 · F 全屏 · Esc 退出'
                 : session.intent === 'scroll'
                   ? '框选滚动区后 Enter 开始 · 上下滚轮均可拼接 · Esc 退出'
                   : session.intent === 'gif'
                     ? `框选录制区后 Enter 进入控制条${config?.screenshot_gif_hotkey ? ` · ${config.screenshot_gif_hotkey} 启停` : ''} · Esc 退出`
-                    : '拖拽框选或点击窗口 · 滚轮/Tab 切层级 · F 全屏 · , 上次 · Alt 取消磁吸 · Esc 退出'}
+                    : !smartSelect ? '拖拽框选 · F 全屏 · , 上次 · Esc 退出' : '拖拽框选或点击窗口 · 滚轮/Tab 切层级 · F 全屏 · , 上次 · Alt 取消磁吸 · Esc 退出'}
         </span>
       </div>}
-      {(isColorPick || !selection || dragging) && <div className={`ss-magnifier${isColorPick ? ' ss-color-loupe' : ''}`} style={{ left: magPos.x, top: magPos.y, transform: `scale(${magScale})` }}>
+      {(isColorPick || (config?.screenshot_loupe_enabled !== false && (!selection || dragging))) && <div className={`ss-magnifier${isColorPick ? ' ss-color-loupe' : ''}`} style={{ left: magPos.x, top: magPos.y, transform: `scale(${magScale})` }}>
         <canvas ref={magnifier} width={132} height={132}/>
         {isColorPick ? <>
           <div className="ss-loupe-swatch">
@@ -676,71 +797,76 @@ export default function ScreenshotOverlay() {
           {!selection && <div className="ss-mag-hint">C 取色 · Shift 格式 · 滚轮/Tab 切层级</div>}
         </>}
       </div>}
-      {!isColorPick && selection && !dragging && <div ref={toolbar} className="ss-toolbar" style={{ left: toolbarPos.x, top: toolbarPos.y, maxWidth: Math.max(1, work.width), maxHeight: Math.max(1, work.height) }} onPointerDown={e => e.stopPropagation()}>
-        {(session.intent === 'gif' || session.intent === 'scroll') && (
-          <div className={`ss-intent-banner ss-intent-${session.intent}`}>
-            <span>
-              {session.intent === 'scroll'
-                ? '选区已就绪 · 开始后在绿框内上下滚轮或点自动滚动，滚完点「完成并预览」'
-                : '录制区已就绪 · 下一步进入顶部控制条点「开始录制」，录完点「结束录制」'}
-            </span>
-            <button
-              type="button"
-              disabled={busy}
-              className={session.intent === 'gif' ? 'ss-rec-pill' : 'ss-scroll-pill'}
-              onClick={() => void startLive(session.intent === 'gif' ? 'gif' : 'scroll', selection)}
-            >
-              {session.intent === 'scroll' ? '开始长截图' : '进入录制准备'} <kbd>↵</kbd>
-            </button>
+      {!isColorPick && selection && !dragging && !editingSize && <div ref={toolbar} className="ss-toolbar" style={{ left: toolbarPos.x, top: toolbarPos.y, maxWidth: Math.max(1, work.width), maxHeight: Math.max(1, work.height) }} onPointerDown={e => e.stopPropagation()}>
+        <div className="ss-toolbar-row">
+          <button type="button" className="ss-grip" title="拖动工具栏，双击恢复自动定位" aria-label="移动工具栏"
+            onPointerDown={e => {
+              if (e.button !== 0) return;
+              grip.current = { x: e.clientX - toolbarPos.x, y: e.clientY - toolbarPos.y };
+              e.currentTarget.setPointerCapture(e.pointerId);
+            }}
+            onPointerMove={e => { if (grip.current) setManualPosition({ x: e.clientX - grip.current.x, y: e.clientY - grip.current.y }); }}
+            onLostPointerCapture={() => { grip.current = null; }} onDoubleClick={() => setManualPosition(null)}>
+            <ToolIcon name="grip" />
+          </button>
+          <div ref={setToolbarHost} className="ss-annotation-toolbar"/>
+          <span className="ss-sep" />
+          <div className="ss-actions">
+          {primaryAction !== 'ocr' && <button type="button" disabled={busy} title="提取文字 (O)" aria-label="提取文字" onClick={() => void finish('ocr', selection)}>
+            <ToolIcon name="ocr" />
+          </button>}
+          {primaryAction !== 'translate' && <button type="button" disabled={busy} title="翻译 (T)" aria-label="翻译" onClick={() => void finish('translate', selection)}>
+            <ToolIcon name="translate" />
+          </button>}
+          <button type="button" data-ss-toggle aria-expanded={!!panel} title="截图操作与工具栏设置" aria-label="截图操作与工具栏设置" onClick={() => { document.dispatchEvent(new CustomEvent('hybrid-popup-open')); setPanel(panel ? null : 'actions'); }}>
+            <ToolIcon name="settings" />
+          </button>
+          <span className="ss-sep" />
+          {primaryAction === 'pin' ? copyButton : <button type="button" disabled={busy} title="贴图到桌面 (P / 选区内中键)" aria-label="贴图到桌面" onClick={() => void finish('pin', selection)}>
+            <ToolIcon name="pin" />
+          </button>}
+          {primaryAction === 'save' ? copyButton : <button type="button" disabled={busy} title="一键快速保存 (Ctrl+S)" aria-label="一键快速保存" onClick={() => void finish('save', selection)}>
+            <ToolIcon name="save" />
+          </button>}
+          <button type="button" disabled={busy} className="ss-primary" title={`${primaryLabel} (Enter / 双击)`} onClick={() => void confirmSelection(selection)}>
+            <span>{primaryLabel}</span><ToolIcon name="enter" />
+          </button>
           </div>
-        )}
-        <div ref={setToolbarHost} className="ss-annotation-toolbar"/>
-        <div className="ss-actions">
-          <button type="button" disabled={busy} title="贴图到桌面 (P / 选区内中键)" aria-label="贴图到桌面" onClick={() => void finish('pin', selection)}>
-            <ActIco><path d="M12 17v5" /><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" /></ActIco>
-          </button>
-          <button type="button" disabled={busy} title="提取图片文字 (O)" aria-label="OCR 提取文字" onClick={() => void finish('ocr', selection)}>
-            <ActIco><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2" /><path d="M8 9h8M8 12h8M8 15h5" /></ActIco>
-          </button>
-          <button type="button" disabled={busy} title="原位截图翻译 (T)" aria-label="原位截图翻译" onClick={() => void finish('translate', selection)}>
-            <ActIco><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6" /></ActIco>
-          </button>
-          <span className="ss-sep" />
-          <button type="button" disabled={busy} className={session.intent === 'scroll' ? 'ss-scroll-primary' : undefined} title="长截图：开始后在绿框内上下滚轮或点自动滚动，滚完点「完成并预览」" aria-label="长截图" onClick={() => void startLive('scroll', selection)}>
-            <ActIco><rect x="5" y="3.5" width="14" height="17" rx="2.5" /><path d="M12 7.5v9m0 0-2.8-2.8M12 16.5l2.8-2.8" /></ActIco>
-          </button>
-          <button type="button" disabled={busy} className={session.intent === 'gif' ? 'ss-rec-primary' : undefined} title="GIF 录屏：进入控制条设置帧率/光标后点「开始录制」，录完点「结束录制」" aria-label="录制 GIF" onClick={() => void startLive('gif', selection)}>
-            <ActIco><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3.4" fill="currentColor" stroke="none" /></ActIco>
-          </button>
-          <span className="ss-sep" />
-          <button type="button" disabled={busy} title="一键快速保存 (Ctrl+S)" aria-label="一键快速保存" onClick={() => void finish('save', selection)}>
-            <ActIco><path d="M12 4v11m0 0-4-4m4 4 4-4" /><path d="M4 17v2a1.5 1.5 0 0 0 1.5 1.5h13A1.5 1.5 0 0 0 20 19v-2" /></ActIco>
-          </button>
-          <button type="button" disabled={busy} title="另存为… (Ctrl+Shift+S)" aria-label="另存为" onClick={() => void finish('save_as', selection)}>
-            <ActIco><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /><path d="M12 10.5v5.5m0 0-2.5-2.5M12 16l2.5-2.5" /></ActIco>
-          </button>
-          <span className="ss-sep" />
-          <button type="button" disabled={busy} title="重新选择区域 (Esc)" aria-label="重新选择区域" onClick={() => { setSelection(null); setAnnotationActive(false); }}>
-            <ActIco><path d="M20 12a8 8 0 1 1-2.6-5.9L20 8.5M20 4v4.5h-4.5" /></ActIco>
-          </button>
-          <button type="button" disabled={busy} className="ss-danger" title="退出截图" aria-label="退出截图" onClick={() => void cancel()}>
-            <ActIco><path d="M18 6 6 18M6 6l12 12" /></ActIco>
-          </button>
-          {session.intent === 'gif' ? (
-            <button type="button" disabled={busy} className="ss-rec-primary" title="进入 GIF 录制准备 (Enter)" aria-label="进入 GIF 录制准备" onClick={() => void startLive('gif', selection)}>
-              <ActIco><path d="M5 12.5 9.5 17 19 7.5" strokeWidth={2.2} /></ActIco>
-            </button>
-          ) : session.intent === 'scroll' ? (
-            <button type="button" disabled={busy} className="ss-scroll-primary" title="开始长截图滚动拼接 (Enter)" aria-label="开始长截图" onClick={() => void startLive('scroll', selection)}>
-              <ActIco><path d="M5 12.5 9.5 17 19 7.5" strokeWidth={2.2} /></ActIco>
-            </button>
-          ) : (
-            <button type="button" disabled={busy} className="ss-primary" title="复制到剪贴板 (Enter / 双击)" aria-label="复制到剪贴板" onClick={() => void finish('copy', selection)}>
-              <ActIco><path d="M5 12.5 9.5 17 19 7.5" strokeWidth={2.2} /></ActIco>
-            </button>
-          )}
         </div>
       </div>}
+      {panel && selection && !dragging && !editingSize && <div ref={panelRef} data-hybrid-popup className="ss-operation-panel"
+        style={{ left: panelPosition.x, top: panelPosition.y, width: panelWidth, maxHeight: panelHeight }}
+        onContextMenu={e => { e.stopPropagation(); e.preventDefault(); }} onKeyDown={e => e.stopPropagation()}>
+        {panel === 'customize' ? <>
+          <div className="ss-custom-heading"><strong>自定义工具栏</strong><button type="button" onClick={() => { setPanel(null); overlayRef.current?.focus(); }}>完成</button></div>
+          <ToolbarSettings />
+        </> : <div className="ss-operation-list">
+          <button type="button" onClick={customize}>自定义工具栏</button>
+          {primaryAction !== 'copy' && primaryAction !== 'pin' && primaryAction !== 'save' && copyButton}
+          <button type="button" disabled={busy} onClick={() => void startLive('scroll', selection)}>长截图</button>
+          <button type="button" disabled={busy} onClick={() => void startLive('gif', selection)}>录制 GIF</button>
+          <button type="button" disabled={busy} onClick={() => void finish('save_as', selection)}>另存为… <kbd>Ctrl+Shift+S</kbd></button>
+          <button type="button" disabled={busy} onClick={() => { setSelection(null); setAnnotationActive(false); }}>重新选择</button>
+          <button type="button" disabled={busy} className="ss-danger" onClick={() => void cancel()}>退出截图</button>
+        </div>}
+      </div>}
+      {isColorPick && history.length > 0 && <div className="ss-history" style={{ left: work.x + 12, top: work.y + 54 }}>
+        最近取色{history.map(value => <button key={value} title={`复制 ${value}`} aria-label={`复制 ${value}`} style={{ backgroundColor: value }} onClick={() => pickColor(value)} />)}
+      </div>}
+      {liveWarning && selection && <dialog ref={warningDialog} data-hybrid-popup className="ss-live-warning"
+        aria-labelledby="ss-live-title" aria-describedby="ss-live-detail"
+        style={{ left: work.x + work.width / 2, top: work.y + work.height / 2, maxWidth: work.width - 24 }}
+        onContextMenu={e => { e.preventDefault(); e.stopPropagation(); }}
+        onCancel={e => { e.preventDefault(); void invoke('screenshot_ack_escape').catch(() => {}); setLiveWarning(null); overlayRef.current?.focus(); }}>
+        <strong id="ss-live-title">{liveWarning === 'gif' ? 'GIF 录制' : '长截图'}不会保留当前打码和标注</strong>
+        <p id="ss-live-detail">继续后会重新捕获屏幕原始内容，已遮挡的信息将重新可见。请先在原窗口隐藏敏感内容。</p>
+        <div>
+          <button className="btn" type="button" autoFocus onClick={() => { setLiveWarning(null); overlayRef.current?.focus(); }}>返回编辑</button>
+          <button className="btn danger" type="button" onClick={() => { setLiveWarning(null); void startLive(liveWarning, selection, true); }}>
+            {liveWarning === 'gif' ? '继续录制准备' : '继续长截图'}
+          </button>
+        </div>
+      </dialog>}
       {error && <div className="ss-error" title="点击关闭提示" onClick={() => setError('')}>{error}</div>}
     </>}
   </div>;

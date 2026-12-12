@@ -3,7 +3,6 @@ use crate::{pin, window};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::{
-    ffi::c_void,
     sync::atomic::{AtomicU64, Ordering},
 };
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
@@ -52,6 +51,13 @@ static TOAST: Mutex<Option<ToastSlot>> = Mutex::new(None);
 static TOAST_CREATE: Mutex<()> = Mutex::new(());
 static NEXT_TOAST_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Default)]
+pub struct ToastContext {
+    pub reveal_path: Option<String>,
+    pub ocr_ctx: Option<SilentOcrContext>,
+    pub(crate) color_value: Option<String>,
+}
+
 pub fn show(
     app: &AppHandle,
     kind: &str,
@@ -59,24 +65,26 @@ pub fn show(
     body: impl Into<String>,
     duration_ms: u64,
     actions: Vec<ToastAction>,
-    reveal_path: Option<String>,
-    ocr_ctx: Option<SilentOcrContext>,
+    context: ToastContext,
 ) {
-    show_slot(
-        app,
-        kind,
-        title,
-        body,
+    let payload = ToastPayload {
+        id: NEXT_TOAST_ID.fetch_add(1, Ordering::Relaxed),
+        kind: kind.to_string(),
+        title: title.into(),
+        body: body.into(),
         duration_ms,
         actions,
-        reveal_path,
-        ocr_ctx,
-        None,
-    );
+    };
+    show_slot(app, ToastSlot {
+        payload,
+        reveal_path: context.reveal_path,
+        ocr_ctx: context.ocr_ctx,
+        color_value: context.color_value,
+    });
 }
 
 pub fn show_color(app: &AppHandle, color: String) {
-    show_slot(
+    show(
         app,
         "success",
         "已取色并复制",
@@ -87,39 +95,13 @@ pub fn show_color(app: &AppHandle, color: String) {
             label: "色值面板".into(),
             primary: true,
         }],
-        None,
-        None,
-        Some(color),
+        ToastContext { color_value: Some(color), ..Default::default() },
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn show_slot(
-    app: &AppHandle,
-    kind: &str,
-    title: impl Into<String>,
-    body: impl Into<String>,
-    duration_ms: u64,
-    actions: Vec<ToastAction>,
-    reveal_path: Option<String>,
-    ocr_ctx: Option<SilentOcrContext>,
-    color_value: Option<String>,
-) {
-    let id = NEXT_TOAST_ID.fetch_add(1, Ordering::Relaxed);
-    let payload = ToastPayload {
-        id,
-        kind: kind.to_string(),
-        title: title.into(),
-        body: body.into(),
-        duration_ms,
-        actions,
-    };
-    *TOAST.lock() = Some(ToastSlot {
-        payload: payload.clone(),
-        reveal_path,
-        ocr_ctx,
-        color_value,
-    });
+fn show_slot(app: &AppHandle, slot: ToastSlot) {
+    let payload = slot.payload.clone();
+    *TOAST.lock() = Some(slot);
 
     if let Some(win) = app.get_webview_window(TOAST_LABEL) {
         position_bottom_right(app, &win);
@@ -164,7 +146,7 @@ fn show_slot(
         if let Ok(raw) = win.hwnd() {
             unsafe {
                 let _ = SetWindowDisplayAffinity(
-                    HWND(raw.0 as *mut c_void),
+                    HWND(raw.0),
                     WDA_EXCLUDEFROMCAPTURE,
                 );
             }

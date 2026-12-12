@@ -107,17 +107,17 @@ html[data-window="capture-bar"] #root {
   height: 29px;
   padding: 0 9px;
   border: 1px solid var(--border-strong);
-  border-radius: 6px;
+  border-radius: var(--radius-control, 6px);
   background: var(--elev-pill-bg);
   color: var(--fg);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   cursor: pointer;
   white-space: nowrap;
   transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
-.cb-btns button:hover:not(:disabled) {
+.cb-btns button:where(:not(.primary, .rec, .active)):hover:not(:disabled) {
   background: var(--surface-3);
   border-color: var(--elev-card-border-active, var(--border-strong));
   color: var(--fg);
@@ -129,21 +129,10 @@ html[data-window="capture-bar"] #root {
 }
 
 .cb-btns button.active {
-  background: var(--accent-soft);
+  background: var(--sel-bg);
   border-color: var(--accent-line, var(--accent));
   color: var(--accent);
   font-weight: 500;
-}
-
-.cb-btns button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-fg);
-  font-weight: 600;
-}
-
-.cb-btns button.primary:hover:not(:disabled) {
-  filter: brightness(1.06);
 }
 
 .cb-btns button.rec {
@@ -212,4 +201,14 @@ html[data-window="capture-bar"] #root {
   color: var(--danger);
   font-weight: 500;
   cursor: pointer;
+}
+
+.cb-meta, .cb-btns button, .cb-guide { font-size: var(--text-caption, 12px); }
+.cb-meta.cb-countdown strong { font-size: var(--text-title, 14px); }
+.cb-btns button { transition-duration: var(--motion-fast, 120ms); }
+.cb-btns { min-width: 0; flex-shrink: 1; overflow-x: auto; }
+.cb-btns button { flex-shrink: 0; }
+@media (max-width: 520px) {
+  .cb-guide-right { display: none; }
+  .cb-main { padding-inline: 8px; }
 }

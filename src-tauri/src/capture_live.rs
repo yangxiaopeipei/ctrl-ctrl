@@ -76,7 +76,6 @@ pub enum LivePhase {
     Countdown,
     Recording,
     Paused,
-    Encoding,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -95,12 +94,16 @@ pub struct LiveState {
     pub scroll_dir: i8,
     pub encoding: bool,
     pub countdown: u8,
+    pub countdown_secs: u8,
     pub capture_cursor: bool,
     pub countdown_enabled: bool,
     pub hotkey: String,
     pub approx_mb: f32,
     pub hint: String,
     pub error: Option<String>,
+    pub skipped_frames: usize,
+    pub scroll_problem_y: Option<u32>,
+    pub can_undo: bool,
 }
 
 struct ScrollData {
@@ -114,6 +117,52 @@ struct ScrollData {
     stitched_frames: usize,
     stagnant_auto: u32,
     last_dir: i8,
+}
+
+// Only the sticky edge can be overwritten when extending a capture. Keep at most
+// one edge and the previous viewport instead of cloning the entire stitched image.
+struct ScrollUndo {
+    height: u32,
+    viewport_y: usize,
+    last_dir: i8,
+    prepend: bool,
+    edge: Vec<u8>,
+    frame: Vec<u8>,
+}
+
+impl ScrollUndo {
+    fn before(data: &ScrollData, matched: &ScrollMatch) -> Self {
+        let prepend = matched.delta < 0;
+        let stride = data.width as usize * 4;
+        let rows = if prepend { matched.sticky_top } else { matched.sticky_bot };
+        let len = rows.min(data.frame_h as usize) * stride;
+        let start = if prepend { 0 } else { data.stitched.len() - len };
+        Self {
+            height: data.height,
+            viewport_y: data.viewport_y,
+            last_dir: data.last_dir,
+            prepend,
+            edge: data.stitched[start..start + len].to_vec(),
+            frame: data.prev_frame.clone(),
+        }
+    }
+
+    fn restore(self, data: &mut ScrollData) {
+        let len = self.height as usize * data.width as usize * 4;
+        if self.prepend {
+            let offset = data.stitched.len() - len;
+            data.stitched.copy_within(offset.., 0);
+        }
+        data.stitched.truncate(len);
+        let start = if self.prepend { 0 } else { len - self.edge.len() };
+        data.stitched[start..start + self.edge.len()].copy_from_slice(&self.edge);
+        data.prev_frame = self.frame;
+        data.height = self.height;
+        data.viewport_y = self.viewport_y;
+        data.last_dir = self.last_dir;
+        data.stitched_frames -= 1;
+        data.stagnant_auto = 0;
+    }
 }
 
 struct GifData {
@@ -143,14 +192,19 @@ struct LiveSession {
     paused: Arc<AtomicBool>,
     auto_scroll: Arc<AtomicBool>,
     auto_scroll_gen: Arc<AtomicU64>,
+    scroll_gate: Arc<Mutex<()>>,
     scroll_dir: Arc<AtomicI8>,
     fps: Arc<AtomicU32>,
     capture_cursor: Arc<AtomicBool>,
     countdown_enabled: bool,
+    countdown_secs: u8,
     countdown: u8,
     encoding: bool,
     hint: String,
     error: Option<String>,
+    skipped_frames: usize,
+    scroll_problem_y: Option<u32>,
+    scroll_undo: Option<ScrollUndo>,
     payload: LivePayload,
 }
 
@@ -164,8 +218,7 @@ struct RecordedGif {
     fps: u32,
     capture_cursor: bool,
     countdown_enabled: bool,
-    frames: Vec<(Vec<u8>, u16)>,
-    preview_cache: Vec<Option<Vec<u8>>>,
+    frames: Arc<Vec<(Vec<u8>, u16)>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -183,6 +236,7 @@ pub struct GifPreviewMeta {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct GifEncodeProgress {
+    pub id: u64,
     pub done: usize,
     pub total: usize,
 }
@@ -191,6 +245,7 @@ pub struct GifEncodeProgress {
 pub struct GifExportResult {
     pub path: String,
     pub size_bytes: u64,
+    pub clipboard_error: Option<String>,
 }
 
 struct RecordedScroll {
@@ -199,8 +254,7 @@ struct RecordedScroll {
     width: u32,
     height: u32,
     stitched_frames: usize,
-    rgba: Vec<u8>,
-    png_cache: Option<Vec<u8>>,
+    rgba: Arc<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -215,6 +269,7 @@ pub struct ScrollPreviewMeta {
 pub struct ScrollExportResult {
     pub path: Option<String>,
     pub size_bytes: Option<u64>,
+    pub clipboard_error: Option<String>,
     pub width: u32,
     pub height: u32,
 }
@@ -222,7 +277,29 @@ pub struct ScrollExportResult {
 static LIVE: Mutex<Option<LiveSession>> = Mutex::new(None);
 static PREVIEW_GIF: Mutex<Option<RecordedGif>> = Mutex::new(None);
 static PREVIEW_SCROLL: Mutex<Option<RecordedScroll>> = Mutex::new(None);
-static ENCODE_CANCEL: AtomicBool = AtomicBool::new(false);
+static ACTIVE_ENCODE: Mutex<Option<(u64, Arc<AtomicBool>)>> = Mutex::new(None);
+
+fn cancel_active_encode(id: Option<u64>) {
+    if let Some((job_id, cancel)) = ACTIVE_ENCODE.lock().as_ref() {
+        if id.is_none() || id == Some(*job_id) {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+struct EncodeJob(Arc<AtomicBool>);
+impl Drop for EncodeJob {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_ENCODE.lock();
+        if active.as_ref().is_some_and(|(_, job)| Arc::ptr_eq(job, &self.0)) {
+            *active = None;
+        }
+    }
+}
+
+fn check_encode_cancel(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::SeqCst) { Err("已取消导出".into()) } else { Ok(()) }
+}
 static NEXT_LIVE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn current_elapsed_ms(s: &LiveSession) -> u64 {
@@ -261,12 +338,16 @@ fn snapshot_locked(s: &LiveSession) -> LiveState {
         scroll_dir: s.scroll_dir.load(Ordering::Relaxed),
         encoding: s.encoding,
         countdown: s.countdown,
+        countdown_secs: s.countdown_secs,
         capture_cursor: s.capture_cursor.load(Ordering::Relaxed),
         countdown_enabled: s.countdown_enabled,
         hotkey: config::get().screenshot_gif_hotkey,
         approx_mb,
         hint: s.hint.clone(),
         error: s.error.clone(),
+        skipped_frames: s.skipped_frames,
+        scroll_problem_y: s.scroll_problem_y,
+        can_undo: s.scroll_undo.is_some(),
     }
 }
 
@@ -320,28 +401,43 @@ impl Drop for TopmostPauseGuard {
     }
 }
 
-fn close_preview(app: &AppHandle) {
-    ENCODE_CANCEL.store(true, Ordering::SeqCst);
-    *PREVIEW_GIF.lock() = None;
+fn take_gif_preview_if(slot: &mut Option<RecordedGif>, expected_id: Option<u64>) -> bool {
+    if slot.as_ref().map(|s| s.id) != expected_id {
+        return false;
+    }
+    *slot = None;
+    true
+}
+
+fn close_preview(app: &AppHandle, expected_id: Option<u64>) -> bool {
+    let mut slot = PREVIEW_GIF.lock();
+    if !take_gif_preview_if(&mut slot, expected_id) {
+        return false;
+    }
+    cancel_active_encode(expected_id);
     if let Some(win) = app.get_webview_window(PREVIEW_LABEL) {
         let _ = win.destroy();
     }
+    true
 }
 
-pub fn clear_preview() {
-    ENCODE_CANCEL.store(true, Ordering::SeqCst);
-    *PREVIEW_GIF.lock() = None;
-}
-
-fn close_scroll_preview(app: &AppHandle) {
-    *PREVIEW_SCROLL.lock() = None;
-    if let Some(win) = app.get_webview_window(SCROLL_PREVIEW_LABEL) {
-        let _ = win.destroy();
+fn take_scroll_preview_if(slot: &mut Option<RecordedScroll>, expected_id: Option<u64>) -> bool {
+    if expected_id.is_some_and(|id| slot.as_ref().map(|s| s.id) != Some(id)) {
+        return false;
     }
+    *slot = None;
+    true
 }
 
-pub fn clear_scroll_preview() {
-    *PREVIEW_SCROLL.lock() = None;
+fn close_scroll_preview(app: &AppHandle, expected_id: Option<u64>) {
+    // Keep replacement and destruction serialized: an old export must not destroy
+    // the window after a new preview has been installed.
+    let mut slot = PREVIEW_SCROLL.lock();
+    if take_scroll_preview_if(&mut slot, expected_id) {
+        if let Some(win) = app.get_webview_window(SCROLL_PREVIEW_LABEL) {
+            let _ = win.destroy();
+        }
+    }
 }
 
 pub fn is_running() -> bool {
@@ -380,7 +476,6 @@ pub fn handle_gif_hotkey(app: &AppHandle) -> Result<(), String> {
                 LivePhase::Ready => Some("begin"),
                 LivePhase::Countdown => Some("cancel"),
                 LivePhase::Recording | LivePhase::Paused => Some("stop"),
-                LivePhase::Encoding => Some("ignore"),
             },
             Some(_) => {
                 drop(guard);
@@ -397,7 +492,6 @@ pub fn handle_gif_hotkey(app: &AppHandle) -> Result<(), String> {
             Ok(())
         }
         Some("stop") => live_gif_stop_to_preview(app.clone()),
-        Some("ignore") => Ok(()),
         _ => screenshot::start_capture(app, "gif"),
     }
 }
@@ -562,7 +656,7 @@ fn open_bar(app: &AppHandle, rect: RectPx, kind: LiveKind) -> Result<(), String>
 
     if let Ok(raw) = win.hwnd() {
         unsafe {
-            let _ = SetWindowDisplayAffinity(HWND(raw.0 as *mut c_void), WDA_EXCLUDEFROMCAPTURE);
+            let _ = SetWindowDisplayAffinity(HWND(raw.0), WDA_EXCLUDEFROMCAPTURE);
         }
     }
     window::style_window(&win, window::is_dark());
@@ -688,38 +782,6 @@ fn frame_diff(a: &[u8], b: &[u8], w: u32, h: u32) -> f32 {
     }
 }
 
-/// Full-frame sampled diff (including right edge & small cursor/caret changes) for GIF static-frame deduplication.
-fn gif_frame_diff(a: &[u8], b: &[u8], w: u32, h: u32) -> f32 {
-    if a.len() != b.len() || w == 0 || h == 0 {
-        return 255.0;
-    }
-    let stride = w as usize * 4;
-    let step_x = (w as usize / 160).max(1);
-    let step_y = (h as usize / 90).max(1);
-    let mut sum = 0u64;
-    let mut cnt = 0u64;
-    for y in (0..h as usize).step_by(step_y) {
-        let row = y * stride;
-        for x in (0..w as usize).step_by(step_x) {
-            let i = row + x * 4;
-            let d = a[i].abs_diff(b[i]) as u32
-                + a[i + 1].abs_diff(b[i + 1]) as u32
-                + a[i + 2].abs_diff(b[i + 2]) as u32;
-            // Preserve subtle cursor/caret/typing movements even when mean frame diff is tiny.
-            if d >= 90 {
-                return 10.0;
-            }
-            sum += d as u64;
-            cnt += 3;
-        }
-    }
-    if cnt == 0 {
-        255.0
-    } else {
-        sum as f32 / cnt as f32
-    }
-}
-
 /// Records one newly captured GIF frame into `d`, attributing the elapsed `dt_cs` strictly to the
 /// previously displayed frame and merging static runs without double-counting delays.
 fn push_gif_frame(
@@ -728,67 +790,53 @@ fn push_gif_frame(
     dt_cs: u16,
     nominal_cs: u16,
     after_resume: bool,
-) {
-    if d.frames.is_empty() {
-        if d.frames.len() < MAX_GIF_FRAMES && d.raw_bytes < MAX_GIF_BYTES {
-            d.raw_bytes += scaled.len();
-            d.frames.push((scaled, nominal_cs));
-            d.last_provisional = true;
-        }
-        return;
+) -> bool {
+    push_gif_frame_with_limits(d, scaled, dt_cs, nominal_cs, after_resume, MAX_GIF_FRAMES, MAX_GIF_BYTES)
+}
+
+fn push_gif_frame_with_limits(
+    d: &mut GifData, scaled: Vec<u8>, dt_cs: u16, nominal_cs: u16,
+    after_resume: bool, max_frames: usize, max_bytes: usize,
+) -> bool {
+    let can_allocate = d.frames.len() < max_frames && d.raw_bytes.saturating_add(scaled.len()) <= max_bytes;
+    if after_resume && !can_allocate && d.frames.last().is_some_and(|frame| frame.0 == scaled) {
+        return true;
     }
-    let same = {
-        let prev_rgba = &d.frames.last().unwrap().0;
-        gif_frame_diff(prev_rgba, &scaled, d.width, d.height) < 0.75
-    };
-    if after_resume {
-        if same {
-            if let Some((_, prev_delay)) = d.frames.last_mut() {
-                if *prev_delay as u32 + nominal_cs as u32 <= 300 {
-                    *prev_delay += nominal_cs;
-                    d.last_provisional = true;
-                    return;
-                }
-            }
-        }
-        if d.frames.len() < MAX_GIF_FRAMES && d.raw_bytes < MAX_GIF_BYTES {
-            d.raw_bytes += scaled.len();
-            d.frames.push((scaled, nominal_cs));
-            d.last_provisional = true;
-        }
-        return;
-    }
-    if same {
-        if let Some((_, prev_delay)) = d.frames.last_mut() {
-            if d.last_provisional {
-                *prev_delay = dt_cs;
-                d.last_provisional = false;
-                return;
-            }
-            if *prev_delay as u32 + dt_cs as u32 <= 300 {
-                *prev_delay += dt_cs;
-                return;
-            }
-        }
-        if d.frames.len() < MAX_GIF_FRAMES && d.raw_bytes < MAX_GIF_BYTES {
-            d.raw_bytes += scaled.len();
-            d.frames.push((scaled, dt_cs));
-            d.last_provisional = false;
-        }
-        return;
-    }
-    if let Some((_, prev_delay)) = d.frames.last_mut() {
-        if d.last_provisional {
-            *prev_delay = dt_cs;
-        } else if *prev_delay as u32 + dt_cs as u32 <= 500 {
-            *prev_delay += dt_cs;
-        }
-    }
-    if d.frames.len() < MAX_GIF_FRAMES && d.raw_bytes < MAX_GIF_BYTES {
+    if d.frames.is_empty() || after_resume {
+        if !can_allocate { return false; }
         d.raw_bytes += scaled.len();
         d.frames.push((scaled, nominal_cs));
         d.last_provisional = true;
+        return true;
     }
+    let identical = d.frames.last().unwrap().0 == scaled;
+    let previous = &mut d.frames.last_mut().unwrap().1;
+    let duration = if d.last_provisional { dt_cs as u32 } else { *previous as u32 + dt_cs as u32 };
+    if identical {
+        if duration <= u16::MAX as u32 {
+            *previous = duration as u16;
+            d.last_provisional = false;
+            return true;
+        }
+        // Split a long static run only when its GIF delay field overflows.
+        if !can_allocate {
+            *previous = u16::MAX;
+            d.last_provisional = false;
+            return false;
+        }
+        *previous = u16::MAX;
+        d.raw_bytes += scaled.len();
+        d.frames.push((scaled, (duration - u16::MAX as u32) as u16));
+        d.last_provisional = false;
+        return true;
+    }
+    *previous = duration.min(u16::MAX as u32) as u16;
+    d.last_provisional = false;
+    if !can_allocate { return false; }
+    d.raw_bytes += scaled.len();
+    d.frames.push((scaled, nominal_cs));
+    d.last_provisional = true;
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1081,6 +1129,10 @@ fn fit_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
 
 /// Bilinear RGBA downscale for crisp UI text in resized GIFs.
 fn downscale_rgba_bilinear(rgba: &[u8], w: u32, h: u32, max_dim: u32) -> (Vec<u8>, u32, u32) {
+    resize_pixels(rgba, w, h, max_dim, false)
+}
+
+pub(crate) fn resize_pixels(rgba: &[u8], w: u32, h: u32, max_dim: u32, keep_alpha: bool) -> (Vec<u8>, u32, u32) {
     let (dw, dh) = fit_dims(w, h, max_dim);
     if dw == w && dh == h {
         return (rgba.to_vec(), w, h);
@@ -1115,14 +1167,14 @@ fn downscale_rgba_bilinear(rgba: &[u8], w: u32, h: u32, max_dim: u32) -> (Vec<u8
             let w01 = wx0 * wy;
             let w11 = wx * wy;
             let di = drow + x * 4;
-            for c in 0..3 {
+            out[di + 3] = 255;
+            for c in 0..(if keep_alpha { 4 } else { 3 }) {
                 let v = rgba[i00 + c] as f32 * w00
                     + rgba[i10 + c] as f32 * w10
                     + rgba[i01 + c] as f32 * w01
                     + rgba[i11 + c] as f32 * w11;
                 out[di + c] = v.round().clamp(0.0, 255.0) as u8;
             }
-            out[di + 3] = 255;
         }
     }
     (out, dw, dh)
@@ -1244,7 +1296,7 @@ pub async fn screenshot_start_scroll(
     let abs = screenshot::consume_session_rect(&window, session_id, rect)?;
     let app = window.app_handle().clone();
     stop_existing(&app);
-    close_scroll_preview(&app);
+    close_scroll_preview(&app, None);
     std::thread::sleep(Duration::from_millis(60));
     let initial = match unsafe { screenshot::capture_pixels(abs.x, abs.y, abs.width, abs.height) } {
         Ok(px) => px,
@@ -1256,8 +1308,7 @@ pub async fn screenshot_start_scroll(
                 err.clone(),
                 4200,
                 vec![],
-                None,
-                None,
+                crate::capture_toast::ToastContext::default(),
             );
             return Err(err);
         }
@@ -1267,6 +1318,7 @@ pub async fn screenshot_start_scroll(
     let paused = Arc::new(AtomicBool::new(false));
     let auto_scroll = Arc::new(AtomicBool::new(false));
     let auto_scroll_gen = Arc::new(AtomicU64::new(0));
+    let scroll_gate = Arc::new(Mutex::new(()));
     let scroll_dir = Arc::new(AtomicI8::new(1));
     let fps = Arc::new(AtomicU32::new(6));
     let capture_cursor = Arc::new(AtomicBool::new(false));
@@ -1284,14 +1336,19 @@ pub async fn screenshot_start_scroll(
         paused: paused.clone(),
         auto_scroll: auto_scroll.clone(),
         auto_scroll_gen: auto_scroll_gen.clone(),
+        scroll_gate: scroll_gate.clone(),
         scroll_dir: scroll_dir.clone(),
         fps,
         capture_cursor,
         countdown_enabled: false,
+        countdown_secs: 0,
         countdown: 0,
         encoding: false,
         hint: "绿框内上下滚轮均可手动拼接，或点「自动滚动」；滚完点「完成并预览」".into(),
         error: None,
+        skipped_frames: 0,
+        scroll_problem_y: None,
+        scroll_undo: None,
         payload: LivePayload::Scroll(ScrollData {
             width: abs.width,
             height: abs.height,
@@ -1314,8 +1371,7 @@ pub async fn screenshot_start_scroll(
             err.clone(),
             4200,
             vec![],
-            None,
-            None,
+            crate::capture_toast::ToastContext::default(),
         );
         return Err(err);
     }
@@ -1339,6 +1395,10 @@ pub async fn screenshot_start_scroll(
         };
 
         while !stop.load(Ordering::Relaxed) {
+            let _gate = scroll_gate.lock();
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
             let mut is_auto = auto_scroll.load(Ordering::Relaxed);
             let cur_dir = scroll_dir.load(Ordering::Relaxed);
             if paused.load(Ordering::Relaxed) {
@@ -1384,12 +1444,20 @@ pub async fn screenshot_start_scroll(
                 if is_auto {
                     send_wheel(cur_dir, abs.height);
                     let anchor = auto_anchor;
-                    for _ in 0..6 {
-                        std::thread::sleep(Duration::from_millis(40));
-                        if stop.load(Ordering::Relaxed)
-                            || paused.load(Ordering::Relaxed)
-                            || !auto_scroll.load(Ordering::Relaxed)
-                        {
+                    let interval = config::get().scroll_interval_ms.clamp(20, 5000) as u64;
+                    let mut waited = 0;
+                    while waited < interval {
+                        let step = (interval - waited).min(40);
+                        std::thread::sleep(Duration::from_millis(step));
+                        waited += step;
+                        if stop.load(Ordering::SeqCst) {
+                            // Let the wheel movement settle before the finisher captures it.
+                            std::thread::sleep(Duration::from_millis(interval - waited));
+                            auto_anchor = None;
+                            is_auto = false;
+                            break;
+                        }
+                        if paused.load(Ordering::Relaxed) || !auto_scroll.load(Ordering::Relaxed) {
                             auto_anchor = None;
                             is_auto = false;
                             break;
@@ -1428,8 +1496,16 @@ pub async fn screenshot_start_scroll(
                         !is_auto || (cur_dir >= 0 && m.delta > 0) || (cur_dir < 0 && m.delta < 0)
                     });
                     if let Some(m) = valid {
+                        let extends = if m.delta > 0 {
+                            d.viewport_y.saturating_add(m.delta as usize).saturating_add(d.frame_h as usize) > d.height as usize
+                        } else {
+                            m.delta < 0 && (-m.delta) as usize > d.viewport_y
+                        };
+                        let previous = extends.then(|| ScrollUndo::before(d, &m));
                         match apply_scroll_frame(d, frame, m) {
                             ScrollApply::Extended => {
+                                s.scroll_undo = previous;
+                                s.scroll_problem_y = None;
                                 d.stagnant_auto = 0;
                                 s.hint = format!("已拼接 {} 帧", d.stitched_frames);
                                 Some(snapshot_locked(s))
@@ -1447,6 +1523,18 @@ pub async fn screenshot_start_scroll(
                                 Some(snapshot_locked(s))
                             }
                         }
+                    } else if frame_diff(&d.prev_frame, &frame, d.width, d.frame_h) >= 0.6 {
+                        auto_scroll.store(false, Ordering::Relaxed);
+                        auto_anchor = None;
+                        d.stagnant_auto = 0;
+                        let problem_y = d.viewport_y.min(d.height as usize) as u32;
+                        if s.scroll_problem_y == Some(problem_y) && !is_auto {
+                            None
+                        } else {
+                            s.scroll_problem_y = Some(problem_y);
+                            s.hint = format!("画面在约 {problem_y} px 处变化但无法匹配；请滚回上一位置后慢速重试，或完成预览");
+                            Some(snapshot_locked(s))
+                        }
                     } else if is_auto {
                         d.stagnant_auto += 1;
                         if d.stagnant_auto >= 3 {
@@ -1454,9 +1542,9 @@ pub async fn screenshot_start_scroll(
                             auto_anchor = None;
                             d.stagnant_auto = 0;
                             s.hint = if cur_dir < 0 {
-                                "已自动滚到顶部，请点「完成并预览」裁剪或直接复制/保存".into()
+                                "画面未变化，可能已到顶部；可继续重试或完成预览".into()
                             } else {
-                                "已自动滚到底部，请点「完成并预览」裁剪或直接复制/保存".into()
+                                "画面未变化，可能已到底部；可继续重试或完成预览".into()
                             };
                             Some(snapshot_locked(s))
                         } else {
@@ -1484,12 +1572,16 @@ fn start_gif_ready(
     fps: Option<u32>,
     capture_cursor_opt: Option<bool>,
     countdown_opt: Option<bool>,
+    close_existing_preview: bool,
 ) -> Result<(), String> {
     stop_existing(app);
-    close_preview(app);
+    if close_existing_preview {
+        let id = PREVIEW_GIF.lock().as_ref().map(|g| g.id);
+        close_preview(app, id);
+    }
     let cfg = config::get();
     let (gw, gh) = fit_dims(abs.width, abs.height, MAX_GIF_DIM);
-    let target_fps = fps.unwrap_or(12).clamp(5, 20);
+    let target_fps = fps.unwrap_or(cfg.gif_default_fps).clamp(5, 20);
     let use_cursor = capture_cursor_opt.unwrap_or(cfg.gif_capture_cursor);
     let use_countdown = countdown_opt.unwrap_or(cfg.gif_countdown);
     let id = NEXT_LIVE_ID.fetch_add(1, Ordering::Relaxed);
@@ -1497,6 +1589,7 @@ fn start_gif_ready(
     let paused = Arc::new(AtomicBool::new(false));
     let auto_scroll = Arc::new(AtomicBool::new(false));
     let auto_scroll_gen = Arc::new(AtomicU64::new(0));
+    let scroll_gate = Arc::new(Mutex::new(()));
     let scroll_dir = Arc::new(AtomicI8::new(1));
     let fps_atom = Arc::new(AtomicU32::new(target_fps));
     let capture_cursor = Arc::new(AtomicBool::new(use_cursor));
@@ -1514,14 +1607,19 @@ fn start_gif_ready(
         paused,
         auto_scroll,
         auto_scroll_gen,
+        scroll_gate,
         scroll_dir,
         fps: fps_atom,
         capture_cursor,
         countdown_enabled: use_countdown,
+        countdown_secs: cfg.gif_countdown_secs.min(60) as u8,
         countdown: 0,
         encoding: false,
         hint: "确认参数后点「开始录制」开录，录完点「结束录制」进入剪辑".into(),
         error: None,
+        skipped_frames: 0,
+        scroll_problem_y: None,
+        scroll_undo: None,
         payload: LivePayload::Gif(GifData {
             width: gw,
             height: gh,
@@ -1540,8 +1638,7 @@ fn start_gif_ready(
             err.clone(),
             4200,
             vec![],
-            None,
-            None,
+            crate::capture_toast::ToastContext::default(),
         );
         return Err(err);
     }
@@ -1560,7 +1657,7 @@ pub async fn screenshot_start_gif(
     }
     let abs = screenshot::consume_session_rect(&window, session_id, rect)?;
     let app = window.app_handle().clone();
-    start_gif_ready(&app, abs, fps, None, None)
+    start_gif_ready(&app, abs, fps, None, None, true)
 }
 
 #[tauri::command]
@@ -1599,16 +1696,16 @@ pub fn live_gif_reselect(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn live_gif_begin(app: AppHandle) -> Result<LiveState, String> {
-    let (id, abs, stop, paused, fps_atom, capture_cursor, border_hwnd, use_countdown, init_state) = {
+    let (id, abs, stop, paused, fps_atom, capture_cursor, border_hwnd, countdown_secs, init_state) = {
         let mut guard = LIVE.lock();
         let s = guard
             .as_mut()
             .filter(|s| s.kind == LiveKind::Gif && s.phase == LivePhase::Ready)
             .ok_or("当前不处于录制就绪状态")?;
-        let use_cd = s.countdown_enabled;
+        let use_cd = s.countdown_enabled && s.countdown_secs > 0;
         if use_cd {
             s.phase = LivePhase::Countdown;
-            s.countdown = 3;
+            s.countdown = s.countdown_secs;
             s.hint = "准备开始…".into();
             set_border_color(&s.border_hwnd, COLOR_AMBER);
         } else {
@@ -1629,7 +1726,7 @@ pub fn live_gif_begin(app: AppHandle) -> Result<LiveState, String> {
             s.fps.clone(),
             s.capture_cursor.clone(),
             s.border_hwnd.clone(),
-            use_cd,
+            if use_cd { s.countdown_secs } else { 0 },
             st,
         )
     };
@@ -1637,8 +1734,8 @@ pub fn live_gif_begin(app: AppHandle) -> Result<LiveState, String> {
 
     let app_thread = app.clone();
     std::thread::spawn(move || {
-        if use_countdown {
-            for sec in (1..=3u8).rev() {
+        if countdown_secs > 0 {
+            for sec in (1..=countdown_secs).rev() {
                 let st = {
                     let mut guard = LIVE.lock();
                     let Some(s) = guard.as_mut().filter(|s| s.id == id) else {
@@ -1656,7 +1753,7 @@ pub fn live_gif_begin(app: AppHandle) -> Result<LiveState, String> {
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(85));
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
             if stop.load(Ordering::Relaxed) {
@@ -1704,6 +1801,11 @@ pub fn live_gif_begin(app: AppHandle) -> Result<LiveState, String> {
             let nominal_cs = ((100 + cur_fps / 2) / cur_fps).clamp(4, 100) as u16;
             let after_resume = was_paused && !first;
             was_paused = false;
+            let missed = if !first && !after_resume {
+                (last_tick.elapsed().as_millis() / interval.as_millis()).saturating_sub(1) as usize
+            } else {
+                0
+            };
             let dt_cs = if first {
                 first = false;
                 last_tick = Instant::now();
@@ -1711,16 +1813,39 @@ pub fn live_gif_begin(app: AppHandle) -> Result<LiveState, String> {
             } else {
                 let dt_ms = last_tick.elapsed().as_millis() as u64;
                 last_tick = Instant::now();
-                ((dt_ms + 5) / 10).clamp(4, 100) as u16
+                ((dt_ms + 5) / 10).clamp(4, u16::MAX as u64) as u16
             };
 
             let draw_cursor = capture_cursor.load(Ordering::Relaxed);
-            let Ok(raw) = (unsafe {
+            let raw = match unsafe {
                 screenshot::capture_pixels_opts(abs.x, abs.y, abs.width, abs.height, draw_cursor)
-            }) else {
-                continue;
+            } {
+                Ok(raw) => raw,
+                Err(err) => {
+                    let state = {
+                        let mut guard = LIVE.lock();
+                        guard.as_mut().filter(|s| s.id == id && !stop.load(Ordering::SeqCst)).map(|s| {
+                            s.skipped_frames = s.skipped_frames.saturating_add(missed + 1);
+                            paused.store(true, Ordering::SeqCst);
+                            if let Some(seg) = s.segment_started_at.take() {
+                                s.recorded_ms += seg.elapsed().as_millis() as u64;
+                            }
+                            s.phase = LivePhase::Paused;
+                            s.error = Some(format!("画面捕获失败：{err}"));
+                            s.hint = "录制已暂停，可重试或结束录制".into();
+                            set_border_color(&s.border_hwnd, COLOR_AMBER);
+                            snapshot_locked(s)
+                        })
+                    };
+                    if let Some(st) = state { emit_state(&app_thread, &st); }
+                    continue;
+                }
             };
-            let (scaled, _, _) = downscale_rgba_bilinear(&raw, abs.width, abs.height, MAX_GIF_DIM);
+            let scaled = if abs.width.max(abs.height) <= MAX_GIF_DIM {
+                raw
+            } else {
+                downscale_rgba_bilinear(&raw, abs.width, abs.height, MAX_GIF_DIM).0
+            };
 
             let maybe_state = {
                 let mut guard = LIVE.lock();
@@ -1730,9 +1855,9 @@ pub fn live_gif_begin(app: AppHandle) -> Result<LiveState, String> {
                 if s.encoding {
                     break;
                 }
+                s.skipped_frames = s.skipped_frames.saturating_add(missed);
                 if let LivePayload::Gif(d) = &mut s.payload {
-                    push_gif_frame(d, scaled, dt_cs, nominal_cs, after_resume);
-                    if d.frames.len() >= MAX_GIF_FRAMES || d.raw_bytes >= MAX_GIF_BYTES {
+                    if !push_gif_frame(d, scaled, dt_cs, nominal_cs, after_resume) {
                         paused.store(true, Ordering::Relaxed);
                         if let Some(seg) = s.segment_started_at.take() {
                             s.recorded_ms += seg.elapsed().as_millis() as u64;
@@ -1822,6 +1947,34 @@ pub fn live_set_scroll_dir(app: AppHandle, dir: i8) -> Option<LiveState> {
 }
 
 #[tauri::command]
+pub fn live_scroll_undo(app: AppHandle) -> Result<LiveState, String> {
+    let (id, gate) = {
+        let guard = LIVE.lock();
+        let s = guard.as_ref().filter(|s| s.kind == LiveKind::Scroll).ok_or("当前没有长截图")?;
+        (s.id, s.scroll_gate.clone())
+    };
+    let _gate = gate.lock();
+    let mut guard = LIVE.lock();
+    let s = guard.as_mut().filter(|s| s.id == id).ok_or("长截图已结束")?;
+    let previous = s.scroll_undo.take().ok_or("没有可撤销的拼接")?;
+    let LivePayload::Scroll(data) = &mut s.payload else { return Err("当前没有长截图".into()) };
+    previous.restore(data);
+    s.auto_scroll.store(false, Ordering::SeqCst);
+    s.paused.store(true, Ordering::SeqCst);
+    if let Some(seg) = s.segment_started_at.take() {
+        s.recorded_ms += seg.elapsed().as_millis() as u64;
+    }
+    s.phase = LivePhase::Paused;
+    s.scroll_problem_y = None;
+    s.hint = "已撤销上一次拼接并暂停；请滚回上一位置后继续".into();
+    set_border_color(&s.border_hwnd, COLOR_AMBER);
+    let st = snapshot_locked(s);
+    drop(guard);
+    emit_state(&app, &st);
+    Ok(st)
+}
+
+#[tauri::command]
 pub fn live_toggle_pause(app: AppHandle) -> Option<LiveState> {
     let mut guard = LIVE.lock();
     let s = guard.as_mut()?;
@@ -1839,6 +1992,7 @@ pub fn live_toggle_pause(app: AppHandle) -> Option<LiveState> {
         set_border_color(&s.border_hwnd, COLOR_AMBER);
         s.hint = "已暂停".into();
     } else {
+        s.error = None;
         s.segment_started_at = Some(Instant::now());
         s.phase = LivePhase::Recording;
         set_border_color(
@@ -1909,8 +2063,9 @@ pub fn live_gif_stop_to_preview(app: AppHandle) -> Result<(), String> {
     let countdown_enabled = session.countdown_enabled;
     if let LivePayload::Gif(d) = session.payload {
         let (pw, ph) = fit_dims(d.width, d.height, PREVIEW_MAX_DIM);
-        let n = d.frames.len();
-        *PREVIEW_GIF.lock() = Some(RecordedGif {
+        let mut slot = PREVIEW_GIF.lock();
+        cancel_active_encode(None);
+        *slot = Some(RecordedGif {
             id: session.id,
             rect,
             width: d.width,
@@ -1920,11 +2075,11 @@ pub fn live_gif_stop_to_preview(app: AppHandle) -> Result<(), String> {
             fps,
             capture_cursor,
             countdown_enabled,
-            frames: d.frames,
-            preview_cache: vec![None; n],
+            frames: Arc::new(d.frames),
         });
+        drop(slot);
         if let Err(err) = open_preview_window(&app, rect) {
-            clear_preview();
+            close_preview(&app, Some(session.id));
             capture_toast::show(
                 &app,
                 "warn",
@@ -1932,8 +2087,7 @@ pub fn live_gif_stop_to_preview(app: AppHandle) -> Result<(), String> {
                 err.clone(),
                 4200,
                 vec![],
-                None,
-                None,
+                crate::capture_toast::ToastContext::default(),
             );
             return Err(err);
         }
@@ -1998,15 +2152,24 @@ fn extract_and_patch_rect(
     (sub, bw as u16, bh as u16)
 }
 
+struct GifEncodeOptions {
+    max_dim: u32,
+    speed_mul: f64,
+    speed_quality: i32,
+    loop_count: u16,
+}
+
+type PendingGifFrame = (Vec<u8>, u16, u16, u16, u16, u32);
+
 fn encode_gif_range(
     width: u32,
     height: u32,
     frames: &[(Vec<u8>, u16)],
-    max_dim: u32,
-    speed_mul: f64,
-    speed_quality: i32,
+    options: GifEncodeOptions,
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(usize, usize),
 ) -> Result<Vec<u8>, String> {
+    let GifEncodeOptions { max_dim, speed_mul, speed_quality, loop_count } = options;
     if frames.is_empty() {
         return Err("没有可导出的画面帧".into());
     }
@@ -2022,37 +2185,38 @@ fn encode_gif_range(
     {
         let mut encoder = gif::Encoder::new(&mut out, w, h, &[]).map_err(|e| e.to_string())?;
         encoder
-            .set_repeat(gif::Repeat::Infinite)
+            .set_repeat(if loop_count == 0 { gif::Repeat::Infinite } else { gif::Repeat::Finite(loop_count) })
             .map_err(|e| e.to_string())?;
 
         let mut canvas: Option<Vec<u8>> = None;
         // Pending `(rgba, left, top, fw, fh, delay_cs)` lets identical consecutive downscaled frames coalesce.
-        let mut pending: Option<(Vec<u8>, u16, u16, u16, u16, u16)> = None;
+        let mut pending: Option<PendingGifFrame> = None;
 
         let flush = |enc: &mut gif::Encoder<&mut Vec<u8>>,
-                     pend: &mut Option<(Vec<u8>, u16, u16, u16, u16, u16)>|
+                     pend: &mut Option<PendingGifFrame>|
          -> Result<(), String> {
-            if let Some((mut buf, left, top, fw, fh, delay_cs)) = pend.take() {
+            if let Some((mut buf, left, top, fw, fh, mut delay_cs)) = pend.take() {
                 let mut frame = gif::Frame::from_rgba_speed(fw, fh, &mut buf, speed_quality);
                 frame.left = left;
                 frame.top = top;
-                frame.delay = delay_cs;
                 frame.dispose = gif::DisposalMethod::Keep;
-                enc.write_frame(&frame).map_err(|e| e.to_string())?;
+                while delay_cs > 0 {
+                    frame.delay = delay_cs.min(u16::MAX as u32) as u16;
+                    enc.write_frame(&frame).map_err(|e| e.to_string())?;
+                    delay_cs -= frame.delay as u32;
+                }
             }
             Ok(())
         };
 
         for (idx, (rgba, delay)) in frames.iter().enumerate() {
-            if ENCODE_CANCEL.load(Ordering::SeqCst) {
-                return Err("已取消导出".into());
-            }
-            let (cur, _, _) = if ew != width || eh != height {
-                downscale_rgba_bilinear(rgba, width, height, max_dim)
+            check_encode_cancel(cancel)?;
+            let cur = if ew != width || eh != height {
+                Cow::Owned(downscale_rgba_bilinear(rgba, width, height, max_dim).0)
             } else {
-                (rgba.clone(), width, height)
+                Cow::Borrowed(rgba.as_slice())
             };
-            let delay_cs = ((*delay as f64 / mul).round() as u16).clamp(2, 500);
+            let delay_cs = ((*delay as f64 / mul).round() as u32).max(2);
 
             if let Some(prev_canvas) = canvas.as_mut() {
                 if let Some((mut x0, mut y0, mut x1, mut y1)) =
@@ -2078,26 +2242,29 @@ fn encode_gif_range(
                         extract_and_patch_rect(&cur, prev_canvas, ew_u, x0, y0, x1, y1);
                     pending = Some((sub, x0 as u16, y0 as u16, bw, bh, delay_cs));
                 } else if let Some(ref mut p) = pending {
-                    if p.5 as u32 + delay_cs as u32 <= 500 {
-                        p.5 += delay_cs;
-                    } else {
-                        flush(&mut encoder, &mut pending)?;
-                        let pw = ew_u.min(2) - 1;
-                        let ph = eh_u.min(2) - 1;
-                        let (sub, bw, bh) =
-                            extract_and_patch_rect(&cur, prev_canvas, ew_u, 0, 0, pw, ph);
-                        pending = Some((sub, 0, 0, bw, bh, delay_cs));
-                    }
+                    p.5 = p.5.saturating_add(delay_cs);
                 }
             } else {
-                canvas = Some(cur.clone());
-                pending = Some((cur, 0, 0, w, h, delay_cs));
+                canvas = Some(cur.to_vec());
+                pending = Some((cur.into_owned(), 0, 0, w, h, delay_cs));
             }
             on_progress(idx + 1, total);
         }
+        check_encode_cancel(cancel)?;
         flush(&mut encoder, &mut pending)?;
     }
+    check_encode_cancel(cancel)?;
     Ok(out)
+}
+
+// A failed metadata transfer must still allow the preview to close by ID.
+#[tauri::command]
+pub fn preview_session_id(window: WebviewWindow) -> Option<u64> {
+    match window.label() {
+        PREVIEW_LABEL => PREVIEW_GIF.lock().as_ref().map(|g| g.id),
+        SCROLL_PREVIEW_LABEL => PREVIEW_SCROLL.lock().as_ref().map(|s| s.id),
+        _ => None,
+    }
 }
 
 #[tauri::command]
@@ -2120,61 +2287,70 @@ pub fn gif_preview_get_meta() -> Option<GifPreviewMeta> {
 }
 
 #[tauri::command]
-pub async fn gif_preview_get_frame(index: usize) -> Result<tauri::ipc::Response, String> {
+pub async fn gif_preview_get_frame(id: u64, index: usize) -> Result<tauri::ipc::Response, String> {
     let work = {
         let guard = PREVIEW_GIF.lock();
-        let g = guard.as_ref().ok_or("预览已失效")?;
+        let g = guard.as_ref().filter(|g| g.id == id).ok_or("预览已失效")?;
         if index >= g.frames.len() {
             return Err("帧索引越界".into());
         }
         if g.preview_width == g.width && g.preview_height == g.height {
             return Ok(tauri::ipc::Response::new(g.frames[index].0.clone()));
         }
-        if let Some(cached) = &g.preview_cache[index] {
-            return Ok(tauri::ipc::Response::new(cached.clone()));
-        }
-        (g.id, g.width, g.height, g.frames[index].0.clone())
+        (g.width, g.height, Arc::clone(&g.frames))
     };
-    let (id, w, h, src) = work;
+    let (w, h, frames) = work;
     let scaled = tauri::async_runtime::spawn_blocking(move || {
-        downscale_rgba_bilinear(&src, w, h, PREVIEW_MAX_DIM).0
+        downscale_rgba_bilinear(&frames[index].0, w, h, PREVIEW_MAX_DIM).0
     })
     .await
     .map_err(|e| e.to_string())?;
-    if let Some(g) = PREVIEW_GIF.lock().as_mut().filter(|g| g.id == id) {
-        if index < g.preview_cache.len() {
-            g.preview_cache[index] = Some(scaled.clone());
-        }
-    }
     Ok(tauri::ipc::Response::new(scaled))
 }
 
 #[tauri::command]
-pub fn gif_preview_cancel_encode() {
-    ENCODE_CANCEL.store(true, Ordering::SeqCst);
+pub fn gif_preview_cancel_encode(id: u64) {
+    cancel_active_encode(Some(id));
 }
 
-#[tauri::command]
-pub async fn gif_preview_export(
-    app: AppHandle,
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GifExportRequest {
     start_frame: usize,
     end_frame: usize,
     max_dim: u32,
     speed_mul: f64,
     quality: String,
+    loop_count: Option<u16>,
     action: String,
+}
+
+#[tauri::command]
+pub async fn gif_preview_export(
+    app: AppHandle,
+    id: u64,
+    options: GifExportRequest,
 ) -> Result<Option<GifExportResult>, String> {
-    ENCODE_CANCEL.store(false, Ordering::SeqCst);
-    let (width, height, slice) = {
+    let GifExportRequest {
+        start_frame, end_frame, max_dim, speed_mul, quality, loop_count, action,
+    } = options;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (width, height, frames, start, end) = {
         let guard = PREVIEW_GIF.lock();
-        let g = guard.as_ref().ok_or("没有可导出的 GIF 数据")?;
+        let g = guard.as_ref().filter(|g| g.id == id).ok_or("没有可导出的 GIF 数据")?;
         if g.frames.is_empty() {
             return Err("没有可导出的帧".into());
         }
+        let mut active = ACTIVE_ENCODE.lock();
+        if active.as_ref().is_some_and(|(job_id, flag)| *job_id == id || !flag.load(Ordering::SeqCst)) {
+            return Err("正在导出 GIF".into());
+        }
+        *active = Some((id, cancel.clone()));
         let s = start_frame.min(g.frames.len() - 1);
         let e = end_frame.min(g.frames.len() - 1).max(s);
-        (g.width, g.height, g.frames[s..=e].to_vec())
+        (g.width, g.height, Arc::clone(&g.frames), s, e)
     };
+    let job = EncodeJob(cancel.clone());
     let speed_q = match quality.as_str() {
         "high" => 5,
         "small" => 22,
@@ -2182,47 +2358,51 @@ pub async fn gif_preview_export(
     };
     let app_prog = app.clone();
     let res = tauri::async_runtime::spawn_blocking(move || -> Result<Option<GifExportResult>, String> {
+        let _job = job;
         let mut last_emit = Instant::now() - Duration::from_millis(200);
         let bytes = encode_gif_range(
             width,
             height,
-            &slice,
-            max_dim,
-            speed_mul,
-            speed_q,
+            &frames[start..=end],
+            GifEncodeOptions { max_dim, speed_mul, speed_quality: speed_q, loop_count: loop_count.unwrap_or(0) },
+            &cancel,
             |done, total| {
                 if done == total || last_emit.elapsed() >= Duration::from_millis(60) {
                     last_emit = Instant::now();
                     if let Some(w) = app_prog.get_webview_window(PREVIEW_LABEL) {
-                        let _ = w.emit("gif-encode-progress", GifEncodeProgress { done, total });
+                        let _ = w.emit("gif-encode-progress", GifEncodeProgress { id, done, total });
                     }
                 }
             },
         )?;
+        drop(frames);
+        check_encode_cancel(&cancel)?;
         let size_bytes = bytes.len() as u64;
         let path = match action.as_str() {
             "save_as" => {
                 let _topmost = TopmostPauseGuard::pause(app_prog.get_webview_window(PREVIEW_LABEL));
-                let Some(p) = screenshot::save_gif_as(&bytes)? else {
+                let Some(p) = screenshot::save_gif_as(&bytes, &cancel)? else {
                     return Ok(None);
                 };
                 p
             }
             "save" | "reveal" => {
                 let dir = screenshot::configured_save_dir()?;
+                check_encode_cancel(&cancel)?;
                 screenshot::save_new(&dir, &bytes, "gif")?
                     .to_string_lossy()
                     .into_owned()
             }
             _ => return Err("不支持的导出操作".into()),
         };
-        let _ = clipboard::copy_files(&[&path]);
+        check_encode_cancel(&cancel)?;
+        let clipboard_error = clipboard::copy_files(&[&path]).err().map(|e| e.to_string());
         if action == "reveal" {
             let _ = std::process::Command::new("explorer.exe")
                 .arg(format!("/select,{path}"))
                 .spawn();
         }
-        Ok(Some(GifExportResult { path, size_bytes }))
+        Ok(Some(GifExportResult { path, size_bytes, clipboard_error }))
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -2230,19 +2410,19 @@ pub async fn gif_preview_export(
 }
 
 #[tauri::command]
-pub async fn gif_preview_rerecord(app: AppHandle) -> Result<(), String> {
+pub async fn gif_preview_rerecord(app: AppHandle, id: u64) -> Result<(), String> {
     let (rect, fps, capture_cursor, countdown_enabled) = {
         let guard = PREVIEW_GIF.lock();
-        let g = guard.as_ref().ok_or("预览已失效")?;
+        let g = guard.as_ref().filter(|g| g.id == id).ok_or("预览已失效")?;
         (g.rect, g.fps, g.capture_cursor, g.countdown_enabled)
     };
-    close_preview(&app);
-    start_gif_ready(&app, rect, Some(fps), Some(capture_cursor), Some(countdown_enabled))
+    if !close_preview(&app, Some(id)) { return Err("预览已失效".into()); }
+    start_gif_ready(&app, rect, Some(fps), Some(capture_cursor), Some(countdown_enabled), false)
 }
 
 #[tauri::command]
-pub fn gif_preview_close(app: AppHandle) {
-    close_preview(&app);
+pub fn gif_preview_close(app: AppHandle, id: Option<u64>) {
+    close_preview(&app, id);
 }
 
 fn open_scroll_preview_window(app: &AppHandle, rect: RectPx) -> Result<(), String> {
@@ -2302,7 +2482,7 @@ fn crop_rgba_region(
     top: u32,
     right: u32,
     bottom: u32,
-) -> Result<(Vec<u8>, u32, u32), String> {
+) -> Result<(Cow<'_, [u8]>, u32, u32), String> {
     if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
         return Err("长截图数据无效".into());
     }
@@ -2312,35 +2492,77 @@ fn crop_rgba_region(
     let b = bottom.clamp(t + 1, height);
     let cw = r - l;
     let ch = b - t;
-    if cw == width && ch == height && l == 0 && t == 0 {
-        return Ok((rgba.to_vec(), width, height));
-    }
     let stride = width as usize * 4;
+    if cw == width {
+        return Ok((Cow::Borrowed(&rgba[t as usize * stride..b as usize * stride]), cw, ch));
+    }
     let row_bytes = cw as usize * 4;
     let mut out = Vec::with_capacity(row_bytes * ch as usize);
     for y in t as usize..b as usize {
         let start = y * stride + l as usize * 4;
         out.extend_from_slice(&rgba[start..start + row_bytes]);
     }
-    Ok((out, cw, ch))
+    Ok((Cow::Owned(out), cw, ch))
+}
+
+fn retain_failed_scroll(slot: &mut Option<RecordedScroll>, recovery: RecordedScroll) -> bool {
+    if slot.as_ref().is_some_and(|current| current.id > recovery.id) {
+        return false;
+    }
+    *slot = Some(recovery);
+    true
+}
+
+fn stitch_final_scroll_frame(d: &mut ScrollData, frame: Vec<u8>, direction: i8) {
+    if let Some(matched) = find_vertical_scroll(&d.prev_frame, &frame, d.width, d.frame_h, direction) {
+        apply_scroll_frame(d, frame, matched);
+    }
+}
+
+fn take_session_with_bar<T, W>(
+    slot: &mut Option<T>, id: u64, session_id: impl FnOnce(&T) -> u64,
+    get_bar: impl FnOnce() -> Option<W>,
+) -> Option<(T, Option<W>)> {
+    if slot.as_ref().map(session_id) != Some(id) { return None; }
+    let bar = get_bar();
+    Some((slot.take().unwrap(), bar))
+}
+
+fn take_finished_scroll(app: &AppHandle) -> Result<LiveSession, String> {
+    let (id, gate) = {
+        let mut guard = LIVE.lock();
+        let s = guard.as_mut().filter(|s| s.kind == LiveKind::Scroll && !s.encoding)
+            .ok_or("当前没有进行中的长截图")?;
+        s.encoding = true;
+        s.stop.store(true, Ordering::SeqCst);
+        s.auto_scroll.store(false, Ordering::SeqCst);
+        (s.id, s.scroll_gate.clone())
+    };
+    let _gate = gate.lock();
+    let (mut session, bar) = {
+        let mut guard = LIVE.lock();
+        take_session_with_bar(&mut guard, id, |s| s.id, || app.get_webview_window(BAR_LABEL))
+            .ok_or("长截图已取消")?
+    };
+    // Retain the old window handle before relinquishing the session. Looking it
+    // up again after the final capture or export could target a new bar.
+    if let Some(bar) = bar { let _ = bar.destroy(); }
+    if session.paused.load(Ordering::SeqCst) { return Ok(session); }
+    if let LivePayload::Scroll(d) = &mut session.payload {
+        let rect = session.rect;
+        if let Ok(frame) = unsafe { screenshot::capture_pixels(rect.x, rect.y, rect.width, rect.height) } {
+            stitch_final_scroll_frame(d, frame, session.scroll_dir.load(Ordering::Relaxed));
+        }
+    }
+    Ok(session)
 }
 
 #[tauri::command]
 pub async fn live_scroll_stop_to_preview(app: AppHandle) -> Result<(), String> {
-    let taken = {
-        let mut guard = LIVE.lock();
-        let Some(s) = guard.as_mut().filter(|s| s.kind == LiveKind::Scroll) else {
-            return Err("当前没有进行中的长截图".into());
-        };
-        s.stop.store(true, Ordering::SeqCst);
-        s.auto_scroll.store(false, Ordering::SeqCst);
-        guard.take()
-    };
-    let Some(session) = taken else {
-        return Ok(());
-    };
+    let finish_app = app.clone();
+    let session = tauri::async_runtime::spawn_blocking(move || take_finished_scroll(&finish_app))
+        .await.map_err(|e| e.to_string())??;
     close_border_overlay(&session.border_hwnd);
-    close_bar(&app);
     let rect = session.rect;
     if let LivePayload::Scroll(d) = session.payload {
         *PREVIEW_SCROLL.lock() = Some(RecordedScroll {
@@ -2349,11 +2571,9 @@ pub async fn live_scroll_stop_to_preview(app: AppHandle) -> Result<(), String> {
             width: d.width,
             height: d.height,
             stitched_frames: d.stitched_frames,
-            rgba: d.stitched,
-            png_cache: None,
+            rgba: Arc::new(d.stitched),
         });
         if let Err(err) = open_scroll_preview_window(&app, rect) {
-            clear_scroll_preview();
             capture_toast::show(
                 &app,
                 "warn",
@@ -2361,8 +2581,7 @@ pub async fn live_scroll_stop_to_preview(app: AppHandle) -> Result<(), String> {
                 err.clone(),
                 4200,
                 vec![],
-                None,
-                None,
+                crate::capture_toast::ToastContext::default(),
             );
             return Err(err);
         }
@@ -2382,48 +2601,106 @@ pub fn scroll_preview_get_meta() -> Option<ScrollPreviewMeta> {
     })
 }
 
+// Keep each OCR request bounded even when the full stitched image is very large.
+fn scroll_ocr_ranges(width: u32, height: u32) -> Result<Vec<(u32, u32)>, String> {
+    if width == 0 || width > 16_384 || height == 0 {
+        return Err("长截图尺寸不支持本地 OCR".into());
+    }
+    let rows = (32 * 1024 * 1024 / (width as usize * 4)).clamp(1, 2048) as u32;
+    let overlap = (rows / 8).min(128);
+    let mut ranges = Vec::new();
+    let mut start = 0u32;
+    loop {
+        let end = start.saturating_add(rows).min(height);
+        ranges.push((start, end));
+        if end == height { break; }
+        start = end - overlap;
+    }
+    Ok(ranges)
+}
+
 #[tauri::command]
-pub async fn scroll_preview_get_png() -> Result<tauri::ipc::Response, String> {
-    let cached = {
+pub async fn scroll_preview_ocr(id: u64) -> Result<String, String> {
+    let (width, height, rgba) = {
         let guard = PREVIEW_SCROLL.lock();
-        let s = guard.as_ref().ok_or("长截图预览已失效")?;
-        if let Some(png) = &s.png_cache {
-            return Ok(tauri::ipc::Response::new(png.clone()));
-        }
-        (s.id, s.width, s.height, s.rgba.clone())
+        let s = guard.as_ref().filter(|s| s.id == id).ok_or("长截图预览已失效")?;
+        (s.width, s.height, Arc::clone(&s.rgba))
     };
-    let (id, w, h, rgba) = cached;
+    let ranges = scroll_ocr_ranges(width, height)?;
+    let stride = width as usize * 4;
+    if rgba.len() != stride.checked_mul(height as usize).ok_or("长截图尺寸无效")? {
+        return Err("长截图像素数据无效".into());
+    }
+    let cfg = config::get();
+    let lang = cfg.ocr_lang.clone();
+    let mut lines: Vec<crate::ocr::OcrLine> = Vec::new();
+    for (start, end) in ranges {
+        let pixels = Arc::new(rgba[start as usize * stride..end as usize * stride].to_vec());
+        let result = crate::ocr::recognize(cfg.clone(), pixels, width, end - start,
+            "windows".into(), lang.clone(), None).await?;
+        for mut line in result.lines {
+            line.y += start as f64;
+            let duplicate = lines.iter().any(|other| {
+                let x = (line.x + line.w).min(other.x + other.w) - line.x.max(other.x);
+                let y = (line.y + line.h).min(other.y + other.h) - line.y.max(other.y);
+                x > 0.0 && y > 0.0 && x * y >= (line.w * line.h).min(other.w * other.h) * 0.6
+                    && line.text.split_whitespace().eq(other.text.split_whitespace())
+            });
+            if !duplicate { lines.push(line); }
+        }
+    }
+    lines.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+    Ok(lines.into_iter().map(|line| line.text).collect::<Vec<_>>().join("\n"))
+}
+
+#[tauri::command]
+pub async fn scroll_preview_get_png(id: u64) -> Result<tauri::ipc::Response, String> {
+    let (w, h, rgba) = {
+        let guard = PREVIEW_SCROLL.lock();
+        let s = guard.as_ref().filter(|s| s.id == id).ok_or("长截图预览已失效")?;
+        (s.width, s.height, Arc::clone(&s.rgba))
+    };
     let png = tauri::async_runtime::spawn_blocking(move || {
         icons::encode_png_fast(w, h, &rgba).ok_or_else(|| "长截图 PNG 编码失败".to_string())
     })
     .await
     .map_err(|e| e.to_string())??;
-    if let Some(s) = PREVIEW_SCROLL.lock().as_mut().filter(|s| s.id == id) {
-        s.png_cache = Some(png.clone());
-    }
     Ok(tauri::ipc::Response::new(png))
 }
 
 #[tauri::command]
 pub async fn scroll_preview_export(
     app: AppHandle,
+    id: u64,
     top_px: u32,
     bottom_px: u32,
     left_px: Option<u32>,
     right_px: Option<u32>,
     action: String,
 ) -> Result<Option<ScrollExportResult>, String> {
-    let (rect, cropped, cw, ch) = {
+    let (rect, rgba, width, height, left, right) = {
         let guard = PREVIEW_SCROLL.lock();
-        let s = guard.as_ref().ok_or("长截图预览已失效")?;
+        let s = guard.as_ref().filter(|s| s.id == id).ok_or("长截图预览已失效")?;
         let l = left_px.unwrap_or(0);
         let r = right_px.unwrap_or(s.width);
-        let (buf, cw, ch) = crop_rgba_region(&s.rgba, s.width, s.height, l, top_px, r, bottom_px)?;
-        (s.rect, buf, cw, ch)
+        if matches!(action.as_str(), "ocr" | "translate") && s.width > 0 && s.height > 0 {
+            let left = l.min(s.width - 1);
+            let top = top_px.min(s.height - 1);
+            let cw = r.clamp(left + 1, s.width) - left;
+            let ch = bottom_px.clamp(top + 1, s.height) - top;
+            let bytes_len = (cw as usize).saturating_mul(ch as usize).saturating_mul(4);
+            if cw > 8192 || ch > 8192 || bytes_len > 64 * 1024 * 1024 {
+                return Err(format!(
+                    "当前裁剪尺寸 ({cw}×{ch} px) 超过贴图/OCR 上限（单边 8192 px 且 64 MB 以内），请先拖动图上裁切线缩小范围，或直接复制/保存整张长图"
+                ));
+            }
+        }
+        (s.rect, Arc::clone(&s.rgba), s.width, s.height, l, r)
     };
     let app_clone = app.clone();
     let act = action.clone();
     let res = tauri::async_runtime::spawn_blocking(move || -> Result<Option<ScrollExportResult>, String> {
+        let (cropped, cw, ch) = crop_rgba_region(&rgba, width, height, left, top_px, right, bottom_px)?;
         match act.as_str() {
             "copy" => {
                 arboard::Clipboard::new()
@@ -2438,17 +2715,19 @@ pub async fn scroll_preview_export(
                 Ok(Some(ScrollExportResult {
                     path: None,
                     size_bytes: None,
+                    clipboard_error: None,
                     width: cw,
                     height: ch,
                 }))
             }
             "save" => {
                 let path = screenshot::quick_save(&cropped, cw, ch)?;
-                let _ = clipboard::copy_files(&[&path]);
+                let clipboard_error = clipboard::copy_files(&[&path]).err().map(|e| e.to_string());
                 let size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
                 Ok(Some(ScrollExportResult {
                     path: Some(path),
                     size_bytes,
+                    clipboard_error,
                     width: cw,
                     height: ch,
                 }))
@@ -2460,33 +2739,27 @@ pub async fn scroll_preview_export(
                 let Some(path) = screenshot::save_as(&cropped, cw, ch)? else {
                     return Ok(None);
                 };
-                let _ = clipboard::copy_files(&[&path]);
+                let clipboard_error = clipboard::copy_files(&[&path]).err().map(|e| e.to_string());
                 let size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
                 Ok(Some(ScrollExportResult {
                     path: Some(path),
                     size_bytes,
+                    clipboard_error,
                     width: cw,
                     height: ch,
                 }))
             }
             "pin" | "ocr" | "translate" => {
-                let bytes_len = (cw as usize)
-                    .saturating_mul(ch as usize)
-                    .saturating_mul(4);
-                if cw > 8192 || ch > 8192 || bytes_len > 64 * 1024 * 1024 {
-                    return Err(format!(
-                        "当前裁剪尺寸 ({cw}×{ch} px) 超过贴图/OCR 上限（单边 8192 px 且 64 MB 以内），请先拖动图上裁切线缩小范围，或直接复制/保存整张长图"
-                    ));
-                }
                 let mode = match act.as_str() {
                     "ocr" => pin::PinMode::Ocr,
                     "translate" => pin::PinMode::Translate,
                     _ => pin::PinMode::Pin,
                 };
-                let _ = pin::create_image_pin(&app_clone, cropped, cw, ch, rect.x, rect.y, mode)?;
+                let _ = pin::create_image_pin(&app_clone, cropped.into_owned(), cw, ch, rect.x, rect.y, mode)?;
                 Ok(Some(ScrollExportResult {
                     path: None,
                     size_bytes: None,
+                    clipboard_error: None,
                     width: cw,
                     height: ch,
                 }))
@@ -2498,14 +2771,23 @@ pub async fn scroll_preview_export(
     .map_err(|e| e.to_string())??;
 
     if res.is_some() && matches!(action.as_str(), "pin" | "ocr" | "translate") {
-        close_scroll_preview(&app);
+        close_scroll_preview(&app, Some(id));
     }
     Ok(res)
 }
 
 #[tauri::command]
-pub fn scroll_preview_close(app: AppHandle) {
-    close_scroll_preview(&app);
+pub fn scroll_preview_close(app: AppHandle, id: Option<u64>) {
+    if let Some(id) = id {
+        close_scroll_preview(&app, Some(id));
+    } else {
+        let slot = PREVIEW_SCROLL.lock();
+        if slot.is_none() {
+            if let Some(win) = app.get_webview_window(SCROLL_PREVIEW_LABEL) {
+                let _ = win.destroy();
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -2520,102 +2802,89 @@ pub async fn live_finish(app: AppHandle, action: String) -> Result<Option<String
         return Ok(None);
     }
 
-    let taken = {
-        let mut guard = LIVE.lock();
-        let Some(s) = guard.as_mut() else {
-            return Err("当前没有进行中的长截图".into());
-        };
-        s.stop.store(true, Ordering::SeqCst);
-        s.auto_scroll.store(false, Ordering::SeqCst);
-        s.encoding = true;
-        s.phase = LivePhase::Encoding;
-        s.error = None;
-        s.hint = "正在生成长截图…".into();
-        let st = snapshot_locked(s);
-        emit_state(&app, &st);
-        guard.take()
-    };
-    let Some(session) = taken else {
-        return Ok(None);
+    let finish_app = app.clone();
+    let session = tauri::async_runtime::spawn_blocking(move || take_finished_scroll(&finish_app))
+        .await.map_err(|e| e.to_string())??;
+    let recovery = match session.payload {
+        LivePayload::Scroll(d) => RecordedScroll {
+            id: session.id, rect: session.rect, width: d.width, height: d.height,
+            stitched_frames: d.stitched_frames, rgba: Arc::new(d.stitched),
+        },
+        LivePayload::Gif(_) => return Err("请使用 GIF 预览导出".into()),
     };
     close_border_overlay(&session.border_hwnd);
     let app_clone = app.clone();
+    let (width, height) = (recovery.width, recovery.height);
+    let pixels = recovery.rgba.clone();
     let res = tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
-        match session.payload {
-            LivePayload::Scroll(d) => match action.as_str() {
-                "copy" => {
-                    arboard::Clipboard::new()
-                        .and_then(|mut c| {
-                            c.set_image(arboard::ImageData {
-                                width: d.width as usize,
-                                height: d.height as usize,
-                                bytes: Cow::Borrowed(&d.stitched),
-                            })
+        match action.as_str() {
+            "copy" => {
+                arboard::Clipboard::new()
+                    .and_then(|mut c| {
+                        c.set_image(arboard::ImageData {
+                            width: width as usize,
+                            height: height as usize,
+                            bytes: Cow::Borrowed(pixels.as_slice()),
                         })
-                        .map_err(|e| e.to_string())?;
-                    capture_toast::show(
-                        &app_clone,
-                        "success",
-                        "长截图已复制到剪贴板",
-                        format!("尺寸 {}×{} px", d.width, d.height),
-                        2800,
-                        vec![],
-                        None,
-                        None,
-                    );
-                    Ok(None)
-                }
-                "save" => {
-                    let path = screenshot::quick_save(&d.stitched, d.width, d.height)?;
-                    let _ = clipboard::copy_files(&[&path]);
-                    let name = Path::new(&path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&path)
-                        .to_string();
-                    capture_toast::show(
-                        &app_clone,
-                        "success",
-                        "长截图已保存并复制文件",
-                        format!("{name} ({}×{})", d.width, d.height),
-                        3800,
-                        vec![ToastAction {
-                            id: "reveal".into(),
-                            label: "打开目录".into(),
-                            primary: false,
-                        }],
-                        Some(path.clone()),
-                        None,
-                    );
-                    Ok(Some(path))
-                }
-                "pin" => {
-                    if d.width > 8192 || d.height > 8192 || d.stitched.len() > 64 * 1024 * 1024 {
-                        return Err(format!(
-                            "长截图尺寸 ({}×{} px) 超过贴图上限（单边 8192 px 且 64 MB 以内），请使用「完成并预览」裁剪后再贴图，或直接复制/保存",
-                            d.width, d.height
-                        ));
-                    }
-                    let pin_id = pin::create_image_pin(
-                        &app_clone,
-                        d.stitched,
-                        d.width,
-                        d.height,
-                        session.rect.x,
-                        session.rect.y,
-                        pin::PinMode::Pin,
-                    )?;
-                    Ok(Some(pin_id))
-                }
-                _ => Err("不支持的长截图完成操作".into()),
-            },
-            LivePayload::Gif(_) => Err("请使用 GIF 预览导出".into()),
+                    })
+                    .map_err(|e| e.to_string())?;
+                capture_toast::show(
+                    &app_clone,
+                    "success",
+                    "长截图已复制到剪贴板",
+                    format!("尺寸 {}×{} px", width, height),
+                    2800,
+                    vec![],
+                    crate::capture_toast::ToastContext::default(),
+                );
+                Ok(None)
+            }
+            "save" => {
+                let path = screenshot::quick_save(pixels.as_slice(), width, height)?;
+                let clipboard_error = clipboard::copy_files(&[&path]).err().map(|e| e.to_string());
+                let name = Path::new(&path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&path)
+                    .to_string();
+                capture_toast::show(
+                    &app_clone,
+                    if clipboard_error.is_some() { "warn" } else { "success" },
+                    if clipboard_error.is_some() { "长截图已保存，复制文件失败" } else { "长截图已保存并复制文件" },
+                    match clipboard_error { Some(e) => format!("{name} · {e}"), None => format!("{name} ({}×{})", width, height) },
+                    3800,
+                    vec![ToastAction {
+                        id: "reveal".into(),
+                        label: "打开目录".into(),
+                        primary: false,
+                    }],
+                    crate::capture_toast::ToastContext { reveal_path: Some(path.clone()), ocr_ctx: None, ..Default::default() },
+                );
+                Ok(Some(path))
+            }
+            "pin" => {
+                let pin_id = pin::create_image_pin(
+                    &app_clone,
+                    pixels.as_ref().clone(),
+                    width,
+                    height,
+                    session.rect.x,
+                    session.rect.y,
+                    pin::PinMode::Pin,
+                )?;
+                Ok(Some(pin_id))
+            }
+            _ => Err("不支持的长截图完成操作".into()),
         }
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .unwrap_or_else(|e| Err(e.to_string()));
 
     if let Err(ref err) = res {
+        let rect = recovery.rect;
+        if retain_failed_scroll(&mut PREVIEW_SCROLL.lock(), recovery) {
+            let _ = open_scroll_preview_window(&app, rect);
+        }
         capture_toast::show(
             &app,
             "warn",
@@ -2623,17 +2892,181 @@ pub async fn live_finish(app: AppHandle, action: String) -> Result<Option<String
             err.clone(),
             4500,
             vec![],
-            None,
-            None,
+            crate::capture_toast::ToastContext::default(),
         );
     }
-    close_bar(&app);
     res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gif_export_reads_preview_options() {
+        let request: GifExportRequest = serde_json::from_value(serde_json::json!({
+            "startFrame": 0, "endFrame": 99, "maxDim": 320, "speedMul": 1,
+            "quality": "medium", "loopCount": 3, "action": "save"
+        })).unwrap();
+        assert_eq!((request.start_frame, request.end_frame, request.max_dim), (0, 99, 320));
+        assert_eq!(request.speed_mul, 1.0);
+        assert_eq!(request.loop_count, Some(3));
+        assert_eq!(request.quality, "medium");
+        assert_eq!(request.action, "save");
+    }
+
+    #[test]
+    fn slow_finish_keeps_the_old_bar_handle_when_a_new_session_starts() {
+        let old_bar = Arc::new(AtomicBool::new(false));
+        let new_bar = Arc::new(AtomicBool::new(false));
+        let mut session = Some(1u64);
+        let (_, captured_bar) = take_session_with_bar(&mut session, 1, |s| *s, || Some(old_bar.clone())).unwrap();
+        session = Some(2);
+        captured_bar.unwrap().store(true, Ordering::SeqCst);
+        assert!(old_bar.load(Ordering::SeqCst));
+        assert!(!new_bar.load(Ordering::SeqCst));
+        assert!(take_session_with_bar(&mut session, 1, |s| *s, || Some(new_bar.clone())).is_none());
+        assert_eq!(session, Some(2));
+    }
+
+    #[test]
+    fn stale_gif_close_cannot_remove_a_new_preview() {
+        let mut slot = Some(RecordedGif {
+            id: 2, rect: RectPx { x: 0, y: 0, width: 1, height: 1 },
+            width: 1, height: 1, preview_width: 1, preview_height: 1,
+            fps: 10, capture_cursor: false, countdown_enabled: false,
+            frames: Arc::new(vec![(vec![0; 4], 10)]),
+        });
+        assert!(!take_gif_preview_if(&mut slot, Some(1)));
+        assert_eq!(slot.as_ref().unwrap().id, 2);
+        assert!(take_gif_preview_if(&mut slot, Some(2)));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn stale_scroll_close_cannot_remove_a_new_preview() {
+        let mut slot = Some(RecordedScroll {
+            id: 2, rect: RectPx { x: 0, y: 0, width: 1, height: 1 },
+            width: 1, height: 1, stitched_frames: 1, rgba: Arc::new(vec![0; 4]),
+        });
+        assert!(!take_scroll_preview_if(&mut slot, Some(1)));
+        assert_eq!(slot.as_ref().unwrap().id, 2);
+        assert!(take_scroll_preview_if(&mut slot, Some(2)));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn gif_full_budget_extends_static_frame_until_allocation_is_needed() {
+        let mut data = GifData { width: 1, height: 1, frames: Vec::new(), raw_bytes: 0, last_provisional: false };
+        let a = vec![1; 4];
+        assert!(push_gif_frame_with_limits(&mut data, a.clone(), 10, 10, false, 1, 4));
+        for _ in 0..50 {
+            assert!(push_gif_frame_with_limits(&mut data, a.clone(), 10, 10, false, 1, 4));
+        }
+        assert_eq!(data.frames.len(), 1);
+        assert_eq!(data.frames[0].1, 500);
+        assert!(!push_gif_frame_with_limits(&mut data, vec![2; 4], 10, 10, false, 1, 4));
+        assert_eq!(data.frames[0].1, 510);
+    }
+
+    #[test]
+    fn gif_encoding_preserves_long_static_delays_and_slow_speed() {
+        let frames = vec![(vec![255; 8 * 8 * 4], 30_000)];
+        let encoded = encode_gif_range(8, 8, &frames, GifEncodeOptions { max_dim: 0, speed_mul: 0.25, speed_quality: 15, loop_count: 0 }, &AtomicBool::new(false), |_, _| {}).unwrap();
+        let mut reader = gif::DecodeOptions::new().read_info(std::io::Cursor::new(encoded)).unwrap();
+        let mut duration = 0u32;
+        while let Some(frame) = reader.read_next_frame().unwrap() { duration += frame.delay as u32; }
+        assert_eq!(duration, 120_000);
+    }
+
+    #[test]
+    fn scroll_ocr_segments_cover_long_images_with_bounded_overlaps() {
+        for width in [1920, 8192, 16384] {
+            let ranges = scroll_ocr_ranges(width, 20_000).unwrap();
+            assert_eq!(ranges.first().unwrap().0, 0);
+            assert_eq!(ranges.last().unwrap().1, 20_000);
+            for &(start, end) in &ranges {
+                assert!(end > start);
+                assert!((end - start) as usize * width as usize * 4 <= 32 * 1024 * 1024);
+            }
+            assert!(ranges.windows(2).all(|pair| pair[1].0 < pair[0].1 && pair[1].0 > pair[0].0));
+        }
+        assert!(scroll_ocr_ranges(0, 100).is_err());
+        assert!(scroll_ocr_ranges(16_385, 100).is_err());
+    }
+
+    #[test]
+    fn failed_scroll_recovery_keeps_pixels_and_preserves_newer_preview() {
+        let make = |id, pixel| RecordedScroll {
+            id, rect: RectPx { x: 0, y: 0, width: 1, height: 1 },
+            width: 1, height: 1, stitched_frames: 1,
+            rgba: Arc::new(vec![pixel; 4]),
+        };
+        let mut slot = None;
+        assert!(retain_failed_scroll(&mut slot, make(2, 42)));
+        assert_eq!(&*slot.as_ref().unwrap().rgba, &[42; 4]);
+        assert!(!retain_failed_scroll(&mut slot, make(1, 9)));
+        assert_eq!(&*slot.unwrap().rgba, &[42; 4]);
+    }
+
+    #[test]
+    fn undo_restores_pixels_after_sticky_edges_and_reverse_movement() {
+        for delta in [-2, 2] {
+            let pixels: Vec<u8> = (0..24).collect();
+            let mut data = ScrollData { width: 1, height: 6, stitched: pixels.clone(), viewport_y: 0,
+                prev_frame: pixels.clone(), frame_h: 6, stitched_frames: 1, stagnant_auto: 0, last_dir: 0 };
+            let m = ScrollMatch { delta, sticky_top: 1, sticky_bot: 1 };
+            let undo = ScrollUndo::before(&data, &m);
+            assert_eq!(undo.edge.len(), 4);
+            assert_eq!(apply_scroll_frame(&mut data, vec![250; 24], m), ScrollApply::Extended);
+            let back = ScrollMatch { delta: -delta, sticky_top: 0, sticky_bot: 0 };
+            assert_eq!(apply_scroll_frame(&mut data, vec![100; 24], back), ScrollApply::Moved);
+            undo.restore(&mut data);
+            assert_eq!(data.stitched, pixels);
+            assert_eq!(data.prev_frame, pixels);
+            assert_eq!((data.height, data.viewport_y, data.stitched_frames), (6, 0, 1));
+        }
+    }
+
+    #[test]
+    fn final_scroll_capture_stitches_pending_wheel_movement() {
+        let (w, h) = (64u32, 100u32);
+        let stride = w as usize * 4;
+        let mut document = vec![0; stride * 150];
+        for y in 0..150usize {
+            for x in 0..w as usize {
+                let i = y * stride + x * 4;
+                document[i] = ((y * 7 + x * 3) % 251) as u8;
+                document[i + 1] = ((y * 13 + x * 5) % 241) as u8;
+                document[i + 2] = ((y * 19 + x * 11) % 239) as u8;
+                document[i + 3] = 255;
+            }
+        }
+        let first = document[..100 * stride].to_vec();
+        let mut data = ScrollData { width: w, height: h, stitched: first.clone(), viewport_y: 0,
+            prev_frame: first, frame_h: h, stitched_frames: 1, stagnant_auto: 0, last_dir: 0 };
+        stitch_final_scroll_frame(&mut data, document[30 * stride..130 * stride].to_vec(), 1);
+        assert_eq!(data.height, 130);
+        assert_eq!(data.stitched, document[..130 * stride]);
+    }
+
+    #[test]
+    fn gif_resume_preserves_static_duration_and_unsampled_pixel_changes() {
+        let (w, h) = (400, 200);
+        let a = vec![0; w * h * 4];
+        let mut b = a.clone();
+        b[(w + 1) * 4] = 16;
+        let mut data = GifData { width: w as u32, height: h as u32, frames: Vec::new(),
+            raw_bytes: 0, last_provisional: false };
+        push_gif_frame(&mut data, a.clone(), 10, 10, false);
+        push_gif_frame(&mut data, a.clone(), 10, 10, false);
+        push_gif_frame(&mut data, a.clone(), 10, 10, false);
+        push_gif_frame(&mut data, a.clone(), 100, 10, true);
+        push_gif_frame(&mut data, a, 10, 10, false);
+        assert_eq!(data.frames.iter().map(|f| f.1 as u32).sum::<u32>(), 30);
+        push_gif_frame(&mut data, b.clone(), 10, 10, false);
+        assert_eq!(data.frames.last().unwrap().0, b);
+    }
 
     #[test]
     fn vertical_overlap_detects_exact_scroll_delta() {
@@ -2673,7 +3106,7 @@ mod tests {
             for x in 0..w {
                 let i = ((y * w + x) * 4) as usize;
                 full[i + 3] = 255;
-                if (y % 29 == 5 || y % 29 == 6) && x >= 24 && x < 72 {
+                if (y % 29 == 5 || y % 29 == 6) && (24..72).contains(&x) {
                     full[i] = (180 + (y % 50)) as u8;
                     full[i + 1] = (140 + (x % 60)) as u8;
                     full[i + 2] = 210;
@@ -2746,6 +3179,47 @@ mod tests {
         assert_eq!(d.viewport_y, 0);
         // Verify pixel-exact match with rows 10..90 of the full document.
         assert_eq!(d.stitched, full[10 * stride..90 * stride]);
+    }
+
+    #[test]
+    fn long_scroll_alternates_directions_and_keeps_a_single_copy_of_every_row() {
+        let (w, h, top, bottom) = (320usize, 360usize, 40usize, 32usize);
+        let stride = w * 4;
+        let body = h - top - bottom;
+        // Repeating table grid with row-specific content, a fixed header and a fixed footer.
+        let mut document = vec![255u8; stride * (body + 2880)];
+        for (y, row) in document.chunks_exact_mut(stride).enumerate() {
+            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let c = if x % 80 == 0 || y % 24 == 0 { 205 }
+                    else if x < 38 || (4..18).contains(&(y % 24)) && x % 80 < 45 {
+                        ((y * 19 + x * 17 + y / 24 * 53) % 170) as u8
+                    } else { 246 };
+                pixel.copy_from_slice(&[c, c, c, 255]);
+            }
+        }
+        let frame = |offset: usize| {
+            let mut image = vec![21; h * stride];
+            image[top * stride..(h - bottom) * stride]
+                .copy_from_slice(&document[offset * stride..(offset + body) * stride]);
+            image[(h - bottom) * stride..].fill(55);
+            image
+        };
+        let mut position = 1440;
+        let mut capture = ScrollData { width: w as u32, height: h as u32,
+            stitched: frame(position), viewport_y: 0, prev_frame: frame(position),
+            frame_h: h as u32, stitched_frames: 1, stagnant_auto: 0, last_dir: 0 };
+        for next in (0..1440).step_by(120).rev().chain((120..=2880).step_by(120)) {
+            let image = frame(next);
+            let delta = next as i32 - position as i32;
+            let movement = find_vertical_scroll(&capture.prev_frame, &image, w as u32, h as u32, delta.signum() as i8).unwrap();
+            assert_eq!(movement.delta, delta, "viewport {position} -> {next}");
+            apply_scroll_frame(&mut capture, image, movement);
+            position = next;
+        }
+        assert_eq!(capture.height as usize, h + 2880);
+        assert!(capture.stitched[..top * stride].iter().all(|&b| b == 21));
+        assert!(capture.stitched[top * stride..(top + body + 2880) * stride] == document);
+        assert!(capture.stitched[(top + body + 2880) * stride..].iter().all(|&b| b == 55));
     }
 
     #[test]
@@ -2868,25 +3342,26 @@ mod tests {
 
     #[test]
     fn gif_encoder_produces_valid_gif89a_and_supports_cancel() {
-        ENCODE_CANCEL.store(false, Ordering::SeqCst);
+        let cancel = AtomicBool::new(false);
         let f1 = vec![255u8; 8 * 8 * 4];
         let f2 = vec![0u8; 8 * 8 * 4];
         let mut progress = 0;
-        let bytes = encode_gif_range(8, 8, &[(f1.clone(), 10), (f2.clone(), 10)], 0, 1.0, 15, |d, _| {
+        let bytes = encode_gif_range(8, 8, &[(f1.clone(), 10), (f2.clone(), 10)], GifEncodeOptions { max_dim: 0, speed_mul: 1.0, speed_quality: 15, loop_count: 0 }, &cancel, |d, _| {
             progress = d;
         })
         .unwrap();
         assert!(bytes.starts_with(b"GIF89a"));
         assert_eq!(progress, 2);
 
-        ENCODE_CANCEL.store(true, Ordering::SeqCst);
-        assert!(encode_gif_range(8, 8, &[(f1, 10), (f2, 10)], 0, 1.0, 15, |_, _| {}).is_err());
-        ENCODE_CANCEL.store(false, Ordering::SeqCst);
+        assert!(encode_gif_range(8, 8, &[(f1.clone(), 10), (f2, 10)], GifEncodeOptions { max_dim: 0, speed_mul: 1.0, speed_quality: 15, loop_count: 0 }, &cancel, |done, total| {
+            if done == total { cancel.store(true, Ordering::SeqCst); }
+        }).is_err());
+        assert!(encode_gif_range(8, 8, &[(f1, 10)], GifEncodeOptions { max_dim: 0, speed_mul: 1.0, speed_quality: 15, loop_count: 0 }, &cancel, |_, _| {}).is_err());
     }
 
     #[test]
     fn gif_delta_encoder_uses_subrects_coalesces_duplicates_and_decodes_cleanly() {
-        ENCODE_CANCEL.store(false, Ordering::SeqCst);
+        let cancel = AtomicBool::new(false);
         let (w, h) = (120u32, 80u32);
         let base = vec![40u8; (w * h * 4) as usize];
         let mut moved = base.clone();
@@ -2914,7 +3389,7 @@ mod tests {
             (tiny, 8u16),
         ];
         for speed_q in [5, 12, 22] {
-            let bytes = encode_gif_range(w, h, &frames, 0, 1.0, speed_q, |_, _| {}).unwrap();
+            let bytes = encode_gif_range(w, h, &frames, GifEncodeOptions { max_dim: 0, speed_mul: 1.0, speed_quality: speed_q, loop_count: 0 }, &cancel, |_, _| {}).unwrap();
             let mut dec = gif::DecodeOptions::new();
             dec.set_color_output(gif::ColorOutput::RGBA);
             let mut reader = dec.read_info(std::io::Cursor::new(&bytes)).unwrap();
@@ -2942,7 +3417,7 @@ mod tests {
         let a = vec![20u8; (w * h * 4) as usize];
         let b = vec![220u8; (w * h * 4) as usize];
         let mut c = vec![20u8; (w * h * 4) as usize];
-        // Tiny 2x2 cursor movement in a corner must be detected by gif_frame_diff.
+        // A small cursor movement in a corner is a distinct frame.
         for y in 2..4usize {
             for x in 2..4usize {
                 let i = (y * w as usize + x) * 4;
@@ -2952,7 +3427,6 @@ mod tests {
                 c[i + 3] = 255;
             }
         }
-        assert!(gif_frame_diff(&a, &c, w, h) >= 10.0);
 
         let mut d = GifData {
             width: w,
@@ -2984,6 +3458,8 @@ mod tests {
         assert_eq!(out.len(), 50 * 25 * 4);
         assert_eq!(out[0], 128);
         assert_eq!(out[3], 255);
+        let (pin, _, _) = resize_pixels(&src, 100, 50, 50, true);
+        assert_eq!(pin[3], 128);
     }
 
     #[test]
@@ -3000,6 +3476,9 @@ mod tests {
                 src[i + 3] = 255;
             }
         }
+        let (rows, _, _) = crop_rgba_region(&src, w, h, 0, 2, w, 5).unwrap();
+        assert!(matches!(rows, Cow::Borrowed(_)));
+        assert_eq!(&*rows, &src[2 * w as usize * 4..5 * w as usize * 4]);
         let (cropped, cw, ch) = crop_rgba_region(&src, w, h, 1, 2, 3, 5).unwrap();
         assert_eq!((cw, ch), (2, 3));
         assert_eq!(&cropped[0..4], &[2, 1, 99, 255]);

@@ -36,7 +36,20 @@ body:has(.pin-window),
 }
 
 .pin-window.pin-locked {
-  border-color: rgba(245, 158, 11, 0.72);
+  border-color: var(--accent);
+}
+
+.pin-window.pin-no-border:not(.pin-through):not(.pin-locked) {
+  border-color: transparent;
+}
+
+.pin-window.pin-shadow:not(.pin-text-mode)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  box-shadow: inset 0 0 9px rgba(0, 0, 0, 0.3);
 }
 
 /* Visible breathing accent strip along both edges when auto-hidden into the screen border */
@@ -88,7 +101,11 @@ body:has(.pin-window),
   right: 6px;
   z-index: 8;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  max-width: calc(100% - 12px);
+  max-height: calc(100% - 12px);
+  overflow: auto;
   gap: 2px;
   padding: 3px 4px;
   border: 1px solid var(--border-strong);
@@ -97,7 +114,7 @@ body:has(.pin-window),
   color: var(--fg);
   box-shadow: var(--elev-shadow-md);
   opacity: 0;
-  transition: opacity 0.14s ease;
+  transition: opacity var(--motion-panel, 160ms) ease;
 }
 
 .pin-window:hover .pin-toolbar,
@@ -109,10 +126,8 @@ body:has(.pin-window),
 .pin-toolbar-editing {
   left: 6px;
   right: 6px;
-  flex-wrap: wrap;
   gap: 4px;
   max-height: 60%;
-  overflow: auto;
 }
 
 .pin-toolbar-editing > div {
@@ -120,46 +135,56 @@ body:has(.pin-window),
   max-width: 100%;
 }
 
-.pin-toolbar button,
+.pin-toolbar button:not(.ann-btn, .hybrid-tool-button, .hybrid-tool-expand),
 .pin-menu button {
   color: var(--fg);
   background: transparent;
   border: 0;
-  border-radius: 5px;
+  border-radius: var(--radius-control, 6px);
   padding: 4px 8px;
-  font-size: 12px;
+  font-size: var(--text-caption, 12px);
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background var(--motion-fast, 120ms) ease, color var(--motion-fast, 120ms) ease;
 }
 
-.pin-toolbar button:hover,
-.pin-menu button:hover {
+.pin-toolbar button:not(.ann-btn, .hybrid-tool-button, .hybrid-tool-expand, .pin-btn-primary):hover:not(:disabled),
+.pin-menu button:hover:not(:disabled) {
   background: var(--surface-3);
   color: var(--fg);
 }
 
-.pin-toolbar .pin-btn-primary {
-  background: var(--accent);
+.pin-toolbar button.pin-btn-primary {
+  background: var(--hw-primary-bg, var(--accent));
+  box-shadow: var(--hw-primary-shadow, none);
   color: var(--accent-fg);
 }
 
 .pin-toolbar .pin-btn-primary:hover {
+  background: var(--hw-primary-bg, var(--accent));
+  color: var(--accent-fg);
   filter: brightness(1.06);
+}
+
+.pin-toolbar :is(button, select, input, textarea):focus-visible,
+.pin-menu button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .pin-menu {
   position: absolute;
-  top: 38px;
+  top: min(38px, 10%);
   right: 6px;
   z-index: 10;
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: 1px;
-  min-width: 170px;
-  max-height: calc(100% - 44px);
+  min-width: min(170px, 100% - 12px);
+  max-width: calc(100% - 12px);
+  max-height: calc(100% - min(38px, 10%) - 6px);
   overflow: auto;
   padding: 4px;
   border: 1px solid var(--border-strong);
@@ -170,6 +195,8 @@ body:has(.pin-window),
 }
 
 .pin-menu button {
+  white-space: normal;
+  overflow-wrap: anywhere;
   text-align: left;
   padding: 5px 9px;
 }
