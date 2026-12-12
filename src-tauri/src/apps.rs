@@ -121,10 +121,7 @@ fn normalize_path(raw: &str) -> String {
     let mut prev_sep = false;
     for (i, ch) in s.chars().enumerate() {
         if ch == '\\' {
-            if is_unc && i < 2 {
-                out.push(ch);
-                prev_sep = true;
-            } else if !prev_sep {
+            if !prev_sep || (is_unc && i < 2) {
                 out.push(ch);
                 prev_sep = true;
             }
@@ -544,14 +541,14 @@ fn clean_uninstall_name(raw: &str) -> String {
         .rposition(|w| w.eq_ignore_ascii_case(b" version "))
     {
         let tail = s[pos + " version ".len()..].trim();
-        if tail.chars().next().map_or(false, |c| c.is_ascii_digit()) {
+        if tail.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             s.truncate(pos);
             s = s.trim_end().to_string();
         }
     }
     if let Some(pos) = s.rfind(" 版本 ") {
         let tail = s[pos + " 版本 ".len()..].trim();
-        if tail.chars().next().map_or(false, |c| c.is_ascii_digit()) {
+        if tail.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             s.truncate(pos);
             s = s.trim_end().to_string();
         }
@@ -560,7 +557,7 @@ fn clean_uninstall_name(raw: &str) -> String {
     if let Some((head, last)) = s.rsplit_once(' ') {
         let v = last.trim_start_matches(['v', 'V']);
         let is_dotted_ver = v.contains('.')
-            && v.chars().next().map_or(false, |c| c.is_ascii_digit())
+            && v.chars().next().is_some_and(|c| c.is_ascii_digit())
             && v.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'));
         if is_dotted_ver && !head.trim().is_empty() {
@@ -800,7 +797,7 @@ fn is_registry_exe_noise(exe_path: &str) -> bool {
 }
 
 fn merge_candidates(primary: Vec<Candidate>, supplementary: Vec<Candidate>) -> Vec<Entry> {
-    let mut seen_names = HashSet::new();
+    let mut seen_ids = HashSet::new();
     let mut seen_paths = HashSet::new();
     let mut entries = Vec::new();
 
@@ -809,7 +806,7 @@ fn merge_candidates(primary: Vec<Candidate>, supplementary: Vec<Candidate>) -> V
         if name.is_empty() || is_noise(name, &c.id, c.path.as_deref()) {
             continue;
         }
-        if !seen_names.insert(name.to_lowercase()) {
+        if !seen_ids.insert(normalize_path(&c.id).to_lowercase()) {
             continue;
         }
         let path = c.path.map(|p| normalize_path(&p)).filter(|p| !p.is_empty());
@@ -829,10 +826,10 @@ fn merge_candidates(primary: Vec<Candidate>, supplementary: Vec<Candidate>) -> V
         if name.is_empty() || is_noise(name, &c.id, c.path.as_deref()) {
             continue;
         }
-        let name_key = name.to_lowercase();
+        let id_key = normalize_path(&c.id).to_lowercase();
         let path = c.path.map(|p| normalize_path(&p)).filter(|p| !p.is_empty());
         let path_key = path.as_deref().map(str::to_lowercase);
-        if seen_names.contains(&name_key) {
+        if seen_ids.contains(&id_key) {
             continue;
         }
         if c.dedupe_by_path {
@@ -842,7 +839,7 @@ fn merge_candidates(primary: Vec<Candidate>, supplementary: Vec<Candidate>) -> V
                 }
             }
         }
-        seen_names.insert(name_key);
+        seen_ids.insert(id_key);
         if let Some(pk) = path_key {
             seen_paths.insert(pk);
         }
@@ -892,6 +889,55 @@ fn load_icons(ids: Vec<String>) {
     }
 }
 
+fn query_usage_key_from_hash(query_hash: &str, id: &str) -> String {
+    format!("app-query:{}:{:x}", query_hash, md5::compute(id.as_bytes()))
+}
+
+fn query_usage_key(query: &str, id: &str) -> String {
+    let normalized = query.trim().to_lowercase();
+    query_usage_key_from_hash(&format!("{:x}", md5::compute(normalized.as_bytes())), id)
+}
+
+/// Record a successful selection for the query that produced it.
+/// Callers should only record after launch succeeds; empty queries are not learned.
+pub fn record_query_selection(query: &str, id: &str) {
+    if !query.trim().is_empty() {
+        db::record_usage(&query_usage_key(query, id));
+    }
+}
+
+fn rank_entries<'a>(
+    apps: &'a [Entry],
+    query: &str,
+    pinned: &[String],
+    aliases: &HashMap<String, Vec<String>>,
+    usage: impl Fn(&str) -> (i64, i64),
+    boost: impl Fn(&str) -> i32,
+) -> Vec<&'a Entry> {
+    let query_hash = format!("{:x}", md5::compute(query.trim().to_lowercase().as_bytes()));
+    let mut ranked: Vec<(i32, i32, i64, i64, &Entry)> = apps.iter().filter_map(|e| {
+        if query.is_empty() {
+            let key = format!("app:{}", e.id);
+            let (count, last) = usage(&key);
+            let pin = i32::from(pinned.contains(&key));
+            (pin != 0 || count > 0).then_some((pin, 0, last, count, e))
+        } else {
+            let alias = aliases.get(&e.id).is_some_and(|names| names.iter().any(|name| name == query));
+            let score = if alias { Some(1100) } else { matcher::score(query, &e.keys) };
+            score.map(|score| {
+                let key = format!("app:{}", e.id);
+                let (_, last) = usage(&key);
+                let learned = usage(&query_usage_key_from_hash(&query_hash, &e.id)).0.clamp(0, 30) as i32 * 20;
+                (score, boost(&key) + learned, last, 0, e)
+            })
+        }
+    }).collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)).then(b.3.cmp(&a.3))
+        .then_with(|| a.4.keys.lname.cmp(&b.4.keys.lname))
+        .then_with(|| a.4.id.cmp(&b.4.id)));
+    ranked.into_iter().map(|(_, _, _, _, entry)| entry).collect()
+}
+
 pub fn search(query: &str, limit: usize) -> Vec<AppItem> {
     let q = query.trim().to_lowercase();
     let apps = APPS.read();
@@ -903,30 +949,10 @@ pub fn search(query: &str, limit: usize) -> Vec<AppItem> {
         icon: icons.get(&e.id).cloned(),
     };
 
-    if q.is_empty() {
-        let pinned = crate::config::get().pinned_ids;
-        let mut used: Vec<(i32, i64, i64, &Entry)> = apps
-            .iter()
-            .filter_map(|e| {
-                let key = format!("app:{}", e.id);
-                let is_pin = if pinned.contains(&key) { 1 } else { 0 };
-                let (c, l) = db::usage(&key);
-                (is_pin > 0 || c > 0).then_some((is_pin, c, l, e))
-            })
-            .collect();
-        used.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
-        return used.into_iter().take(limit).map(|(_, _, _, e)| to_item(e)).collect();
-    }
-
-    let mut scored: Vec<(i32, &Entry)> = apps
-        .iter()
-        .filter_map(|e| {
-            matcher::score(&q, &e.keys)
-                .map(|s| (s + db::usage_boost(&format!("app:{}", e.id)), e))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
-    scored.into_iter().take(limit).map(|(_, e)| to_item(e)).collect()
+    let (pinned, aliases) = crate::config::app_preferences();
+    let limit = if q.is_empty() { limit + pinned.len() } else { limit };
+    rank_entries(&apps, &q, &pinned, &aliases, db::usage, db::usage_boost)
+        .into_iter().take(limit).map(to_item).collect()
 }
 
 pub fn launch(id: &str) -> Result<(), String> {
@@ -1093,6 +1119,74 @@ mod tests {
         let entries = merge_candidates(primary, supplementary);
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["夸克", "夸克网盘", "果核看图", "Magpie", "钉钉", "Notion", "Linear"]);
+    }
+
+    #[test]
+    fn same_name_versions_keep_distinct_ids_and_pins() {
+        let candidate = |id: &str, path: &str, dedupe_by_path| Candidate {
+            name: "Editor".into(), id: id.into(), path: Some(path.into()), dedupe_by_path,
+        };
+        let entries = merge_candidates(
+            vec![candidate("editor.v1", r"C:\v1\editor.exe", false),
+                 candidate("editor.v2", r"C:\v2\editor.exe", false)],
+            vec![candidate(r"C:\v1\editor.exe", r"C:\v1\editor.exe", true),
+                 candidate("EDITOR.V2", r"C:\v2\editor.exe", false)],
+        );
+        assert_eq!(entries.len(), 2);
+        let ranked = rank_entries(&entries, "", &["app:editor.v2".into()], &HashMap::new(), |_| (0, 0), |_| 0);
+        assert_eq!(ranked.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["editor.v2"]);
+    }
+
+    #[test]
+    fn ranking_uses_recency_and_query_specific_learning() {
+        let entries = merge_candidates(vec![
+            Candidate { name: "Editor".into(), id: "v1".into(), path: None, dedupe_by_path: false },
+            Candidate { name: "Editor".into(), id: "v2".into(), path: None, dedupe_by_path: false },
+        ], vec![]);
+        let mut usage = HashMap::new();
+        usage.insert("app:v1".to_string(), (20, 100));
+        usage.insert("app:v2".to_string(), (1, 200));
+        usage.insert(query_usage_key(" EDIT ", "v1"), (2, 300));
+        let get = |key: &str| usage.get(key).copied().unwrap_or((0, 0));
+        let ids = |ranked: Vec<&Entry>| ranked.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(rank_entries(&entries, "", &[], &HashMap::new(), get, |_| 0)), ["v2", "v1"]);
+        assert_eq!(ids(rank_entries(&entries, "edit", &[], &HashMap::new(), get, |_| 0)), ["v1", "v2"]);
+        assert_eq!(ids(rank_entries(&entries, "editor", &[], &HashMap::new(), get, |_| 0)), ["v2", "v1"]);
+        assert!(rank_entries(&entries, "unrelated", &[], &HashMap::new(), get, |_| 0).is_empty());
+    }
+
+    #[test]
+    fn search_latency_sample() {
+        let apps = (0..1000).map(|i| {
+            let name = format!("编辑器 Editor {i}");
+            Entry { id: i.to_string(), path: None, keys: matcher::keys(&name), name }
+        }).collect::<Vec<_>>();
+        let aliases = HashMap::new();
+        let mut elapsed = Vec::new();
+        for query in ["edit", "bjq", "编辑", "editor 999", "none"].into_iter().cycle().take(50) {
+            let start = std::time::Instant::now();
+            let matches = rank_entries(&apps, query, &[], &aliases, db::usage, db::usage_boost);
+            elapsed.push(start.elapsed());
+            assert_eq!(matches.is_empty(), query == "none");
+        }
+        elapsed.sort();
+        println!("1,000 app ranking P95 = {:?}", elapsed[47]);
+    }
+
+    #[test]
+    fn match_quality_precedes_even_heavy_history() {
+        let entries = merge_candidates(vec![
+            Candidate { name: "Edit".into(), id: "exact".into(), path: None, dedupe_by_path: false },
+            Candidate { name: "Editor".into(), id: "prefix".into(), path: None, dedupe_by_path: false },
+            Candidate { name: "Super Edit".into(), id: "contains".into(), path: None, dedupe_by_path: false },
+        ], vec![]);
+        let learned = query_usage_key("edit", "contains");
+        let usage = |key: &str| if key == learned { (1000, 1000) } else { (0, 0) };
+        let ranked = rank_entries(&entries, "edit", &[], &HashMap::new(), usage, |_| 1000);
+        assert_eq!(ranked.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["exact", "prefix", "contains"]);
+        assert!(!learned.contains("edit"));
+        let aliases = HashMap::from([("contains".to_string(), vec!["edit".into()])]);
+        assert_eq!(rank_entries(&entries, "edit", &[], &aliases, usage, |_| 0)[0].id, "contains");
     }
 
     #[test]

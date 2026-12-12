@@ -53,33 +53,43 @@ pub fn score(q: &str, k: &Keys) -> Option<i32> {
         return Some(0);
     }
     let n = &k.lname;
-    let qc: String = q.chars().filter(|c| !c.is_whitespace()).collect();
+    // Most queries have no spaces. Avoid allocating a string for each indexed entry.
+    let compact;
+    let qc = if q.contains(char::is_whitespace) {
+        compact = q.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        if compact.is_empty() {
+            return None;
+        }
+        compact.as_str()
+    } else {
+        q
+    };
     let base = if n == q {
         1000
     } else if n.starts_with(q) {
         900
     } else if k.initials == qc {
         860
-    } else if k.initials.starts_with(&qc) {
+    } else if k.initials.starts_with(qc) {
         800
-    } else if k.full.starts_with(&qc) {
+    } else if k.full.starts_with(qc) {
         760
     } else if let Some(pos) = n.find(q) {
         let boundary = n[..pos]
             .chars()
             .last()
-            .map_or(true, |c| !c.is_alphanumeric());
+            .is_none_or(|c| !c.is_alphanumeric());
         if boundary {
             680
         } else {
             560
         }
-    } else if k.full.contains(&qc) {
+    } else if k.full.contains(qc) {
         480
-    } else if qc.chars().count() >= 2 && k.initials.contains(&qc) {
+    } else if qc.chars().count() >= 2 && k.initials.contains(qc) {
         420
     } else if qc.chars().count() >= 2 {
-        fuzzy(&qc, &k.compact)?
+        fuzzy(qc, &k.compact)?
     } else {
         return None;
     };
@@ -115,6 +125,8 @@ mod tests {
         let k = keys("微信");
         assert_eq!(k.full, "weixin");
         assert_eq!(k.initials, "wx");
+        assert_eq!(score("w x", &k), score("wx", &k));
+        assert_eq!(score("  ", &k), None);
         assert!(score("wx", &k).is_some());
         assert!(score("weix", &k).is_some());
 

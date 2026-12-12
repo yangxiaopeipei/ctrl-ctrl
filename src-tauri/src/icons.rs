@@ -21,10 +21,11 @@ static FILE_CACHE: LazyLock<RwLock<HashMap<String, Option<String>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 pub fn data_url(png: &[u8]) -> String {
-    format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(png)
-    )
+    let prefix = "data:image/png;base64,";
+    let mut data = String::with_capacity(prefix.len() + png.len().div_ceil(3) * 4);
+    data.push_str(prefix);
+    base64::engine::general_purpose::STANDARD.encode_string(png, &mut data);
+    data
 }
 
 pub fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
@@ -47,7 +48,7 @@ pub fn encode_png_fast(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(png::Compression::Fast);
-        enc.set_filter(png::FilterType::Sub);
+        enc.set_filter(png::Filter::Sub);
         let mut wr = enc.write_header().ok()?;
         wr.write_image_data(rgba).ok()?;
     }
@@ -87,14 +88,16 @@ unsafe fn bitmap_to_png(hbmp: HBITMAP) -> Option<Vec<u8>> {
         return None;
     }
     let buf_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-    let mut bi = BITMAPINFO::default();
-    bi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w,
-        biHeight: -h,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
+    let mut bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut buf = vec![0u8; buf_len];
@@ -112,8 +115,9 @@ unsafe fn bitmap_to_png(hbmp: HBITMAP) -> Option<Vec<u8>> {
     if lines == 0 {
         return None;
     }
-    let has_alpha = buf.chunks_exact(4).any(|p| p[3] != 0);
-    for p in buf.chunks_exact_mut(4) {
+    let (pixels, _) = buf.as_chunks_mut::<4>();
+    let has_alpha = pixels.iter().any(|p| p[3] != 0);
+    for p in pixels {
         let (b, g, r, a) = (p[0], p[1], p[2], p[3]);
         if !has_alpha {
             p[0] = r;

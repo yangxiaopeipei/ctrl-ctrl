@@ -11,8 +11,7 @@ static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
 static USAGE: LazyLock<RwLock<HashMap<String, (i64, i64)>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-pub fn init() -> Result<(), String> {
-    let conn = Connection::open(paths::data_dir().join("data.db")).map_err(|e| e.to_string())?;
+fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
@@ -43,7 +42,11 @@ pub fn init() -> Result<(), String> {
             updated_at INTEGER NOT NULL
          );",
     )
-    .map_err(|e| e.to_string())?;
+}
+
+pub fn init() -> Result<(), String> {
+    let conn = Connection::open(paths::data_dir().join("data.db")).map_err(|e| e.to_string())?;
+    ensure_schema(&conn).map_err(|e| e.to_string())?;
 
     {
         let mut stmt = conn
@@ -98,4 +101,34 @@ pub fn usage_boost(key: &str) -> i32 {
         b += 60;
     }
     b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_preserves_v01_clips_snippets_and_ranking() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE clips(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,
+             content TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, source TEXT, created_at INTEGER NOT NULL,
+             pinned INTEGER NOT NULL DEFAULT 0, width INTEGER, height INTEGER);
+             CREATE TABLE snippets(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+             keyword TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL);
+             CREATE TABLE usage(key TEXT PRIMARY KEY, count INTEGER NOT NULL, last INTEGER NOT NULL);
+             INSERT INTO clips VALUES(42,'text','旧内容','hash',NULL,1,1,NULL,NULL);
+             INSERT INTO snippets VALUES(7,'日期',';date','{date}',1,2);
+             INSERT INTO usage VALUES('app:test',5,3);",
+        )?;
+        for _ in 0..2 {
+            ensure_schema(&db)?;
+            let text = |sql| db.query_row(sql, [], |row| row.get::<_, String>(0));
+            assert_eq!(text("SELECT content FROM clips WHERE id=42 AND pinned=1")?, "旧内容");
+            assert_eq!(text("SELECT content FROM snippets WHERE keyword=';date'")?, "{date}");
+            assert_eq!(text("SELECT key FROM usage WHERE count=5 AND last=3")?, "app:test");
+        }
+        Ok(())
+    }
 }

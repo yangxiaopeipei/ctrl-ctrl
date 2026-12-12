@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { api, errText, formatBytes, formatDate } from "./api";
 import type {
   AppItem,
@@ -7,13 +8,16 @@ import type {
   EverythingStatus,
   FileHit,
   FilePreview,
+  FxRatesSnapshot,
   OpenWindow,
   ProcItem,
   Snippet,
 } from "./api";
 import { evaluateSmart } from "./calc";
 import type { CalcResult } from "./calc";
+import { MAIN_SEARCH_MAX_HEIGHT } from "./Launcher";
 import type { ViewProps } from "./Launcher";
+import { resolveTheme } from "./themes";
 import {
   ActionDock,
   AppIcon,
@@ -134,7 +138,6 @@ function PreviewPane({
   item,
   preview,
   loading,
-  confirming,
   onCopy,
   onTrigger,
   onTogglePin,
@@ -142,7 +145,6 @@ function PreviewPane({
   item: Item | undefined;
   preview: FilePreview | null;
   loading: boolean;
-  confirming: boolean;
   onCopy: (text: string, msg?: string) => void;
   onTrigger: (it: Item) => void;
   onTogglePin: (key: string, title: string) => void;
@@ -320,7 +322,6 @@ function PreviewPane({
               <div className="pv-hero-name">{item.title}</div>
               {item.trigger && <div className="pv-hero-tag mono">快捷指令：{item.trigger}</div>}
               {item.cmdHint && <div className="pv-hero-desc">{item.cmdHint}</div>}
-              {confirming && <div className="pv-warn-tag">高危操作：再按一次 Enter 确认执行</div>}
             </div>
 
             <div className="pv-meta-table compact">
@@ -400,9 +401,7 @@ function PreviewPane({
 
             <div className="pv-generic-actions">
               <button type="button" className="pv-cta" onClick={() => onTrigger(item)}>
-                {confirming
-                  ? "再次点击确认执行"
-                  : item.kind === "app"
+                {item.kind === "app"
                     ? "启动应用"
                     : item.kind === "window"
                       ? "切换到该窗口"
@@ -438,21 +437,37 @@ export default function SearchView({
   enterMode,
   focusSearch,
   scope,
-}: ViewProps & { scope: SearchScope }) {
+  systemDark = false,
+  peekDropdown = false,
+  onCollapseDropdown,
+  onDesiredHeight,
+}: ViewProps & {
+  scope: SearchScope;
+  systemDark?: boolean;
+  peekDropdown?: boolean;
+  onCollapseDropdown?: () => void;
+  onDesiredHeight?: (height: number, settled: boolean) => void;
+}) {
   const [apps, setApps] = useState<AppItem[]>([]);
-  const [appsLoaded, setAppsLoaded] = useState(false);
   const [files, setFiles] = useState<FileHit[]>([]);
   const [fileSearchStatus, setFileSearchStatus] = useState<"loading" | "failed" | "done">("loading");
   const [windows, setWindows] = useState<OpenWindow[]>([]);
   const [procs, setProcs] = useState<ProcItem[]>([]);
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [snippets, setSnippets] = useState<Snippet[]>([]);
-  const [fxRates, setFxRates] = useState<Record<string, number>>({});
-  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [fxSnapshot, setFxSnapshot] = useState<FxRatesSnapshot | null>(null);
+  const fxRates = fxSnapshot?.rates;
+  const fxDate = fxSnapshot?.provider_updated_at || fxSnapshot?.updated_at;
+  const fxLabel = fxSnapshot
+    ? ({ live: "实时", cache: "缓存", stale: "过期缓存", fallback: "内置汇率" } as const)[fxSnapshot.source]
+    : "内置汇率";
+  const [alias, setAlias] = useState<{ id: string; name: string; text: string } | null>(null);
+  const [pendingAction, setPendingAction] = useState<{ target: string; label: string; run: () => void; shortcut?: string } | null>(null);
   const [actOpen, setActOpen] = useState(false);
   const [actFilter, setActFilter] = useState("");
   const [actSel, setActSel] = useState(0);
   const actInputRef = useRef<HTMLInputElement>(null);
+  const confirmRef = useRef<HTMLDialogElement>(null);
   const actListRef = useRef<HTMLDivElement>(null);
 
   const [sel, setSel] = useState(0);
@@ -471,12 +486,35 @@ export default function SearchView({
   const [evLaunching, setEvLaunching] = useState(false);
   const [evDismissed, setEvDismissed] = useState(false);
   const [evSeq, setEvSeq] = useState(0);
+  const [indexStatus, setIndexStatus] = useState<{ building: boolean; scanned: number; generation: number; error: string | null } | null>(null);
+  const indexGeneration = useRef<number | null>(null);
+  const watchIndex = (scope === "files" || (scope === "all" && query.trim().length >= 2)) && !(config.use_everything && evStatus.running);
+  useEffect(() => {
+    if (!watchIndex) return;
+    let alive = true;
+    const poll = () => invoke<{ building: boolean; scanned: number; generation: number; error: string | null }>("file_index_status").then((status) => {
+      if (!alive) return;
+      if (indexGeneration.current !== null && indexGeneration.current !== status.generation) setEvSeq((n) => n + 1);
+      indexGeneration.current = status.generation;
+      setIndexStatus(status);
+    }).catch(() => {});
+    poll();
+    const timer = window.setInterval(() => { if (document.hasFocus()) void poll(); }, 1000);
+    window.addEventListener("focus", poll);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      window.removeEventListener("focus", poll);
+    };
+  }, [watchIndex, showSeq]);
   const [preview, setPreview] = useState<FilePreview | null>(null);
   const [pvLoading, setPvLoading] = useState(false);
   const previewCache = useRef<Map<string, FilePreview>>(new Map());
   const listRef = useRef<HTMLDivElement>(null);
+  const [settledKey, setSettledKey] = useState("");
   const q = query.trim();
   const filesOnly = scope === "files";
+  const ctxKey = `${scope}\0${q}\0${showSeq}`;
   const [resultContext, setResultContext] = useState({ q, scope });
   if (resultContext.q !== q || resultContext.scope !== scope) {
     setResultContext({ q, scope });
@@ -487,16 +525,16 @@ export default function SearchView({
     setBookmarks([]);
     setSnippets([]);
     setSel(0);
-    setConfirmKey(null);
     setActOpen(false);
   }
 
+  const currencyIntent = useMemo(() => scope === "all" && evaluateSmart(q)?.kind === "currency", [scope, q]);
   useEffect(() => {
-    api
-      .getFxRates()
-      .then((snap) => setFxRates(snap.rates))
-      .catch(() => {});
-  }, [showSeq]);
+    if (!currencyIntent) return;
+    let alive = true;
+    api.getFxRates().then((snap) => { if (alive) setFxSnapshot(snap); }).catch(() => {});
+    return () => { alive = false; };
+  }, [currencyIntent, showSeq]);
 
   const checkEverything = useCallback(() => {
     api.everythingStatus().then(setEvStatus).catch(() => {});
@@ -505,7 +543,6 @@ export default function SearchView({
   useEffect(() => {
     checkEverything();
     setEvDismissed(false);
-    setConfirmKey(null);
   }, [showSeq, scope, checkEverything]);
 
   const startEverything = () => {
@@ -532,13 +569,15 @@ export default function SearchView({
       .then((r) => {
         if (!alive) return;
         setApps(r);
-        setAppsLoaded(true);
       })
-      .catch(console.error);
+      .catch(console.error)
+      .finally(() => {
+        if (alive) setSettledKey(ctxKey);
+      });
     return () => {
       alive = false;
     };
-  }, [q, scope, showSeq]);
+  }, [q, scope, showSeq, ctxKey, config.app_aliases, config.pinned_ids]);
 
   // Files
   useLayoutEffect(() => {
@@ -571,23 +610,37 @@ export default function SearchView({
       api
         .listWindows(q)
         .then((r) => alive && setWindows(scope === "windows" ? r : r.slice(0, 4)))
-        .catch(console.error);
+        .catch(console.error)
+        .finally(() => {
+          if (alive && scope === "windows") setSettledKey(ctxKey);
+        });
     }, delay);
     return () => {
       alive = false;
       clearTimeout(t);
     };
-  }, [q, scope, showSeq]);
+  }, [q, scope, showSeq, ctxKey]);
 
   // Running Processes (kill mode)
   useLayoutEffect(() => {
     if (scope !== "kill") return setProcs([]);
     let alive = true;
-    api.listProcesses(q).then((r) => alive && setProcs(r)).catch(console.error);
+    const search = () => {
+      api
+        .listProcesses(q)
+        .then((r) => alive && setProcs(r))
+        .catch(console.error)
+        .finally(() => {
+          if (alive) setSettledKey(ctxKey);
+        });
+    };
+    const t = q ? setTimeout(search, 80) : undefined;
+    if (!q) search();
     return () => {
       alive = false;
+      clearTimeout(t);
     };
-  }, [q, scope, showSeq]);
+  }, [q, scope, showSeq, ctxKey]);
 
   // Bookmarks
   useLayoutEffect(() => {
@@ -598,11 +651,14 @@ export default function SearchView({
     api
       .searchBookmarks(q, scope === "bookmarks" ? 40 : 5)
       .then((r) => alive && setBookmarks(r))
-      .catch(console.error);
+      .catch(console.error)
+      .finally(() => {
+        if (alive && scope === "bookmarks") setSettledKey(ctxKey);
+      });
     return () => {
       alive = false;
     };
-  }, [q, scope, config.bookmarks_enabled, showSeq]);
+  }, [q, scope, config.bookmarks_enabled, showSeq, ctxKey]);
 
   // Snippets in main search
   useLayoutEffect(() => {
@@ -616,7 +672,6 @@ export default function SearchView({
 
   useEffect(() => {
     setSelByKey(0);
-    setConfirmKey(null);
     setActOpen(false);
   }, [q, scope, showSeq, setSelByKey]);
   useEffect(() => {
@@ -637,7 +692,7 @@ export default function SearchView({
       return;
     }
     api
-      .saveConfig({ ...config, shell_cwd: dir })
+      .updateConfig({ shell_cwd: dir })
       .catch(() => {})
       .finally(() => {
         enterMode("shell", "");
@@ -646,13 +701,12 @@ export default function SearchView({
   };
 
   const togglePinItem = (key: string, title: string) => {
-    const curPins = config.pinned_ids ?? [];
-    const exists = curPins.includes(key);
-    const next = exists ? curPins.filter((x) => x !== key) : [key, ...curPins];
-    api
-      .saveConfig({ ...config, pinned_ids: next })
-      .then(() => notify(exists ? `已取消置顶：${title}` : `已置顶到首页：${title}`))
-      .catch(fail);
+    api.getConfig().then((fresh) => {
+      const curPins = fresh.pinned_ids ?? [];
+      const exists = curPins.includes(key);
+      const next = exists ? curPins.filter((x) => x !== key) : [key, ...curPins];
+      return api.updateConfig({ pinned_ids: next }).then(() => notify(exists ? `已取消置顶：${title}` : `已置顶到首页：${title}`));
+    }).catch(fail);
   };
 
   const execSystem = useCallback(
@@ -773,11 +827,11 @@ export default function SearchView({
       {
         id: "translate",
         title: "聚合翻译",
-        subtitle: `Google / 百度 / 有道 / DeepL 多引擎对比 · 指令 fy / Ctrl+3${config.translate_hotkey ? ` / ${config.translate_hotkey}` : ""}`,
+        subtitle: `Google / 百度 / 有道 / DeepL / AI 多引擎对比 · 指令 fy / Ctrl+3${config.translate_hotkey ? ` / ${config.translate_hotkey}` : ""}`,
         detail: "输入 fy + 空格（或 Ctrl+3）打开独立翻译浮窗，或任意软件划词按翻译快捷键。",
         trigger: "fy",
         tone: "emerald",
-        keys: ["fy", "/fy", "/t", "tr", "translate", "fanyi", "翻译"],
+        keys: ["fy", "/fy", "/t", "tr", "translate", "fanyi", "翻译", "AI 翻译", "Magpie"],
         icon: <TranslateIcon size={17} />,
         run: () => enterMode("translate"),
         enterable: true,
@@ -1035,8 +1089,8 @@ export default function SearchView({
       {
         id: "sys:shutdown",
         title: "关机",
-        subtitle: "立即关闭计算机（需二次回车确认）",
-        detail: "为防止误触，请按两次 Enter 确认执行关机。",
+        subtitle: "立即关闭计算机（需二次确认）",
+        detail: "按 Enter 打开确认框，按 Tab 选中确认后再按 Enter 关机。",
         tone: "rose",
         section: "系统操作",
         kind: "system",
@@ -1049,8 +1103,8 @@ export default function SearchView({
       {
         id: "sys:restart",
         title: "重启电脑",
-        subtitle: "立即重新启动 Windows（需二次回车确认）",
-        detail: "为防止误触，请按两次 Enter 确认执行重启。",
+        subtitle: "立即重新启动 Windows（需二次确认）",
+        detail: "按 Enter 打开确认框，按 Tab 选中确认后再按 Enter 重启。",
         tone: "rose",
         section: "系统操作",
         kind: "system",
@@ -1113,7 +1167,7 @@ export default function SearchView({
         icon: <SettingsIcon size={17} />,
         run: () => {
           api
-            .saveConfig({ ...config, theme: "hardware" })
+            .updateConfig({ theme: "hardware" })
             .then(() => notify("已切换主题：复古键帽（默认）"))
             .catch(fail);
         },
@@ -1131,7 +1185,7 @@ export default function SearchView({
         icon: <SunIcon size={17} />,
         run: () => {
           api
-            .saveConfig({ ...config, theme: "light" })
+            .updateConfig({ theme: "light" })
             .then(() => notify("已切换主题：极简浅白（白天）"))
             .catch(fail);
         },
@@ -1149,7 +1203,7 @@ export default function SearchView({
         icon: <MoonIcon size={17} />,
         run: () => {
           api
-            .saveConfig({ ...config, theme: "dark" })
+            .updateConfig({ theme: "dark" })
             .then(() => notify("已切换主题：深炭键帽（夜晚）"))
             .catch(fail);
         },
@@ -1167,7 +1221,7 @@ export default function SearchView({
         icon: <MoonIcon size={17} />,
         run: () => {
           api
-            .saveConfig({ ...config, theme: "system" })
+            .updateConfig({ theme: "system" })
             .then(() => notify("已切换主题：跟随系统自动明暗"))
             .catch(fail);
         },
@@ -1392,7 +1446,7 @@ export default function SearchView({
           section: calc.label,
           kind: "calc",
           title: `= ${calc.value}`,
-          subtitle: `${calc.expr} · Enter 复制 · Tab 打开换算面板`,
+          subtitle: `${calc.expr}${calc.kind === "currency" ? ` · ${fxLabel}${fxDate ? ` · ${new Date(fxDate).toLocaleDateString()}` : ""}` : ""} · Enter 复制 · Tab 打开换算面板`,
           calc,
           icon: <CalcIcon size={17} />,
           tone: "amber",
@@ -1441,7 +1495,7 @@ export default function SearchView({
           tone: "indigo",
           badge: "应用",
           app: a,
-          run: () => api.launchApp(a.id).catch(fail),
+          run: () => api.launchApp(a.id, q).catch(fail),
           alt: a.path ? () => reveal(a.path!) : undefined,
           copy: a.path ? () => copyStr(a.path!, "已复制应用路径") : () => copyStr(a.name, "已复制应用名称"),
         };
@@ -1581,7 +1635,7 @@ export default function SearchView({
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, scope, apps, files, windows, procs, bookmarks, snippets, fxRates, config, commands]);
+  }, [q, scope, apps, files, windows, procs, bookmarks, snippets, fxRates, fxLabel, fxDate, config, commands]);
 
   useEffect(() => {
     if (sel >= items.length && items.length > 0) setSel(items.length - 1);
@@ -1589,23 +1643,44 @@ export default function SearchView({
 
   const cur = items[sel];
 
-  useEffect(() => {
-    if (confirmKey && cur?.key !== confirmKey && `trash:${cur?.key}` !== confirmKey) {
-      setConfirmKey(null);
-    }
-  }, [cur?.key, confirmKey]);
+  useLayoutEffect(() => {
+    setPendingAction(action => action?.target === cur?.key ? action : null);
+    setAlias(null);
+  }, [cur?.key]);
+
+  useLayoutEffect(() => {
+    setPendingAction(null);
+    setAlias(null);
+  }, [showSeq, q, scope]);
+
+  const dismissAlias = () => {
+    setAlias(null);
+    focusSearch();
+  };
+  const saveAlias = async () => {
+    if (!alias) return;
+    const names = [...new Set(alias.text.toLowerCase().split(/[\s,，]+/).filter(Boolean))];
+    const taken = Object.entries(config.app_aliases ?? {}).some(([id, existing]) =>
+      id !== alias.id && names.some(name => existing.includes(name)));
+    if (taken) return notify("别名已被其他应用使用");
+    try {
+      await api.updateConfig({ app_aliases: { [alias.id]: names } });
+      dismissAlias();
+      notify(names.length ? "应用别名已保存" : "应用别名已清除");
+    } catch (e) { fail(e); }
+  };
 
   const triggerItem = (it: Item) => {
     if (it.confirmNeeded) {
-      if (confirmKey !== it.key) {
-        setSelByKey(items.indexOf(it));
-        setConfirmKey(it.key);
-        notify(`再按一次 Enter 确认：${it.title}`);
-        return;
-      }
-      setConfirmKey(null);
-    }
-    it.run();
+      setSelByKey(items.indexOf(it));
+      setPendingAction({ target: it.key, label: it.proc ? `结束进程 ${it.proc.name} (PID ${it.proc.pid})` : it.title, run: it.run });
+    } else it.run();
+  };
+  const triggerPanelAction = (action: PanelAction) => {
+    if (action.id === "alias") setActOpen(false);
+    else closeActionPanel();
+    if (action.danger && cur) setPendingAction({ target: cur.key, label: `${action.label}：${cur?.title ?? ""}`, run: action.run, shortcut: action.id === "trash" ? "Delete" : action.id === "close" ? "W" : undefined });
+    else action.run();
   };
 
   useEffect(() => {
@@ -1709,6 +1784,9 @@ export default function SearchView({
       const a = cur.app;
       const appDir = a.path ? a.path.replace(/[\\/][^\\/]+$/, "") || a.path : null;
       list.push({ id: "launch", label: "启动应用", kbd: "↵", icon: <AppIcon size={14} />, run: cur.run });
+      list.push({ id: "alias", label: "编辑应用别名", icon: <AppIcon size={14} />,
+        run: () => setAlias({ id: a.id, name: a.name, text: config.app_aliases?.[a.id]?.join("，") ?? "" }),
+      });
       if (a.path) {
         list.push(
           { id: "reveal", label: "打开文件所在文件夹", kbd: "Ctrl+↵", icon: <FolderIcon size={14} />, run: () => reveal(a.path!) },
@@ -1748,9 +1826,7 @@ export default function SearchView({
         danger: true,
         icon: <XIcon size={14} />,
         run: () => {
-          api.closeWindowHandle(w.hwnd).catch(fail);
-          setWindows((prev) => prev.filter((x) => x.hwnd !== w.hwnd));
-          notify(`已关闭窗口：${w.title}`);
+          api.closeWindowHandle(w.hwnd).then(() => notify(`已请求关闭窗口：${w.title}，请确认窗口是否关闭`), fail);
         },
       });
       if (w.exe) {
@@ -1773,7 +1849,7 @@ export default function SearchView({
     }
     return list;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cur, config, confirmKey]);
+  }, [cur, config]);
 
   const filteredActions = useMemo(() => {
     const f = actFilter.trim().toLowerCase();
@@ -1797,32 +1873,54 @@ export default function SearchView({
   useEffect(() => {
     if (!actOpen) return;
     const onWinKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || e.isComposing) return;
       if (e.key === "Escape" || (e.ctrlKey && e.key.toLowerCase() === "k")) {
         e.preventDefault();
+        e.stopPropagation();
         closeActionPanel();
       }
     };
-    window.addEventListener("keydown", onWinKey);
-    return () => window.removeEventListener("keydown", onWinKey);
+    window.addEventListener("keydown", onWinKey, true);
+    return () => window.removeEventListener("keydown", onWinKey, true);
   }, [actOpen, closeActionPanel]);
 
   useScrollIntoView(actListRef, actSel);
 
+  useLayoutEffect(() => {
+    const dialog = confirmRef.current;
+    if (!pendingAction || !dialog) return;
+    dialog.showModal();
+    const [cancel, confirm] = dialog.querySelectorAll("button");
+    cancel.focus();
+    const onKey = (e: KeyboardEvent) => {
+      const shortcut = pendingAction.shortcut && e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey
+        && e.key.toLowerCase() === pendingAction.shortcut.toLowerCase();
+      if (e.key === "Tab") {
+        e.preventDefault();
+        (document.activeElement === cancel ? confirm : cancel).focus();
+        return;
+      }
+      if (e.key === "Escape" || shortcut) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!e.repeat && !e.isComposing) (shortcut ? confirm : cancel).click();
+      } else if (e.key === "Enter" || e.key === " ") {
+        if (e.repeat || e.isComposing || e.target !== document.activeElement ||
+            (e.target !== cancel && e.target !== confirm)) e.preventDefault();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      dialog.close();
+      focusSearch();
+    };
+  }, [pendingAction, focusSearch]);
+
   keyRef.current = (e) => {
     const n = items.length;
-    if (actOpen && e.key === "Escape") {
-      closeActionPanel();
-      return true;
-    }
-    if (e.key === "Escape" && confirmKey) {
-      setConfirmKey(null);
-      notify("");
-      return true;
-    }
     if (e.ctrlKey && e.key.toLowerCase() === "k") {
-      if (actOpen) closeActionPanel();
-      else openActionPanel();
+      openActionPanel();
       return true;
     }
     if (e.key === "ArrowDown") {
@@ -1877,25 +1975,14 @@ export default function SearchView({
     }
     if (e.ctrlKey && e.key === "Delete" && cur?.kind === "file" && cur.file) {
       if (e.repeat) return true;
-      const f = cur.file;
-      const tk = `trash:${cur.key}`;
-      if (confirmKey !== tk) {
-        setConfirmKey(tk);
-        notify(`再按一次 Ctrl+Delete 将 “${f.name}” 移至回收站`);
-      } else {
-        setConfirmKey(null);
-        api.trashFile(f.path).then(() => {
-          notify(`已移至回收站：${f.name}`);
-          setFiles((prev) => prev.filter((x) => x.path !== f.path));
-        }, fail);
-      }
+      const action = panelActions.find((a) => a.id === "trash");
+      if (action) triggerPanelAction(action);
       return true;
     }
     if (e.ctrlKey && e.key.toLowerCase() === "w" && cur?.kind === "window" && cur.win) {
-      const w = cur.win;
-      api.closeWindowHandle(w.hwnd).catch(fail);
-      setWindows((prev) => prev.filter((x) => x.hwnd !== w.hwnd));
-      notify(`已关闭窗口：${w.title}`);
+      if (e.repeat) return true;
+      const action = panelActions.find((a) => a.id === "close");
+      if (action) triggerPanelAction(action);
       return true;
     }
     if (e.ctrlKey && e.key.toLowerCase() === "c" && cur?.copy) {
@@ -1914,7 +2001,6 @@ export default function SearchView({
 
   const actions: DockAction[] = [];
   if (cur) {
-    const awaiting = confirmKey === cur.key;
     // Place contextual secondary actions on the far left of the right-aligned dock so
     // the core buttons (更多操作 / 主操作 ↵ / Esc) stay fixed in place when switching
     // between desktop apps, store apps, commands, and web results.
@@ -1928,9 +2014,7 @@ export default function SearchView({
     });
     actions.push({
       keycap: "↵",
-      label: awaiting
-        ? "确认执行"
-        : cur.kind === "app"
+      label: cur.kind === "app"
           ? "启动"
           : cur.kind === "window"
             ? "切换窗口"
@@ -1951,21 +2035,73 @@ export default function SearchView({
   }
   actions.push({
     keycap: "Esc",
-    label: query ? "清空" : scope !== "all" ? "返回" : "隐藏",
-    onClick: () => (query ? enterMode(scope === "all" ? "search" : scope, "") : scope !== "all" ? enterMode("search") : api.hide()),
+    label: query ? "清空" : scope !== "all" ? "返回" : peekDropdown ? "收起" : "隐藏",
+    onClick: () =>
+      query
+        ? enterMode(scope === "all" ? "search" : scope, "")
+        : scope !== "all"
+          ? enterMode("search")
+          : peekDropdown && onCollapseDropdown
+            ? onCollapseDropdown()
+            : api.hide(),
   });
 
   let lastSection = "";
   const evMissing = config.use_everything && !evStatus.running;
-  // Keep split layout completely stable while arrowing through results:
-  // - Files scope is always split-pane (with an empty preview placeholder until a file is selected).
-  // - Unified search is single-pane on the clean empty home screen, and consistently split-pane while searching.
-  const showPreview = scope === "files" || (scope === "all" && !!q && items.length > 0);
+  // Keep unified search as a clean, fast single-column list (like Spotlight / Alfred);
+  // dedicated split-pane preview is reserved for Files mode (`f` / Ctrl+1).
+  const showPreview = scope === "files";
 
+  // Fallback so a slower OS query (e.g. kill/windows) never delays opening past 40ms.
   useEffect(() => {
-    if (!appsLoaded && scope === "all") return;
-    api.setMainHeight(540).catch(() => {});
-  }, [scope, appsLoaded]);
+    if (settledKey === ctxKey) return;
+    if (scope === "catalog" || scope === "files" || (scope === "bookmarks" && !config.bookmarks_enabled)) {
+      return;
+    }
+    const t = window.setTimeout(() => setSettledKey(ctxKey), 40);
+    return () => clearTimeout(t);
+  }, [settledKey, ctxKey, scope, config.bookmarks_enabled]);
+
+  const isSettled =
+    scope === "catalog" ||
+    scope === "files" ||
+    (scope === "bookmarks" && !config.bookmarks_enabled) ||
+    settledKey === ctxKey;
+
+  const desiredHeight = useMemo(() => {
+    if (scope === "files") return MAIN_SEARCH_MAX_HEIGHT;
+    const { skin } = resolveTheme(config.theme, systemDark);
+    const tallChrome = skin === "hardware" || skin === "dark";
+    const headerH = tallChrome ? 58 : 54;
+    const quickStripH = scope === "all" && query === "" ? (tallChrome ? 40 : 36) : 0;
+    const dockH = tallChrome ? 44 : 40;
+    const chromeH = headerH + quickStripH + dockH;
+
+    let sectionCount = 0;
+    let prevSec = "";
+    for (const it of items) {
+      if (it.section !== prevSec) {
+        sectionCount++;
+        prevSec = it.section;
+      }
+    }
+
+    const listH =
+      items.length === 0
+        ? 112
+        : 16 + (sectionCount > 0 ? 23 + (sectionCount - 1) * 28 : 0) + items.length * 44 + 4;
+
+    let bodyH = alias || pendingAction ? Math.max(210, listH) : listH;
+    if (actOpen) {
+      bodyH = Math.max(bodyH, Math.min(350, 104 + Math.max(1, filteredActions.length) * 32));
+    }
+
+    return Math.min(MAIN_SEARCH_MAX_HEIGHT, Math.ceil(chromeH + bodyH));
+  }, [config.theme, systemDark, scope, query, items, actOpen, alias, pendingAction, filteredActions.length]);
+
+  useLayoutEffect(() => {
+    onDesiredHeight?.(desiredHeight, isSettled);
+  }, [desiredHeight, isSettled, onDesiredHeight]);
 
   return (
     <div className="view">
@@ -1995,7 +2131,7 @@ export default function SearchView({
       <div className={`split-body${showPreview ? "" : " single-pane"}`}>
         <div className="list-pane" ref={listRef}>
           {items.length === 0 && (
-            <div className="empty-list">
+            <div className="empty-list" role="status">
               {q
                 ? filesOnly && fileSearchStatus === "loading"
                   ? "正在搜索文件…"
@@ -2022,11 +2158,6 @@ export default function SearchView({
                   : it.kind === "window"
                     ? !!it.win?.icon
                     : false;
-            const confirmationHint = confirmKey === it.key
-              ? "再按 ↵ 确认"
-              : confirmKey === `trash:${it.key}`
-                ? "再按 Ctrl+Del 确认"
-                : null;
             return (
               <div key={it.key}>
                 {showSec && <div className="sec-header">{it.section}</div>}
@@ -2061,14 +2192,10 @@ export default function SearchView({
                     </div>
                     {it.subtitle && <div className="row-sub">{it.subtitle}</div>}
                   </div>
-                  {confirmationHint ? (
-                    <span className="confirm-inline">{confirmationHint}</span>
-                  ) : (
-                    <div className="row-right">
-                      {!showPreview && <span className="row-badge">{it.badge}</span>}
-                      {i < 9 && <kbd className="row-kbd">Alt+{i + 1}</kbd>}
-                    </div>
-                  )}
+                  <div className="row-right">
+                    {!showPreview && <span className="row-badge">{it.badge}</span>}
+                    {i < 9 && <kbd className="row-kbd">Alt+{i + 1}</kbd>}
+                  </div>
                 </div>
               </div>
             );
@@ -2080,7 +2207,6 @@ export default function SearchView({
             item={cur}
             preview={preview}
             loading={pvLoading}
-            confirming={!!cur && confirmKey === cur.key}
             onCopy={copyStr}
             onTrigger={triggerItem}
             onTogglePin={togglePinItem}
@@ -2103,10 +2229,7 @@ export default function SearchView({
                   type="button"
                   className={`act-row${idx === actSel ? " selected" : ""}${a.danger ? " danger" : ""}`}
                   onMouseMove={(e) => idx !== actSel && onHoverAct(idx, e)}
-                  onClick={() => {
-                    closeActionPanel();
-                    a.run();
-                  }}
+                  onClick={() => triggerPanelAction(a)}
                 >
                   <span className="act-icon">{a.icon}</span>
                   <span className="act-label">{a.label}</span>
@@ -2127,10 +2250,7 @@ export default function SearchView({
               onKeyDown={(e) => {
                 e.stopPropagation();
                 if (e.nativeEvent.isComposing) return;
-                if (e.key === "Escape" || (e.ctrlKey && e.key.toLowerCase() === "k")) {
-                  e.preventDefault();
-                  closeActionPanel();
-                } else if (e.key === "ArrowDown") {
+                if (e.key === "ArrowDown") {
                   e.preventDefault();
                   setActSel((s) => (filteredActions.length ? (s + 1) % filteredActions.length : 0));
                 } else if (e.key === "ArrowUp") {
@@ -2139,15 +2259,47 @@ export default function SearchView({
                 } else if (e.key === "Enter") {
                   e.preventDefault();
                   const target = filteredActions[actSel];
-                  if (target) {
-                    closeActionPanel();
-                    target.run();
-                  }
+                  if (target && !e.repeat) triggerPanelAction(target);
                 }
               }}
             />
           </div>
         </div>
+      )}
+
+      {alias && (
+        <div className="act-backdrop" onClick={dismissAlias}>
+          <form className="act-panel" role="dialog" aria-modal="true" aria-label="编辑应用别名"
+            onClick={e => e.stopPropagation()} onSubmit={e => { e.preventDefault(); void saveAlias(); }}
+            onKeyDown={e => {
+              e.stopPropagation();
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Escape") dismissAlias();
+              if (e.key === "Enter" && e.repeat) e.preventDefault();
+            }}>
+            <div className="act-head"><span className="act-item-title">{alias.name} · 应用别名</span></div>
+            <input className="act-input" aria-label="应用别名" autoFocus maxLength={240} value={alias.text}
+              placeholder="用逗号或空格分隔，留空清除" onChange={e => setAlias({ ...alias, text: e.target.value })} />
+            <div className="pv-generic-actions">
+              <button type="button" className="btn ghost" onClick={dismissAlias}>取消 Esc</button>
+              <button type="submit" className="pv-cta">保存 Enter</button>
+            </div>
+          </form>
+        </div>
+      )}
+      {pendingAction && (
+        <dialog ref={confirmRef} className="act-backdrop confirm-dialog" aria-label="确认危险操作"
+          aria-describedby="confirm-target" onCancel={() => setPendingAction(null)}
+          onKeyDown={e => e.stopPropagation()} onClick={() => setPendingAction(null)}>
+          <div className="act-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="act-head">确认操作</div>
+            <div id="confirm-target" className="act-row danger">{pendingAction.label}</div>
+            <div className="pv-generic-actions">
+              <button type="button" className="btn ghost" onClick={() => setPendingAction(null)}>取消 Esc</button>
+              <button type="button" className="pv-cta danger" onClick={() => { const run = pendingAction.run; setPendingAction(null); run(); }}>确认{pendingAction.shortcut && ` Ctrl+${pendingAction.shortcut}`}</button>
+            </div>
+          </div>
+        </dialog>
       )}
 
       <ActionDock
@@ -2182,7 +2334,10 @@ export default function SearchView({
                   </>
                 )
               ) : (
-                "内置本地索引"
+                indexStatus?.building ? `正在建立文件索引 · ${indexStatus.scanned} 项` : "内置本地索引"
+              )}
+              {indexStatus?.error && !indexStatus.building && (
+                <button type="button" className="dock-inline-btn" title={indexStatus.error} onClick={() => api.reindex().catch(fail)}>索引不完整 · 重试</button>
               )}
               {items.length > 0 && <span className="status-sep">· {items.length} 项</span>}
             </span>

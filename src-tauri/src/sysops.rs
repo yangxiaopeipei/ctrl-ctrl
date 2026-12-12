@@ -96,7 +96,7 @@ pub fn list_system_fonts() -> Vec<FontInfo> {
         if name.is_empty() || name.starts_with('@') {
             return 1;
         }
-        let is_mono = (lf.lfPitchAndFamily & 0x03) == FIXED_PITCH.0 as u8;
+        let is_mono = (lf.lfPitchAndFamily & 0x03) == FIXED_PITCH.0;
         let map = &mut *(lparam.0 as *mut BTreeMap<String, bool>);
         let entry = map.entry(name.to_string()).or_insert(false);
         if is_mono {
@@ -128,7 +128,7 @@ pub fn list_system_fonts() -> Vec<FontInfo> {
         .into_iter()
         .map(|(name, mono)| FontInfo { name, mono })
         .collect();
-    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    list.sort_by_cached_key(|font| font.name.to_lowercase());
     list
 }
 
@@ -232,7 +232,7 @@ pub fn list_windows(query: &str, own_hwnd: isize) -> Vec<OpenWindow> {
         })
         .collect();
     if !q.is_empty() {
-        hits.sort_by(|a, b| b.0.cmp(&a.0));
+        hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     }
     hits.into_iter()
         .take(24)
@@ -251,10 +251,13 @@ pub fn focus_window(app: &AppHandle, hwnd: isize) {
     });
 }
 
-pub fn close_window(hwnd: isize) {
-    unsafe {
-        let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_CLOSE, WPARAM(0), LPARAM(0));
+/// Requests a window to close. Success means the message was queued, not that the window closed.
+pub fn close_window(hwnd: isize) -> Result<(), String> {
+    if hwnd == 0 || hwnd == HWND_BROADCAST.0 as isize {
+        return Err("无效的窗口句柄".into());
     }
+    unsafe { PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+        .map_err(|e| format!("发送关闭窗口请求失败: {e}"))
 }
 
 pub fn run_as_admin(app: &AppHandle, target: &str) -> Result<(), String> {
@@ -429,6 +432,22 @@ fn toggle_system_theme(app: &AppHandle) -> Result<String, String> {
     })
 }
 
+fn run_power_command(command: &mut Command, label: &str) -> Result<(), String> {
+    let output = command.creation_flags(CREATE_NO_WINDOW).output()
+        .map_err(|e| format!("{label}失败: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        if detail.is_empty() {
+            Err(format!("{label}失败 ({})", output.status))
+        } else {
+            Err(format!("{label}失败 ({}): {detail}", output.status))
+        }
+    }
+}
+
 pub fn run_action(app: &AppHandle, action: &str) -> Result<String, String> {
     match action {
         "lock" => {
@@ -440,67 +459,39 @@ pub fn run_action(app: &AppHandle, action: &str) -> Result<String, String> {
                 .map_err(|e| format!("锁屏失败: {e}"))?;
             Ok("已锁定屏幕".into())
         }
-        "sleep" => {
+        "sleep" | "hibernate" => {
             window::hide(app);
-            thread::spawn(|| {
-                thread::sleep(Duration::from_millis(250));
-                unsafe {
-                    let _ = SetSuspendState(false, false, false);
-                }
-            });
-            Ok("正在进入睡眠…".into())
+            thread::sleep(Duration::from_millis(250));
+            let hibernate = action == "hibernate";
+            let label = if hibernate { "休眠" } else { "睡眠" };
+            if !unsafe { SetSuspendState(hibernate, false, false) } {
+                return Err(format!("进入{label}失败: {}", std::io::Error::last_os_error()));
+            }
+            // SetSuspendState returns after the system resumes.
+            Ok(format!("已从{label}恢复"))
         }
-        "hibernate" => {
+        "shutdown" | "restart" | "signout" => {
             window::hide(app);
-            thread::spawn(|| {
-                thread::sleep(Duration::from_millis(250));
-                unsafe {
-                    let _ = SetSuspendState(true, false, false);
-                }
-            });
-            Ok("正在进入休眠…".into())
-        }
-        "shutdown" => {
-            window::hide(app);
-            Command::new("shutdown.exe")
-                .args(["/s", "/t", "0"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map_err(|e| format!("关机指令失败: {e}"))?;
-            Ok("正在关机…".into())
-        }
-        "restart" => {
-            window::hide(app);
-            Command::new("shutdown.exe")
-                .args(["/r", "/t", "0"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map_err(|e| format!("重启指令失败: {e}"))?;
-            Ok("正在重启…".into())
-        }
-        "signout" => {
-            window::hide(app);
-            Command::new("shutdown.exe")
-                .arg("/l")
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map_err(|e| format!("注销失败: {e}"))?;
-            Ok("正在注销…".into())
+            let (args, label, message): (&[&str], &str, &str) = match action {
+                "shutdown" => (&["/s", "/t", "0"], "关机指令", "正在关机…"),
+                "restart" => (&["/r", "/t", "0"], "重启指令", "正在重启…"),
+                _ => (&["/l"], "注销", "正在注销…"),
+            };
+            run_power_command(Command::new("shutdown.exe").args(args), label)?;
+            Ok(message.into())
         }
         "screenoff" => {
             window::hide(app);
-            thread::spawn(|| {
-                thread::sleep(Duration::from_millis(350));
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND_BROADCAST),
-                        WM_SYSCOMMAND,
-                        WPARAM(SC_MONITORPOWER as usize),
-                        LPARAM(2),
-                    );
-                }
-            });
-            Ok("正在关闭显示器…".into())
+            thread::sleep(Duration::from_millis(350));
+            unsafe {
+                PostMessageW(
+                    Some(HWND_BROADCAST),
+                    WM_SYSCOMMAND,
+                    WPARAM(SC_MONITORPOWER as usize),
+                    LPARAM(2),
+                )
+            }.map_err(|e| format!("发送关闭显示器请求失败: {e}"))?;
+            Ok("已发送关闭显示器请求".into())
         }
         "empty_trash" => {
             let r = unsafe {
@@ -555,6 +546,19 @@ pub fn run_action(app: &AppHandle, action: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_window_rejects_invalid_targets() {
+        assert!(close_window(0).is_err());
+        assert!(close_window(HWND_BROADCAST.0 as isize).is_err());
+    }
+
+    #[test]
+    fn power_command_checks_exit_status_and_spawn_errors() {
+        assert!(run_power_command(Command::new("cmd.exe").args(["/C", "exit 0"]), "测试").is_ok());
+        assert!(run_power_command(Command::new("cmd.exe").args(["/C", "exit 7"]), "测试").is_err());
+        assert!(run_power_command(&mut Command::new("nonexistent-pipe-power-command.exe"), "测试").is_err());
+    }
 
     #[test]
     fn enumerates_system_fonts_without_vertical_faces() {

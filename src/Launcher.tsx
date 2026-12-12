@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, MutableRefObject, ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api } from "./api";
+import { api, errText } from "./api";
 import type { Config } from "./api";
+import type { SnippetDraft } from "./SnippetsView";
+import { resolveTheme } from "./themes";
 import {
   BookmarkIcon,
   CalcIcon,
+  ChevronDownIcon,
   ClipboardIcon,
   ClockIcon,
   CodeIcon,
@@ -28,14 +31,15 @@ import {
 } from "./ui";
 import SearchView from "./SearchView";
 import ClipboardView from "./ClipboardView";
-import SnippetsView from "./SnippetsView";
 import DevToolsView, { DEV_TOOLS, parseDevToolInit } from "./DevToolsView";
 import type { DevTool } from "./DevToolsView";
-import TimestampView from "./TimestampView";
-import ShellView from "./ShellView";
-import IpView from "./IpView";
 import CalcView, { parseCalcInit } from "./CalcView";
 import type { CalcTab } from "./calc";
+
+const SnippetsView = lazy(() => import("./SnippetsView"));
+const TimestampView = lazy(() => import("./TimestampView"));
+const ShellView = lazy(() => import("./ShellView"));
+const IpView = lazy(() => import("./IpView"));
 
 export type Mode =
   | "search"
@@ -69,7 +73,7 @@ export interface ViewProps {
 const MODE_INFO: Record<Mode, { label: string; placeholder: string; icon: ReactNode }> = {
   search: {
     label: "搜索",
-    placeholder: "搜索应用、文件、窗口、书签、算式… 输入 / 查看全部功能",
+    placeholder: "Ctrl Ctrl · 搜索应用、文件或输入 /",
     icon: <SearchIcon size={14} />,
   },
   files: { label: "文件", placeholder: "搜索本地文件与文件夹…", icon: <FolderIcon size={14} /> },
@@ -91,12 +95,17 @@ const QUICK_MODES: { id: Mode; label: string; cmd: string; tip: string; icon: Re
   { id: "files", label: "文件", cmd: "f", tip: "文件搜索：f + 空格 / Ctrl+1", icon: <FolderIcon size={13} /> },
   { id: "clipboard", label: "剪贴板", cmd: "cb", tip: "剪贴板历史：cb + 空格 / Ctrl+2", icon: <ClipboardIcon size={13} /> },
   { id: "translate", label: "翻译", cmd: "fy", tip: "聚合翻译：fy + 空格 / Ctrl+3", icon: <TranslateIcon size={13} /> },
-  { id: "snippets", label: "片段", cmd: "sn", tip: "文本片段：sn + 空格 / Ctrl+4", icon: <SnippetIcon size={13} /> },
   { id: "calc", label: "计算", cmd: "=", tip: "全能计算、实时汇率、单位与进制换算：= 或 calc + 空格 / Ctrl+9", icon: <CalcIcon size={13} /> },
   { id: "devtools", label: "工具箱", cmd: "dev", tip: "开发工具箱：dev + 空格 / Ctrl+6", icon: <CodeIcon size={13} /> },
-  { id: "shell", label: "终端", cmd: ">", tip: "执行 Shell 命令：> 或 sh + 空格 / Ctrl+7", icon: <TerminalIcon size={13} /> },
-  { id: "catalog", label: "全部功能", cmd: "/", tip: "查看时间戳、IP、窗口、进程、截图与系统指令：输入 /", icon: <GridIcon size={13} /> },
 ];
+
+const QUICK_MORE_MODE = {
+  id: "catalog" as Mode,
+  label: "更多",
+  cmd: "/",
+  tip: "全部功能：片段 (sn)、终端 (>)、时间戳、IP、窗口、进程与系统指令（输入 /）",
+  icon: <GridIcon size={13} />,
+};
 
 const PREFIXES: [string[], Mode, string?][] = [
   [["f", "find", "/f", "wj", "文件"], "files"],
@@ -154,6 +163,14 @@ const CTRL_MODE_MAP: Record<string, Mode> = {
   "9": "calc",
 };
 
+export const MAIN_EXPANDED_HEIGHT = 520;
+export const MAIN_SEARCH_MAX_HEIGHT = 480;
+
+function getCompactMainHeight(theme: string | undefined, systemDark: boolean): number {
+  const { skin } = resolveTheme(theme ?? "hardware", systemDark);
+  return skin === "hardware" || skin === "dark" ? 58 : 54;
+}
+
 export default function Launcher() {
   const [config, setConfig] = useState<Config | null>(null);
   const [mode, setMode] = useState<Mode>("search");
@@ -163,20 +180,59 @@ export default function Launcher() {
   const [calcTab, setCalcTab] = useState<CalcTab>("math");
   const [calcTabSeq, setCalcTabSeq] = useState(0);
   const [pinned, setPinned] = useState(false);
+  const [peekDropdown, setPeekDropdown] = useState(false);
+  const [systemDark, setSystemDark] = useState(
+    () => window.matchMedia("(prefers-color-scheme: dark)").matches,
+  );
   const [altHeld, setAltHeld] = useState(false);
   const [toast, setToast] = useState("");
   const [showSeq, setShowSeq] = useState(0);
+  const [hidden, setHidden] = useState(false);
+  const [snippetDraft, setSnippetDraft] = useState<SnippetDraft | null>(null);
+  const [savingSnippet, setSavingSnippet] = useState(false);
+  const snippetSavePending = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
   const keyRef = useRef<KeyHandler | null>(null);
   const toastTimer = useRef<number>(0);
+  const saveSeqRef = useRef(0);
+  const inFlightSavesRef = useRef(0);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const modeRef = useRef<Mode>(mode);
+  if (modeRef.current !== mode) keyRef.current = null;
   modeRef.current = mode;
   const queryRef = useRef<string>(query);
   queryRef.current = query;
+  const peekDropdownRef = useRef(peekDropdown);
+  peekDropdownRef.current = peekDropdown;
+
+  const showHomeDropdown = config?.show_home_dropdown ?? false;
+  const isCompact = mode === "search" && query === "" && !showHomeDropdown && !peekDropdown;
+  const isCompactRef = useRef(isCompact);
+  isCompactRef.current = isCompact;
+  const isSearchFamily =
+    mode === "search" ||
+    mode === "files" ||
+    mode === "windows" ||
+    mode === "kill" ||
+    mode === "bookmarks" ||
+    mode === "catalog";
+  const compactHeight = getCompactMainHeight(config?.theme, systemDark);
+  if (isCompact) keyRef.current = null;
 
   useTheme(config?.theme);
   useFonts(config?.ui_font);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    if (query !== "" || mode !== "search") setPeekDropdown(false);
+  }, [query, mode]);
 
   const focusInput = useCallback(
     (select = false) =>
@@ -193,13 +249,25 @@ export default function Launcher() {
     api.setWindowMode(mode).catch(() => {});
   }, [mode]);
 
-  useEffect(() => {
-    api.setMainHeight(540).catch(() => {});
-    return () => clearTimeout(toastTimer.current);
+  const handleSearchHeight = useCallback((desired: number, settled: boolean) => {
+    if (isCompactRef.current || !settled) return;
+    api.setMainHeight(desired).catch(() => {});
   }, []);
+
+  useLayoutEffect(() => {
+    if (!config) return;
+    if (isCompact) {
+      api.setMainHeight(compactHeight).catch(() => {});
+    } else if (!isSearchFamily) {
+      api.setMainHeight(MAIN_EXPANDED_HEIGHT).catch(() => {});
+    }
+  }, [config, isCompact, isSearchFamily, compactHeight]);
+
+  useEffect(() => () => clearTimeout(toastTimer.current), []);
 
   const enterMode = useCallback(
     (m: Mode, q = "") => {
+      setPeekDropdown(false);
       if (m === "translate") {
         setMode("search");
         setQuery("");
@@ -236,13 +304,19 @@ export default function Launcher() {
     let configRequest = 0;
     let active = true;
     const reloadConfig = () => {
+      if (inFlightSavesRef.current > 0) return;
       const request = ++configRequest;
+      const saveSeq = saveSeqRef.current;
       api.getConfig().then((next) => {
-        if (active && request === configRequest) setConfig(next);
+        if (active && request === configRequest && saveSeq === saveSeqRef.current && inFlightSavesRef.current === 0) {
+          setConfig(next);
+        }
       }).catch(console.error);
     };
     const unShow = listen<{ mode: Mode; text: string | null }>("launcher-show", (e) => {
+      setHidden(false);
       reloadConfig();
+      setPeekDropdown(false);
       const targetMode = e.payload.mode;
       const incoming = e.payload.text ?? "";
       if (targetMode === "translate") {
@@ -272,8 +346,12 @@ export default function Launcher() {
       setShowSeq((s) => s + 1);
       if (targetMode !== "devtools") focusInput(true);
     });
-    const unCfg = listen("config-changed", reloadConfig);
-    void Promise.all([unShow, unCfg]).then(() => {
+    const unHide = listen("launcher-hide", () => {
+      setHidden(true);
+      setPeekDropdown(false);
+    });
+    const unCfg = listen("config-changed", () => reloadConfig());
+    void Promise.all([unShow, unHide, unCfg]).then(() => {
       if (active) reloadConfig();
     }).catch(console.error);
     const unFocus = getCurrentWindow().onFocusChanged(({ payload }) => {
@@ -325,6 +403,9 @@ export default function Launcher() {
           focusInput(false);
         } else if (modeRef.current !== "search") {
           enterMode("search");
+        } else if (peekDropdownRef.current) {
+          setPeekDropdown(false);
+          focusInput(false);
         } else {
           void api.hide();
         }
@@ -338,6 +419,7 @@ export default function Launcher() {
     return () => {
       active = false;
       unShow.then((f) => f());
+      unHide.then((f) => f());
       unCfg.then((f) => f());
       unFocus.then((f) => f());
       window.removeEventListener("keydown", onWinKeyDown);
@@ -350,6 +432,24 @@ export default function Launcher() {
     clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(""), 2000);
   }, []);
+
+  const saveSnippet = async () => {
+    if (!snippetDraft || snippetSavePending.current) return;
+    snippetSavePending.current = true;
+    setSavingSnippet(true);
+    const { id, name, keyword, content } = snippetDraft;
+    try {
+      await api.snippetSave(id, name, keyword, content);
+      setSnippetDraft(null);
+      notify(id === null ? "片段已创建" : "片段已更新");
+      if (modeRef.current === "snippets") focusSearch();
+    } catch (e) {
+      notify(errText(e));
+    } finally {
+      snippetSavePending.current = false;
+      setSavingSnippet(false);
+    }
+  };
 
   const changeQuery = (v: string) => {
     if (mode === "search") {
@@ -383,14 +483,20 @@ export default function Launcher() {
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.nativeEvent.isComposing || composing.current) return;
     if (e.key === "Escape") {
-      if (keyRef.current?.(e)) {
+      if (!isCompact && keyRef.current?.(e)) {
         e.preventDefault();
         return;
       }
       e.preventDefault();
       if (query) setQuery("");
       else if (mode !== "search") enterMode("search");
+      else if (peekDropdown) setPeekDropdown(false);
       else api.hide();
+      return;
+    }
+    if (isCompact && e.key === "ArrowDown") {
+      e.preventDefault();
+      setPeekDropdown(true);
       return;
     }
     if (e.key === "Backspace" && query === "" && FILTER_BACKSPACE_MODES.has(mode)) {
@@ -398,7 +504,46 @@ export default function Launcher() {
       enterMode("search");
       return;
     }
-    if (keyRef.current?.(e)) e.preventDefault();
+    if (!isCompact && keyRef.current?.(e)) e.preventDefault();
+  };
+
+  const toggleHomeDropdown = () => {
+    if (!config) return;
+    const isEmptySearch = mode === "search" && query === "";
+    if (isEmptySearch && !config.show_home_dropdown && peekDropdown) {
+      setPeekDropdown(false);
+      inputRef.current?.focus();
+      return;
+    }
+    const next = !config.show_home_dropdown;
+    setPeekDropdown(false);
+    const updated: Config = { ...config, show_home_dropdown: next };
+    const seq = ++saveSeqRef.current;
+    inFlightSavesRef.current++;
+    setConfig(updated);
+    const save = saveQueueRef.current.then(() => api.updateConfig({ show_home_dropdown: next }));
+    saveQueueRef.current = save.then(() => undefined, () => undefined);
+    save
+      .then((latest) => {
+        if (saveSeqRef.current === seq) {
+          setConfig(latest);
+          if (modeRef.current === "search" && queryRef.current !== "") {
+            notify(next ? "已开启空搜索默认展示下拉框" : "已切换为单行搜索框（清空后收起）");
+          }
+        }
+      })
+      .catch((e) => {
+        if (saveSeqRef.current === seq) {
+          notify(errText(e));
+          api.getConfig().then((latest) => {
+            if (saveSeqRef.current === seq) setConfig(latest);
+          }).catch(() => {});
+        }
+      })
+      .finally(() => {
+        inFlightSavesRef.current = Math.max(0, inFlightSavesRef.current - 1);
+      });
+    if (mode !== "devtools") inputRef.current?.focus();
   };
 
   const togglePin = () => {
@@ -413,18 +558,21 @@ export default function Launcher() {
     ? { query, config, keyRef, showSeq, notify, enterMode, focusSearch }
     : null;
 
-  const isSearchFamily =
-    mode === "search" ||
-    mode === "files" ||
-    mode === "windows" ||
-    mode === "kill" ||
-    mode === "bookmarks" ||
-    mode === "catalog";
-
   const pillTip = FILTER_BACKSPACE_MODES.has(mode) ? "返回主搜索 (Backspace / Esc)" : "返回主搜索 (Esc)";
+  const dropdownOpenIcon = query === "" ? !isCompact : showHomeDropdown;
+  const dropdownTitle =
+    query === ""
+      ? isCompact
+        ? "展开下拉框（设为默认展示）"
+        : showHomeDropdown
+          ? "收起下拉框（切换为单行搜索框）"
+          : "收起下拉框 (Esc)"
+      : showHomeDropdown
+        ? "空搜索时默认展示下拉框（点击切换为单行搜索框）"
+        : "空搜索时仅显示单行搜索框（点击设为默认展示）";
 
   return (
-    <div className={`launcher${altHeld ? " alt-held" : ""}`}>
+    <div className={`launcher${altHeld ? " alt-held" : ""}${isCompact ? " compact" : ""}`}>
       <header className="search-bar" data-tauri-drag-region>
         {mode === "search" ? (
           <span className="search-glyph" data-tauri-drag-region>
@@ -494,6 +642,19 @@ export default function Launcher() {
         )}
 
         <div className="bar-tools">
+          {mode === "search" && (
+            <button
+              type="button"
+              className={`icon-btn dropdown-toggle${showHomeDropdown ? " active" : ""}${dropdownOpenIcon ? " open" : ""}`}
+              title={dropdownTitle}
+              aria-label={dropdownTitle}
+              aria-expanded={!isCompact}
+              disabled={!config}
+              onClick={toggleHomeDropdown}
+            >
+              <ChevronDownIcon size={15} />
+            </button>
+          )}
           <button
             type="button"
             className={`icon-btn${pinned ? " active" : ""}`}
@@ -513,7 +674,7 @@ export default function Launcher() {
         </div>
       </header>
 
-      {mode === "search" && (
+      {mode === "search" && !isCompact && query === "" && (
         <div className="quick-strip">
           {QUICK_MODES.map((m) => (
             <button
@@ -531,34 +692,58 @@ export default function Launcher() {
               <kbd>{m.cmd}</kbd>
             </button>
           ))}
+          <button
+            type="button"
+            className="quick-chip quick-chip-more"
+            title={QUICK_MORE_MODE.tip}
+            onClick={() => enterMode(QUICK_MORE_MODE.id, "")}
+          >
+            {QUICK_MORE_MODE.icon}
+            <span>{QUICK_MORE_MODE.label}</span>
+            <kbd>{QUICK_MORE_MODE.cmd}</kbd>
+          </button>
         </div>
       )}
 
-      <div className="body">
-        {props && isSearchFamily && (
-          <SearchView
-            {...props}
-            scope={mode === "search" ? "all" : mode}
-          />
-        )}
-        {props && mode === "clipboard" && <ClipboardView {...props} />}
-        {props && mode === "snippets" && <SnippetsView {...props} />}
-        {props && mode === "timestamp" && <TimestampView {...props} />}
-        {props && mode === "devtools" && (
-          <DevToolsView
-            {...props}
-            tool={devTool}
-            setTool={setDevTool}
-            seedText={devSeed.text}
-            seedSeq={devSeed.seq}
-          />
-        )}
-        {props && mode === "shell" && <ShellView {...props} />}
-        {props && mode === "ip" && <IpView {...props} />}
-        {props && mode === "calc" && (
-          <CalcView {...props} initialTab={calcTab} tabSeq={calcTabSeq} />
-        )}
-      </div>
+      {!isCompact && (
+        <div className="body">
+          {props && isSearchFamily && (
+            <SearchView
+              {...props}
+              scope={mode === "search" ? "all" : mode}
+              systemDark={systemDark}
+              peekDropdown={peekDropdown && !showHomeDropdown}
+              onCollapseDropdown={() => {
+                setPeekDropdown(false);
+                focusInput(false);
+              }}
+              onDesiredHeight={handleSearchHeight}
+            />
+          )}
+          {props && !hidden && mode === "clipboard" && <ClipboardView {...props} />}
+          <Suspense fallback={null}>
+            {props && mode === "snippets" && (
+              <SnippetsView {...props} editing={snippetDraft} setEditing={setSnippetDraft}
+                saving={savingSnippet} submit={saveSnippet} />
+            )}
+            {props && mode === "timestamp" && <TimestampView {...props} />}
+            {props && mode === "shell" && <ShellView {...props} />}
+            {props && mode === "ip" && <IpView {...props} />}
+          </Suspense>
+          {props && mode === "devtools" && (
+            <DevToolsView
+              {...props}
+              tool={devTool}
+              setTool={setDevTool}
+              seedText={devSeed.text}
+              seedSeq={devSeed.seq}
+            />
+          )}
+          {props && mode === "calc" && (
+            <CalcView {...props} initialTab={calcTab} tabSeq={calcTabSeq} />
+          )}
+        </div>
+      )}
 
       {toast && <div className="toast">{toast}</div>}
     </div>

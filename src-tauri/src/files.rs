@@ -1,7 +1,7 @@
 //! File search: Everything when available, otherwise a built-in index of configured folders.
 use crate::{config, everything, icons};
 use base64::Engine;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use std::{
     fs::File,
@@ -45,8 +45,23 @@ struct Indexed {
     is_dir: bool,
 }
 
-static INDEX: LazyLock<RwLock<Vec<Indexed>>> = LazyLock::new(|| RwLock::new(Vec::new()));
+static INDEX: LazyLock<RwLock<Option<Vec<Indexed>>>> = LazyLock::new(|| RwLock::new(None));
 static REBUILDING: AtomicBool = AtomicBool::new(false);
+static REBUILD_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Default, Serialize)]
+pub struct FileIndexStatus {
+    pub building: bool,
+    pub scanned: usize,
+    pub generation: u64,
+    pub error: Option<String>,
+}
+static INDEX_STATUS: LazyLock<RwLock<FileIndexStatus>> = LazyLock::new(|| RwLock::new(FileIndexStatus::default()));
+
+#[tauri::command]
+pub fn file_index_status() -> FileIndexStatus {
+    INDEX_STATUS.read().clone()
+}
 
 const SKIP: &[&str] = &[
     "node_modules",
@@ -63,6 +78,7 @@ struct RebuildGuard;
 impl Drop for RebuildGuard {
     fn drop(&mut self) {
         REBUILDING.store(false, Ordering::SeqCst);
+        INDEX_STATUS.write().building = false;
     }
 }
 
@@ -70,29 +86,29 @@ impl Drop for RebuildGuard {
 /// Frees the fallback index memory when Everything is active.
 pub fn rebuild_index_if_needed() {
     if config::get().use_everything && everything::is_running() {
-        let mut idx = INDEX.write();
-        if !idx.is_empty() {
-            idx.clear();
-            idx.shrink_to_fit();
-        }
+        *INDEX.write() = None;
         return;
     }
     rebuild_index();
 }
 
 pub fn rebuild_index() {
-    if REBUILDING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
+    // Queue refresh requests instead of dropping a settings change during a scan.
+    let _lock = REBUILD_LOCK.lock();
+    REBUILDING.store(true, Ordering::SeqCst);
     let _guard = RebuildGuard;
 
+    {
+        let mut status = INDEX_STATUS.write();
+        status.building = true;
+        status.scanned = 0;
+        status.error = None;
+    }
     let dirs = config::get().file_dirs;
     let mut out = Vec::new();
-    'outer: for d in dirs {
-        let walker = WalkDir::new(&d)
+    let mut first_error = None;
+    'outer: for d in &dirs {
+        let walker = WalkDir::new(d)
             .max_depth(8)
             .follow_links(false)
             .into_iter()
@@ -103,7 +119,11 @@ pub fn rebuild_index() {
                 let n = e.file_name().to_string_lossy().to_lowercase();
                 !(n.starts_with('.') || n.starts_with('~') || SKIP.contains(&n.as_str()))
             });
-        for e in walker.flatten() {
+        for result in walker {
+            let e = match result {
+                Ok(e) => e,
+                Err(err) => { if first_error.is_none() { first_error = Some(err.to_string()); } continue; }
+            };
             if e.depth() == 0 {
                 continue;
             }
@@ -112,12 +132,25 @@ pub fn rebuild_index() {
                 path: e.path().to_string_lossy().into_owned(),
                 is_dir: e.file_type().is_dir(),
             });
+            if out.len() % 512 == 0 { INDEX_STATUS.write().scanned = out.len(); }
             if out.len() >= MAX_ENTRIES {
                 break 'outer;
             }
         }
     }
-    *INDEX.write() = out;
+    let current = config::get();
+    let stale = current.file_dirs != dirs || (current.use_everything && everything::is_running());
+    let mut status = INDEX_STATUS.write();
+    status.scanned = out.len();
+    status.error = first_error;
+    if !stale {
+        *INDEX.write() = Some(out);
+        status.generation += 1;
+    }
+    drop(status);
+    if stale && !(current.use_everything && everything::is_running()) {
+        std::thread::spawn(rebuild_index);
+    }
 }
 
 fn file_name(p: &str) -> String {
@@ -141,12 +174,14 @@ pub fn search(query: &str, limit: usize) -> Vec<FileHit> {
     let mut hits = from_everything.unwrap_or_else(|| {
         let terms: Vec<&str> = q.split_whitespace().collect();
         let guard = INDEX.read();
-        if guard.is_empty() {
+        let Some(index) = guard.as_ref() else {
             drop(guard);
-            std::thread::spawn(rebuild_index);
+            if !REBUILDING.load(Ordering::SeqCst) {
+                std::thread::spawn(rebuild_index);
+            }
             return Vec::new();
-        }
-        guard
+        };
+        index
             .iter()
             .filter(|e| terms.iter().all(|t| e.lname.contains(t)))
             .take(3000)

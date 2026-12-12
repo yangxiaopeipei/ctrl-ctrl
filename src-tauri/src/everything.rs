@@ -23,8 +23,8 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, PeekMessageW,
-    RegisterClassW, SendMessageW, HWND_MESSAGE, MSG, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_COPYDATA, WNDCLASSW,
+    RegisterClassW, SendMessageTimeoutW, HWND_MESSAGE, MSG, PM_REMOVE, SMTO_ABORTIFHUNG,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASSW,
 };
 
 const COPYDATA_QUERYW: usize = 2;
@@ -165,13 +165,17 @@ pub fn query(search: &str, max: u32) -> Option<Vec<(String, bool)>> {
             lpData: buf.as_mut_ptr() as *mut c_void,
         };
         REPLY.with(|r| *r.borrow_mut() = None);
-        let ok = SendMessageW(
+        let mut result = 0usize;
+        let ok = SendMessageTimeoutW(
             ev,
             WM_COPYDATA,
-            Some(WPARAM(hwnd.0 as usize)),
-            Some(LPARAM(&cds as *const _ as isize)),
+            WPARAM(hwnd.0 as usize),
+            LPARAM(&cds as *const _ as isize),
+            SMTO_ABORTIFHUNG,
+            1500,
+            Some(&mut result),
         );
-        if ok.0 == 0 {
+        if ok.0 == 0 || result == 0 {
             let _ = DestroyWindow(hwnd);
             return None;
         }
