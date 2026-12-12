@@ -20,8 +20,7 @@ const hook = () => api.useToolbarLayout();
 
 test('presets and custom layout survive switching and ordering', () => {
   hook().reset();
-  assert.deepEqual(hook().layout.slots, ['select', 'rect', 'ellipse', 'arrow', 'brush', 'text', 'step', 'mosaic', 'magnifier']);
-  hook().unpin('ellipse');
+  assert.deepEqual(hook().layout.slots, ['select', 'rect', 'arrow', 'brush', 'text', 'step', 'mosaic', 'magnifier']);
   hook().pin('line');
   hook().reorder('line', 'rect');
   hook().setDefault('ellipse');
@@ -35,9 +34,23 @@ test('presets and custom layout survive switching and ordering', () => {
   assert.deepEqual(hook().layout, custom);
 });
 
+test('saved standard layouts group all shapes without changing custom pins', () => {
+  hook().reset();
+  const slots = ['select', 'rect', 'ellipse', 'arrow', 'brush', 'text', 'step', 'mosaic', 'magnifier'];
+  const layout = { ...hook().layout, slots, defaults: { rect: 'ellipse' } };
+  values.set('pipe.screenshot.toolbarLayout', JSON.stringify({ layout, custom: { ...layout, preset: 'custom' } }));
+  window.dispatchEvent(new Event('pipe:screenshot-toolbar-layout'));
+  assert.deepEqual(api.visibleGroups(hook().layout).filter(g => api.groupFor(g.slot)[0] === 'rect'), [
+    { slot: 'rect', current: 'ellipse', choices: ['rect', 'ellipse', 'line'] },
+  ]);
+  hook().update({ preset: 'custom' });
+  assert.deepEqual(hook().layout.slots, slots);
+});
+
 test('groups preserve independent pinned tools and expose remaining siblings once', () => {
   hook().reset();
   assert.deepEqual(api.groupFor('ellipse'), ['rect', 'ellipse', 'line']);
+  hook().pin('ellipse');
   hook().setDefault('ellipse');
   let shapes = api.visibleGroups(hook().layout).filter(item => api.groupFor(item.slot)[0] === 'rect');
   assert.deepEqual(shapes, [
@@ -62,6 +75,7 @@ test('groups preserve independent pinned tools and expose remaining siblings onc
 
 test('group owner remains stable when pinned siblings are reordered', () => {
   hook().reset();
+  hook().pin('ellipse');
   hook().setDefault('line');
   hook().reorder('ellipse', 'rect');
   const shapes = api.visibleGroups(hook().layout).filter(item => api.groupFor(item.slot)[0] === 'rect');

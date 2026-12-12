@@ -67,6 +67,13 @@ async function exercise({ createElement, createRoot, AnnotationEditor, Screensho
     },
   };
   await click('[aria-label="矩形选项"]');
+  const shapes = [...document.querySelectorAll('.hybrid-popup .hybrid-menu-item > span:first-of-type')];
+  check(shapes.map(el => el.textContent).join(',') === '矩形,椭圆,直线', 'shape choices are split');
+  check(!document.querySelector('[data-hybrid-slot="ellipse"]'), 'duplicate ellipse slot');
+  shapes[1].click();
+  await tick();
+  check(document.querySelector('[data-hybrid-slot="rect"] [aria-label="椭圆 (E)"][aria-pressed=true]'), 'ellipse did not select in shape group');
+  await click('[aria-label="矩形选项"]');
   await key('l');
   check(
     !document.querySelector('.hybrid-popup') && document.querySelector('[aria-label="直线 (L)"][aria-pressed=true]'),

@@ -46,7 +46,7 @@ const groups: Slot[][] = [
 const allSlots = groups.flat();
 const presets: Record<Exclude<Layout['preset'], 'custom'>, Slot[]> = {
   compact: ['select', 'rect', 'arrow', 'brush', 'text', 'step', 'mosaic', 'magnifier'],
-  standard: ['select', 'rect', 'ellipse', 'arrow', 'brush', 'text', 'step', 'mosaic', 'magnifier'],
+  standard: ['select', 'rect', 'arrow', 'brush', 'text', 'step', 'mosaic', 'magnifier'],
   professional: allSlots,
 };
 const storageKey = 'pipe.screenshot.toolbarLayout';
@@ -81,7 +81,9 @@ function cleanLayout(value: unknown, fallback: Layout): Layout {
     input.preset === 'compact' || input.preset === 'standard' || input.preset === 'professional' || input.preset === 'custom'
       ? input.preset
       : fallback.preset;
-  const slots = Array.isArray(input.slots) ? [...new Set(input.slots.filter(isSlot))] : [...fallback.slots];
+  // Older standard layouts pinned ellipse separately. Explicit pins use the custom preset.
+  const slots = preset === 'standard' ? [...presets.standard]
+    : Array.isArray(input.slots) ? [...new Set(input.slots.filter(isSlot))] : [...fallback.slots];
   const defaults: Layout['defaults'] = {};
   if (input.defaults && typeof input.defaults === 'object' && !Array.isArray(input.defaults)) {
     for (const [key, item] of Object.entries(input.defaults)) {
