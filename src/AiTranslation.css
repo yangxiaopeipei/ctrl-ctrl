@@ -1,0 +1,38 @@
+.ai-translation-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 6px 0;
+  font-size: var(--text-caption, 12px);
+  color: var(--fg-2);
+}
+.ai-translation-controls label { display: inline-flex; align-items: center; gap: 4px; }
+.ai-translation-partial, .ai-translation-meta {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
+.ai-translation-partial { color: var(--fg); }
+.ai-translation-meta { color: var(--fg-2); }
+.ai-translation-controls select, .ai-translation-controls button {
+  font: inherit;
+  color: var(--fg);
+  background: var(--elev-pill-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control, 6px);
+  padding: 3px 5px;
+  transition: background var(--motion-fast, 120ms) ease, border-color var(--motion-fast, 120ms) ease, color var(--motion-fast, 120ms) ease;
+}
+.ai-translation-controls :is(button, select) { cursor: pointer; }
+.ai-translation-controls :is(button, select):hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: var(--elev-card-border-active, var(--border-strong));
+}
+.ai-translation-controls :is(button, select):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.ai-translation-controls :is(button, select):disabled {
+  opacity: 0.42;
+  cursor: default;
+}

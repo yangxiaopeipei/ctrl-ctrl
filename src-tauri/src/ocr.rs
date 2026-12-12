@@ -1,7 +1,7 @@
 //! Local Windows OCR and explicitly requested vision recognition.
 use crate::{config::Config, http, icons};
-use base64::Engine;
 use serde::Serialize;
+use std::sync::Arc;
 use serde_json::json;
 use windows::{
     core::HSTRING,
@@ -50,6 +50,10 @@ pub struct OcrResponse {
     pub lines: Vec<OcrLine>,
     pub blocks: Vec<OcrBlock>,
     pub has_boxes: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_script: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language_tip: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct OcrLangInfo {
@@ -129,11 +133,12 @@ fn ends_sentence(s: &str) -> bool {
         .is_some_and(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | ':' | '：' | ';' | '；'))
 }
 
-fn group_lines(mut lines: Vec<OcrLine>) -> Vec<OcrBlock> {
+fn group_lines(lines: &[OcrLine]) -> Vec<OcrBlock> {
+    let mut lines: Vec<_> = lines.iter().collect();
     lines.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
     let mut blocks: Vec<OcrBlock> = Vec::new();
     // Track previous line rect, text, and block max line width for accurate paragraph breaks.
-    let mut last: Vec<(f64, f64, f64, f64, String, f64)> = Vec::new();
+    let mut last: Vec<(f64, f64, f64, f64, &str, f64)> = Vec::new();
     for l in lines
         .into_iter()
         .filter(|l| l.w > 0.0 && l.h > 0.0 && !l.text.is_empty())
@@ -172,11 +177,11 @@ fn group_lines(mut lines: Vec<OcrLine>) -> Vec<OcrBlock> {
             b.avg_line_h = (b.avg_line_h * b.line_count as f64 + l.h) / (b.line_count + 1) as f64;
             b.line_count += 1;
             let next_max_w = last[i].5.max(l.w);
-            last[i] = (l.x, l.y, l.w, l.h, l.text, next_max_w);
+            last[i] = (l.x, l.y, l.w, l.h, &l.text, next_max_w);
         } else {
-            last.push((l.x, l.y, l.w, l.h, l.text.clone(), l.w));
+            last.push((l.x, l.y, l.w, l.h, &l.text, l.w));
             blocks.push(OcrBlock {
-                text: l.text,
+                text: l.text.clone(),
                 x: l.x,
                 y: l.y,
                 w: l.w,
@@ -196,7 +201,7 @@ fn valid_image(rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
     if w == 0
         || h == 0
         || w > 16384
-        || h > 16384
+        || h > 20000
         || len != Some(rgba.len())
         || rgba.len() > 128 * 1024 * 1024
     {
@@ -314,15 +319,55 @@ fn prepare_ocr_bitmap(
     (out, bw, bh, scale_x, scale_y, pad)
 }
 
-fn windows_ocr(rgba: &[u8], w: u32, h: u32, lang: &str) -> Result<OcrResponse, String> {
-    let _com = WinRtComGuard::new()?;
-    let engine = if lang.is_empty() || lang == "auto" { OcrEngine::TryCreateFromUserProfileLanguages() }
-        else { let l = Language::CreateLanguage(&HSTRING::from(lang)).map_err(|_| "OCR 语言标签无效".to_string())?; OcrEngine::TryCreateFromLanguage(&l) }
-        .map_err(|_| "OCR_LANGUAGE_UNAVAILABLE: Windows OCR 语言不可用，请在 Windows 语言设置中安装识别语言 (ms-settings:regionlanguage)".to_string())?;
-    let max = OcrEngine::MaxImageDimension().map_err(win_err)?;
+// Overlap allows lines near a tile boundary to be recognized in full.
+fn tile_ranges(height: u32, max: u32) -> Vec<(u32, u32)> {
+    if height <= max || max < 2 {
+        return vec![(0, height)];
+    }
+    let overlap = (max / 10).clamp(1, 256).min(max - 1);
+    let mut ranges = Vec::new();
+    let mut start = 0u32;
+    loop {
+        let end = start.saturating_add(max).min(height);
+        ranges.push((start, end));
+        if end == height { break; }
+        start = end - overlap;
+    }
+    ranges
+}
+
+fn duplicate_line(a: &OcrLine, b: &OcrLine) -> bool {
+    let intersection = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    let vertical = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    intersection > 0.0 && vertical > 0.0
+        && intersection * vertical >= (a.w * a.h).min(b.w * b.h) * 0.6
+        && a.text.split_whitespace().collect::<String>() == b.text.split_whitespace().collect::<String>()
+}
+
+fn detected_script(text: &str) -> Option<String> {
+    let mut scripts = [false; 5];
+    for c in text.chars() {
+        match c as u32 {
+            0x3040..=0x30ff => scripts[1] = true,
+            0xac00..=0xd7af | 0x1100..=0x11ff => scripts[2] = true,
+            0x3400..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x323af => scripts[0] = true,
+            0x0041..=0x005a | 0x0061..=0x007a => scripts[3] = true,
+            0x0400..=0x052f => scripts[4] = true,
+            _ => {}
+        }
+    }
+    // Han is normal in Japanese and Korean; do not label it as an extra script.
+    if scripts[1] || scripts[2] { scripts[0] = false; }
+    let names = ["Han", "Japanese", "Korean", "Latin", "Cyrillic"];
+    let found: Vec<_> = names.into_iter().zip(scripts).filter_map(|(name, yes)| yes.then_some(name)).collect();
+    (!found.is_empty()).then(|| found.join(", "))
+}
+
+fn recognize_tile(engine: &OcrEngine, rgba: &[u8], w: u32, h: u32, max: u32, offset_y: u32) -> Result<Vec<OcrLine>, String> {
     let (pixels, bw, bh, scale_x, scale_y, pad) = prepare_ocr_bitmap(rgba, w, h, max);
     let pad_f = pad as f64;
     let buffer = CryptographicBuffer::CreateFromByteArray(&pixels).map_err(win_err)?;
+    drop(pixels);
     let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
@@ -331,11 +376,13 @@ fn windows_ocr(rgba: &[u8], w: u32, h: u32, lang: &str) -> Result<OcrResponse, S
         BitmapAlphaMode::Premultiplied,
     )
     .map_err(win_err)?;
+    drop(buffer);
     let result = engine
         .RecognizeAsync(&bitmap)
         .map_err(win_err)?
         .get()
         .map_err(win_err)?;
+    drop(bitmap);
     let raw_lines = result.Lines().map_err(win_err)?;
     let mut lines = Vec::new();
     for i in 0..raw_lines.Size().map_err(win_err)? {
@@ -352,7 +399,7 @@ fn windows_ocr(rgba: &[u8], w: u32, h: u32, lang: &str) -> Result<OcrResponse, S
             words.push(OcrWord {
                 text: word.Text().map_err(win_err)?.to_string(),
                 x: wx,
-                y: wy,
+                y: wy + offset_y as f64,
                 w: (wr - wx).max(1.0),
                 h: (wb - wy).max(1.0),
             });
@@ -373,12 +420,38 @@ fn windows_ocr(rgba: &[u8], w: u32, h: u32, lang: &str) -> Result<OcrResponse, S
             words,
         });
     }
+    Ok(lines)
+}
+
+fn windows_ocr(rgba: Arc<Vec<u8>>, w: u32, h: u32, lang: &str) -> Result<OcrResponse, String> {
+    let _com = WinRtComGuard::new()?;
+    let engine = if lang.is_empty() || lang == "auto" { OcrEngine::TryCreateFromUserProfileLanguages() }
+        else { let l = Language::CreateLanguage(&HSTRING::from(lang)).map_err(|_| "OCR 语言标签无效".to_string())?; OcrEngine::TryCreateFromLanguage(&l) }
+        .map_err(|_| "OCR_LANGUAGE_UNAVAILABLE: Windows OCR 语言不可用，请在 Windows 设置 → 时间和语言 → 语言和区域中安装对应语言的光学字符识别功能 (ms-settings:regionlanguage)".to_string())?;
+    let max = OcrEngine::MaxImageDimension().map_err(win_err)?;
+    let mut lines: Vec<OcrLine> = Vec::new();
+    for (start, end) in tile_ranges(h, max) {
+        let stride = w as usize * 4;
+        let tile = &rgba[start as usize * stride..end as usize * stride];
+        for line in recognize_tile(&engine, tile, w, end - start, max, start)? {
+            if !lines.iter().any(|existing| duplicate_line(existing, &line)) {
+                lines.push(line);
+            }
+        }
+    }
+    lines.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
     let full_text = lines
         .iter()
         .map(|l| l.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let blocks = group_lines(lines.clone());
+    let blocks = group_lines(&lines);
+    let detected_script = detected_script(&full_text);
+    let language_tip = if full_text.trim().is_empty() {
+        Some("未识别到文字。请检查图片清晰度及所选 OCR 语言；可在 Windows 设置 → 时间和语言 → 语言和区域中安装对应语言的光学字符识别功能 (ms-settings:regionlanguage)".into())
+    } else {
+        None
+    };
     Ok(OcrResponse {
         engine: "windows".into(),
         lang: engine
@@ -390,58 +463,76 @@ fn windows_ocr(rgba: &[u8], w: u32, h: u32, lang: &str) -> Result<OcrResponse, S
         lines,
         blocks,
         has_boxes: true,
+        detected_script,
+        language_tip,
     })
 }
 
-fn vision_endpoint(base: &str) -> Result<String, String> {
-    let mut url = reqwest::Url::parse(base.trim()).map_err(|_| "视觉 API 地址无效".to_string())?;
-    let local = url.host_str().is_some_and(|host| {
-        host.eq_ignore_ascii_case("localhost")
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
-    if !(url.scheme() == "https" || (url.scheme() == "http" && local))
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(
-            "视觉 API 地址须使用 HTTPS（本机可使用 HTTP），且不能包含凭据、查询或片段".into(),
-        );
-    }
-    let path = format!("{}/chat/completions", url.path().trim_end_matches('/'));
-    url.set_path(&path);
-    Ok(url.to_string())
+fn vision_endpoint(base: &str) -> Result<(String, bool), String> {
+    let url = crate::ai::endpoint(base, "chat/completions")?;
+    Ok((url.to_string(), crate::ai::is_loopback(&url)))
 }
+
+fn vision_settings(cfg: &Config, test: bool) -> Result<(String, bool, &str), String> {
+    let (base, key) = if test || cfg.ocr_ai_provider.is_empty() {
+        (&cfg.vision_api_base, &cfg.vision_api_key)
+    } else {
+        let service = cfg.ai_providers.iter().find(|p| p.id == cfg.ocr_ai_provider)
+            .ok_or("所选视觉 AI 服务已移除，请重新配置")?;
+        (&service.base_url, &service.api_key)
+    };
+    let (url, local) = vision_endpoint(base)?;
+    if cfg.vision_api_model.trim().is_empty() {
+        return Err("请配置视觉 API 模型".into());
+    }
+    Ok((url, local, key.trim()))
+}
+
+pub fn vision_ready(cfg: &Config) -> bool {
+    vision_settings(cfg, false).is_ok()
+}
+
 async fn vision(
     cfg: &Config,
-    rgba: &[u8],
+    rgba: Arc<Vec<u8>>,
     w: u32,
     h: u32,
     to: Option<&str>,
     test: bool,
 ) -> Result<String, String> {
-    let url = vision_endpoint(&cfg.vision_api_base)?;
-    if cfg.vision_api_model.trim().is_empty() || cfg.vision_api_key.trim().is_empty() {
-        return Err("请配置视觉 API 模型和密钥".into());
-    }
-    let png = icons::encode_png(w, h, rgba).ok_or("图片编码失败")?;
-    let data = format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(png)
-    );
+    let (url, local, key) = vision_settings(cfg, test)?;
+    let data = tauri::async_runtime::spawn_blocking(move || {
+        let png = icons::encode_png(w, h, &rgba).ok_or("图片编码失败")?;
+        drop(rgba);
+        Ok::<_, &str>(icons::data_url(&png))
+    }).await.map_err(|_| "图片编码失败")??;
     let prompt = if test {
         "This is a connectivity test with a blank image. Reply with the single word OK.".into()
     } else if let Some(to) = to.filter(|s| !s.trim().is_empty()) {
-        format!("Translate the text in this image into {}. Preserve layout, code and formulas where possible. Return only the translation.", to.trim())
+        let language = if to == "auto" {
+            "English if the image contains Chinese, Japanese or Korean text, otherwise Simplified Chinese"
+        } else {
+            to.trim()
+        };
+        format!("Translate the text in this image into {language}. Preserve layout, code and formulas where possible. Return only the translation.")
     } else {
         "Transcribe all text in this image accurately, preserving layout, code and formulas where possible. Return only the transcription.".into()
     };
-    let resp = http::image_client(30, "CtrlCtrl/0.1")?.post(url).bearer_auth(cfg.vision_api_key.trim()).json(&json!({"model":cfg.vision_api_model.trim(),"messages":[{"role":"user","content":[{"type":"text","text":prompt},{"type":"image_url","image_url":{"url":data}}]}],"max_tokens":4096})).send().await.map_err(|e| if e.is_timeout() { "视觉 API 请求超时" } else { "视觉 API 连接失败" }.to_string())?;
+    let mut request = http::ai_client(30, local)?.post(url);
+    if !key.is_empty() {
+        request = request.bearer_auth(key);
+    }
+    let mut payload = json!({
+        "model": cfg.vision_api_model.trim(),
+        "messages": [{"role":"user", "content":[
+            {"type":"text", "text":prompt}, {"type":"image_url", "image_url":{"url":null}}
+        ]}],
+        "max_tokens": 4096
+    });
+    payload["messages"][0]["content"][1]["image_url"]["url"] = serde_json::Value::String(data);
+    let request = request.json(&payload);
+    drop(payload);
+    let resp = request.send().await.map_err(|e| if e.is_timeout() { "视觉 API 请求超时" } else { "视觉 API 连接失败" }.to_string())?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("视觉 API 返回 HTTP {status}"));
@@ -464,7 +555,7 @@ fn vision_response(body: &str) -> Result<String, String> {
 
 pub async fn recognize(
     cfg: Config,
-    rgba: Vec<u8>,
+    rgba: Arc<Vec<u8>>,
     width: u32,
     height: u32,
     engine: String,
@@ -474,14 +565,14 @@ pub async fn recognize(
     valid_image(&rgba, width, height)?;
     match engine.as_str() {
         "windows" => {
-            tauri::async_runtime::spawn_blocking(move || windows_ocr(&rgba, width, height, &lang))
+            tauri::async_runtime::spawn_blocking(move || windows_ocr(rgba, width, height, &lang))
                 .await
                 .map_err(|_| "OCR 任务失败".to_string())?
         }
         "vision_api" => {
             let text = vision(
                 &cfg,
-                &rgba,
+                rgba,
                 width,
                 height,
                 vision_translate_to.as_deref(),
@@ -489,6 +580,8 @@ pub async fn recognize(
             )
             .await?;
             Ok(OcrResponse {
+                detected_script: detected_script(&text),
+                language_tip: None,
                 engine,
                 lang,
                 full_text: text,
@@ -502,7 +595,7 @@ pub async fn recognize(
 }
 pub async fn vision_test(cfg: Config) -> Result<(), String> {
     // A generated one-pixel image; never a user's pin or capture.
-    vision(&cfg, &[255, 255, 255, 255], 1, 1, None, true)
+    vision(&cfg, Arc::new(vec![255; 4]), 1, 1, None, true)
         .await
         .map(|_| ())
 }
@@ -521,8 +614,28 @@ mod tests {
         }
     }
     #[test]
+    fn tiles_cover_long_image_and_deduplicate_overlapping_lines() {
+        let ranges = tile_ranges(5200, 2600);
+        assert_eq!(ranges.first(), Some(&(0, 2600)));
+        assert_eq!(ranges.last().unwrap().1, 5200);
+        assert!(ranges.windows(2).all(|pair| pair[0].1 > pair[1].0));
+        assert!(ranges.iter().all(|(start, end)| end - start <= 2600));
+        assert!(duplicate_line(&line("hello world", 5., 2400., 80., 20.), &line("hello  world", 6., 2401., 80., 20.)));
+        assert!(!duplicate_line(&line("hello", 5., 2400., 80., 20.), &line("hello", 5., 2430., 80., 20.)));
+        assert!(!duplicate_line(&line("hello", 5., 2400., 80., 20.), &line("other", 5., 2400., 80., 20.)));
+    }
+
+    #[test]
+    fn script_detection_handles_mixed_text() {
+        assert_eq!(detected_script("中文 and English"), Some("Han, Latin".into()));
+        assert_eq!(detected_script("日本語かな"), Some("Japanese".into()));
+        assert_eq!(detected_script("한국어 test"), Some("Korean, Latin".into()));
+        assert_eq!(detected_script("123 !"), None);
+    }
+
+    #[test]
     fn grouping_columns_and_headings() {
-        let b = group_lines(vec![
+        let b = group_lines(&[
             line("Title", 0., 0., 90., 25.),
             line("First", 0., 40., 70., 10.),
             line("Other", 150., 40., 70., 10.),
@@ -542,11 +655,49 @@ mod tests {
         assert_eq!(join_text("你好，", "world"), "你好，world");
     }
     #[test]
+    fn shared_vision_uses_selected_service_and_separate_model() {
+        let mut cfg = Config {
+            vision_api_model: "vision".into(),
+            vision_api_base: "https://example.com/v1".into(),
+            vision_api_key: "independent".into(),
+            ocr_ai_provider: "local".into(),
+            ..Default::default()
+        };
+        assert!(!vision_ready(&cfg));
+        cfg.ai_providers.push(crate::config::AiProvider {
+            id: "local".into(), base_url: "http://127.0.0.1:3425/v1".into(), ..Default::default()
+        });
+        assert!(vision_ready(&cfg));
+        let (url, local, key) = vision_settings(&cfg, false).unwrap();
+        assert!(local && key.is_empty());
+        assert_eq!(url, "http://127.0.0.1:3425/v1/chat/completions");
+        assert_eq!(vision_settings(&cfg, true).unwrap().2, "independent");
+        cfg.vision_api_model.clear();
+        assert!(!vision_ready(&cfg));
+    }
+
+    #[test]
+    fn anonymous_https_vision_is_ready_but_unsafe_urls_are_rejected() {
+        let mut cfg = Config {
+            vision_api_model: "vision".into(),
+            vision_api_base: "https://example.com/v1".into(),
+            vision_api_key: String::new(),
+            ..Default::default()
+        };
+        assert!(vision_ready(&cfg));
+        assert_eq!(vision_settings(&cfg, false).unwrap().2, "");
+        cfg.vision_api_base = "http://example.com/v1".into();
+        assert!(!vision_ready(&cfg));
+        cfg.vision_api_base = "https://user@example.com/v1".into();
+        assert!(!vision_ready(&cfg));
+    }
+
+    #[test]
     fn image_and_url_validation() {
         assert!(valid_image(&[0; 4], 1, 1).is_ok());
         assert!(valid_image(&[0; 3], 1, 1).is_err());
         assert!(vision_endpoint("https://example.com/v1")
-            .unwrap()
+            .unwrap().0
             .ends_with("/v1/chat/completions"));
         assert!(vision_endpoint("http://127.0.0.1:1234/v1").is_ok());
         assert!(vision_endpoint("http://example.com/v1").is_err());
@@ -622,10 +773,12 @@ mod tests {
             assert!(text.contains("data:image/png;base64,"));
             write!(stream, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         });
-        let mut cfg = Config::default();
-        cfg.vision_api_base = format!("http://{address}/v1");
-        cfg.vision_api_key = "synthetic-test-key".into();
-        cfg.vision_api_model = "synthetic-test-model".into();
+        let cfg = Config {
+            vision_api_base: format!("http://{address}/v1"),
+            vision_api_key: "synthetic-test-key".into(),
+            vision_api_model: "synthetic-test-model".into(),
+            ..Default::default()
+        };
         let error = tauri::async_runtime::block_on(vision_test(cfg)).unwrap_err();
         assert!(error.contains("302"));
         assert!(!error.contains("synthetic-test-key"));
@@ -637,7 +790,7 @@ mod tests {
             languages().expect("WinRT OCR activation must work in an unpackaged desktop process");
         if let Some(language) = languages.first() {
             let image = vec![255; 64 * 32 * 4];
-            let result = windows_ocr(&image, 64, 32, &language.tag)
+            let result = windows_ocr(Arc::new(image), 64, 32, &language.tag)
                 .expect("recognize a generated blank bitmap");
             assert_eq!(result.engine, "windows");
             assert!(result.has_boxes);

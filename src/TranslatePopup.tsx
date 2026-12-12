@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, errText, PROVIDER_META, providerReady } from "./api";
 import type { Clip, Config, TranslateResult } from "./api";
+import { AiTranslationControls, useAiTranslation } from "./AiTranslation";
 import {
   ArrowRightIcon,
   ChevronDownIcon,
@@ -71,7 +71,7 @@ function langName(code: string | null | undefined): string {
 }
 
 function hasCjk(s: string): boolean {
-  return /[\u4e00-\u9fff]/.test(s);
+  return /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(s);
 }
 
 function effectiveTarget(text: string, to: string): string {
@@ -108,6 +108,7 @@ export default function TranslatePopup() {
   const [showSeq, setShowSeq] = useState(0);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [altHeld, setAltHeld] = useState(false);
+  const [manualRun, setManualRun] = useState(0);
 
   const measureRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -116,6 +117,8 @@ export default function TranslatePopup() {
   const toastTimer = useRef(0);
   const lastSize = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const batchSeqRef = useRef(0);
+  const manualRequestRef = useRef<{ text: string; to: string } | null>(null);
+  const clipLoadRef = useRef(0);
 
   useTheme(config?.theme, false);
   useFonts(config?.ui_font);
@@ -139,6 +142,7 @@ export default function TranslatePopup() {
   useEffect(() => {
     reloadConfig();
     const unShow = listen<{ text: string | null }>("translate-show", (e) => {
+      ++clipLoadRef.current;
       const incoming = e.payload.text?.trim() ?? "";
       lastSize.current = { w: 0, h: 0 };
       instantRef.current = Boolean(incoming);
@@ -155,10 +159,16 @@ export default function TranslatePopup() {
         }
       }, 25);
     });
+    const unHide = listen("translate-hide", () => {
+      ++clipLoadRef.current;
+      manualRequestRef.current = null;
+      setRawText("");
+    });
     const unCfg = listen("config-changed", reloadConfig);
     return () => {
       clearTimeout(toastTimer.current);
       unShow.then((f) => f());
+      unHide.then((f) => f());
       unCfg.then((f) => f());
     };
   }, [reloadConfig]);
@@ -184,6 +194,8 @@ export default function TranslatePopup() {
   }, [config]);
 
   const text = rawText.trim();
+  const ai = useAiTranslation(config, text, to, providers.includes("ai"), showSeq);
+  const service = config?.ai_providers.find((p) => p.id === config.ai_translate_provider);
 
   useEffect(() => {
     if (text) return;
@@ -200,11 +212,12 @@ export default function TranslatePopup() {
     };
   }, [text, showSeq]);
 
+  const providerBatch = useRef<AbortController | null>(null);
   const runProvider = useCallback((p: string, src: string, target: string) => {
     const seq = batchSeqRef.current;
     setResults((s) => ({ ...s, [p]: { loading: true } }));
     api
-      .translate(src, p, target)
+      .translate(src, p, target, providerBatch.current?.signal)
       .then((r) => {
         if (batchSeqRef.current === seq) {
           setResults((s) => ({ ...s, [p]: { loading: false, result: r } }));
@@ -223,14 +236,23 @@ export default function TranslatePopup() {
       setResults({});
       return;
     }
+    const requested = manualRequestRef.current;
+    manualRequestRef.current = null;
+    if (ai.trigger === "manual" && (!requested || requested.text !== text || requested.to !== to)) {
+      setResults({});
+      return;
+    }
     let alive = true;
-    setResults(Object.fromEntries(providers.map((p) => [p, { loading: true }])));
+    const controller = new AbortController();
+    providerBatch.current = controller;
+    setResults(Object.fromEntries(providers.filter((p) => p !== "ai").map((p) => [p, { loading: true }])));
     const delay = instantRef.current ? 30 : 280;
     instantRef.current = false;
     const t = setTimeout(() => {
       for (const p of providers) {
+        if (p === "ai") continue;
         api
-          .translate(text, p, to)
+          .translate(text, p, to, controller.signal)
           .then((r) => alive && batchSeqRef.current === seq && setResults((s) => ({ ...s, [p]: { loading: false, result: r } })))
           .catch((e) => alive && batchSeqRef.current === seq && setResults((s) => ({ ...s, [p]: { loading: false, error: errText(e) } })));
       }
@@ -238,8 +260,10 @@ export default function TranslatePopup() {
     return () => {
       alive = false;
       clearTimeout(t);
+      controller.abort();
+      providerBatch.current = null;
     };
-  }, [text, to, providers]);
+  }, [text, to, providers, ai.trigger, manualRun]);
 
   // Auto-size input from 1 compact line up to 108px.
   useLayoutEffect(() => {
@@ -279,14 +303,19 @@ export default function TranslatePopup() {
 
   const safeIdx = activeProvIdx < providers.length ? activeProvIdx : 0;
   const activeProv = providers[safeIdx];
-  const activeResult = activeProv ? results[activeProv]?.result?.text : undefined;
+  const activeResult = activeProv === "ai" ? (ai.complete ? ai.text : undefined) : activeProv ? results[activeProv]?.result?.text : undefined;
   const fallbackResult = useMemo(() => {
     if (activeResult) return activeResult;
     for (const p of providers) {
-      if (results[p]?.result?.text) return results[p].result!.text;
+      const value = p === "ai" ? (ai.complete ? ai.text : undefined) : results[p]?.result?.text;
+      if (value) return value;
     }
     return undefined;
-  }, [activeResult, providers, results]);
+  }, [activeProv, activeResult, ai.text, ai.complete, providers, results]);
+
+  const fallbackProvider = activeResult ? activeProv : providers.find((p) =>
+    p === "ai" ? ai.complete && !!ai.text : !!results[p]?.result?.text,
+  );
 
   const detectedCode = useMemo(() => {
     const curDet = activeProv ? results[activeProv]?.result?.detected : null;
@@ -350,27 +379,31 @@ export default function TranslatePopup() {
       instantRef.current = true;
       setConfig(nextCfg);
       api
-        .saveConfig(nextCfg)
+        .updateConfig({ translate_providers: nextList })
         .then(() => notify(`${enabled ? "已停用" : "已启用"} ${PROVIDER_META[p]?.name ?? p}`))
         .catch((e) => notify(errText(e)));
     },
     [config, notify],
   );
 
-  useEffect(() => {
-    const onKey = (e: globalThis.KeyboardEvent) => {
+  const onKeyRef = useRef<(e: globalThis.KeyboardEvent) => void>(() => {});
+  useLayoutEffect(() => {
+    onKeyRef.current = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
       if (e.key === "Alt") setAltHeld(true);
-      const inTextarea = document.activeElement === textareaRef.current;
-      if (e.key === "Escape") {
+      const target = e.target instanceof Element ? e.target : null;
+      const inControl = !!target?.closest('input, textarea, select, button, a[href], [contenteditable]:not([contenteditable="false"]), [role="button"]');
+      if (e.key === "Escape" && !target?.closest("select")) {
         e.preventDefault();
         if (pickerOpen) {
           setPickerOpen(false);
           return;
         }
+        ai.cancel();
         api.hide();
         return;
       }
-      if (e.key === "Tab") {
+      if (e.key === "Tab" && e.ctrlKey) {
         e.preventDefault();
         cycleLang(e.shiftKey ? -1 : 1);
         return;
@@ -395,14 +428,15 @@ export default function TranslatePopup() {
       if (e.altKey && /^[1-9]$/.test(e.key)) {
         const idx = Number(e.key) - 1;
         const p = providers[idx];
-        if (p && results[p]?.result?.text) {
+        const value = p === "ai" ? (ai.complete ? ai.text : undefined) : p ? results[p]?.result?.text : undefined;
+        if (value) {
           e.preventDefault();
           setActiveProvIdx(idx);
-          copy(results[p].result!.text);
+          copy(value);
         }
         return;
       }
-      if (!inTextarea) {
+      if (!inControl) {
         if (e.key === "Enter" && fallbackResult) {
           e.preventDefault();
           copy(fallbackResult);
@@ -419,6 +453,9 @@ export default function TranslatePopup() {
         }
       }
     };
+  });
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => onKeyRef.current(e);
     const onKeyUp = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Alt") setAltHeld(false);
     };
@@ -431,17 +468,7 @@ export default function TranslatePopup() {
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [text, fallbackResult, providers, results, cycleLang, copy, paste, pickerOpen]);
-
-  const onTextareaKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return;
-    if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
-      if (fallbackResult) {
-        e.preventDefault();
-        copy(fallbackResult);
-      }
-    }
-  };
+  }, []);
 
   const singleMeta =
     providers.length === 1 && activeProv
@@ -457,7 +484,7 @@ export default function TranslatePopup() {
             <span className="tr-lang-arrow">
               <ArrowRightIcon size={12} />
             </span>
-            <label className="tr-lang-select-wrap" title="选择目标语言 (Tab 快捷轮换)">
+            <label className="tr-lang-select-wrap" title="选择目标语言（Ctrl+Tab 正向，Ctrl+Shift+Tab 反向）">
               <select
                 className="tr-lang-select"
                 aria-label="目标语言"
@@ -466,7 +493,6 @@ export default function TranslatePopup() {
                   instantRef.current = true;
                   setTo(e.target.value);
                   setPickerOpen(false);
-                  e.currentTarget.blur();
                 }}
               >
                 {LANGS.map(([code, name]) => (
@@ -575,7 +601,7 @@ export default function TranslatePopup() {
                 className="cbp-icon-btn"
                 title="隐藏翻译窗口 (Esc)"
                 aria-label="隐藏窗口"
-                onClick={() => api.hide()}
+                onClick={() => { ai.cancel(); void api.hide(); }}
               >
                 <XIcon size={13.5} />
               </button>
@@ -591,10 +617,10 @@ export default function TranslatePopup() {
             value={rawText}
             placeholder="输入或粘贴待翻译词句（自动识别中英）…"
             onChange={(e) => {
+              ++clipLoadRef.current;
               instantRef.current = false;
               setRawText(e.target.value);
             }}
-            onKeyDown={onTextareaKeyDown}
           />
           <div className="trp-input-foot">
             {!text && recentClip ? (
@@ -602,8 +628,12 @@ export default function TranslatePopup() {
                 type="button"
                 className="trp-clip-btn"
                 onClick={() => {
-                  instantRef.current = true;
-                  setRawText(recentClip.content.trim().slice(0, 2000));
+                  const seq = ++clipLoadRef.current;
+                  void api.clipText(recentClip.id).then((fullText) => {
+                    if (seq !== clipLoadRef.current) return;
+                    instantRef.current = true;
+                    setRawText(fullText);
+                  }).catch((e) => notify(errText(e)));
                 }}
               >
                 <ClipboardIcon size={12} />
@@ -645,8 +675,21 @@ export default function TranslatePopup() {
           </div>
         </div>
 
+        {text && providers.length > 0 && (
+          <div className="ai-translation-controls">
+            <label title="仅影响当前窗口的所有翻译引擎">触发 <select aria-label="翻译触发方式（当前窗口）" value={ai.trigger} onChange={(e) => ai.setTrigger(e.target.value as "auto" | "manual")}>
+              <option value="auto">自动</option><option value="manual">手动</option>
+            </select></label>
+            {ai.trigger === "manual" && <button type="button" onClick={() => {
+              manualRequestRef.current = { text, to };
+              setManualRun((n) => n + 1);
+              if (providers.includes("ai")) ai.run();
+            }}>翻译全部</button>}
+          </div>
+        )}
+
         {providers.length === 0 ? (
-          <div className="trp-card trp-empty-inline">
+          <div className="trp-card trp-empty-inline" role="status">
             <span>暂无可用翻译引擎，请先配置</span>
             <button type="button" className="tr-retry-btn" onClick={() => api.openSettings("translate")}>
               打开翻译设置
@@ -657,8 +700,8 @@ export default function TranslatePopup() {
             <div className="trp-card trp-list-card">
               {providers.map((p, idx) => {
                 const m = PROVIDER_META[p] ?? { name: p, short: p[0].toUpperCase(), color: "#6366f1" };
-                const st = results[p];
-                const r = st?.result;
+                const st = p === "ai" ? { loading: ai.loading, error: ai.error } : results[p];
+                const r = p === "ai" ? (ai.text ? { text: ai.text, dict: [], phonetic: null, detected: null } : undefined) : results[p]?.result;
                 const isActive = providers.length > 1 && idx === safeIdx;
                 const showAllDict = !!dictOpen[p];
                 const dictSlice = r ? (showAllDict ? r.dict : r.dict.slice(0, 3)) : [];
@@ -675,6 +718,9 @@ export default function TranslatePopup() {
                           style={{ background: providerDot(p, m.color) }}
                         />
                         <span className="trp-row-name">{m.name.replace(/翻译$/, "").trim()}</span>
+                        {p === "ai" && service && (
+                          <span className="trp-phonetic-inline" title={`${service.name} · ${service.model}`}>{service.name} · {service.model}</span>
+                        )}
                         {r?.phonetic && <span className="trp-phonetic-inline">/{r.phonetic}/</span>}
                       </div>
                       <div className="trp-card-tools" onClick={(e) => e.stopPropagation()}>
@@ -703,7 +749,9 @@ export default function TranslatePopup() {
                     </div>
 
                     <div className="trp-row-body">
-                      {(!st || st.loading) && (
+                      {p === "ai" && <AiTranslationControls ai={ai} />}
+                      {(!st && ai.trigger === "manual" && p !== "ai") && <span>点击“翻译全部”开始</span>}
+                      {((!st && ai.trigger !== "manual") || (st?.loading && !r?.text)) && (
                         <div className="tr-skeleton compact">
                           <div className="skel-line w60" />
                         </div>
@@ -711,14 +759,11 @@ export default function TranslatePopup() {
                       {st?.error && (
                         <div className="tr-err-row" onClick={(e) => e.stopPropagation()}>
                           <span className="tr-error">{st.error}</span>
-                          <button
-                            type="button"
-                            className="tr-retry-btn"
-                            onClick={() => runProvider(p, text, to)}
-                          >
-                            <RefreshIcon size={12} />
-                            重试
-                          </button>
+                          {p !== "ai" && (
+                            <button type="button" className="tr-retry-btn" onClick={() => runProvider(p, text, to)}>
+                              <RefreshIcon size={12} /> 重试
+                            </button>
+                          )}
                         </div>
                       )}
                       {r && (
@@ -772,7 +817,7 @@ export default function TranslatePopup() {
                 <span>搜索</span>
               </button>
             ) : (
-              <span className="trp-foot-hint">Tab 切换目标语言 · Esc 关闭</span>
+              <span className="trp-foot-hint">Ctrl+Tab 切换语言 · Esc 关闭</span>
             )}
           </div>
 
@@ -792,11 +837,11 @@ export default function TranslatePopup() {
               type="button"
               className="trp-foot-btn primary"
               disabled={!fallbackResult}
-              title="复制译文 (Enter)"
+              title="复制译文（焦点不在控件时按 Enter）"
               onClick={() => copy(fallbackResult)}
             >
               <CopyIcon size={13} />
-              <span>复制译文</span>
+              <span>{fallbackProvider && fallbackProvider !== activeProv ? `复制 ${PROVIDER_META[fallbackProvider]?.name ?? fallbackProvider} 译文` : "复制译文"}</span>
               <kbd>↵</kbd>
             </button>
           </div>

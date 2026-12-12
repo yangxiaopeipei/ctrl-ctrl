@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { api, errText, PROVIDER_META, providerReady } from "../api";
+import { api, errText, PROVIDER_META, providerReady, visionReady, startAiTranslation } from "../api";
 import type { Config, TranslateResult } from "../api";
 import { CopyIcon, FloatPinIcon, RefreshIcon, XIcon } from "../ui";
+import { screenshotTarget, translateInBatches } from "./translationBatches";
 import "./PinText.css";
 
 interface Box {
@@ -26,6 +27,8 @@ export interface OcrResponse {
   lines: OcrLine[];
   blocks: OcrBlock[];
   has_boxes: boolean;
+  detected_script?: string | null;
+  language_tip?: string | null;
 }
 interface OcrLanguage {
   tag: string;
@@ -42,6 +45,9 @@ export interface PinTextCache {
   granularity: "block" | "line";
   translated: string[] | null;
   visionText: string | null;
+  compareAll: boolean;
+  compareSource: boolean;
+  fontSize: number;
 }
 
 export interface PinTextProps {
@@ -108,10 +114,6 @@ function unwrapLines(value: string): string {
     }
   }
   return out;
-}
-
-function targetFor(text: string, target: string) {
-  return target === "auto" ? (/[\u4e00-\u9fff]/.test(text) ? "en" : "zh") : target;
 }
 
 /** Sample perimeter pixels and use median RGB for cleaner, more readable in-place box backgrounds. */
@@ -213,6 +215,7 @@ function fitFont(text: string, box: Box, image: HTMLCanvasElement) {
 
 interface CompareState {
   loading: boolean;
+  partial?: string;
   result?: TranslateResult;
   error?: string;
 }
@@ -242,9 +245,11 @@ export default function PinText({
   const [sourceExpanded, setSourceExpanded] = useState(false);
   const [target, setTarget] = useState(cached?.target ?? "auto");
   const [provider, setProvider] = useState(cached?.provider ?? "");
-  const [granularity, setGranularity] = useState<"block" | "line">(cached?.granularity ?? "block");
+  const [granularity, setGranularity] = useState<"block" | "line">(cached?.granularity ?? "line");
   const [translated, setTranslated] = useState<string[] | null>(cached?.translated ?? null);
-  const [compareAll, setCompareAll] = useState(false);
+  const [compareAll, setCompareAll] = useState(cached?.compareAll ?? false);
+  const [compareSource, setCompareSource] = useState(cached?.compareSource ?? false);
+  const [fontSize, setFontSize] = useState(cached?.fontSize ?? 0);
   const [compareResults, setCompareResults] = useState<Record<string, CompareState>>({});
   const [showOriginal, setShowOriginal] = useState(false);
   const [inPlaceOnStage, setInPlaceOnStage] = useState(false);
@@ -282,8 +287,11 @@ export default function PinText({
       granularity,
       translated,
       visionText,
+      compareAll,
+      compareSource,
+      fontSize,
     };
-  }, [cacheRef, image, lang, ocr, edited, target, provider, granularity, translated, visionText]);
+  }, [cacheRef, image, lang, ocr, edited, target, provider, granularity, translated, visionText, compareAll, compareSource, fontSize]);
 
   // Debounce manual OCR edits before triggering translation API.
   useEffect(() => {
@@ -301,11 +309,15 @@ export default function PinText({
         if (!initCacheHit.current) {
           if (typeof c.ocr_lang === "string" && c.ocr_lang) setLang(c.ocr_lang);
           setTarget(c.translate_target || "auto");
+          setGranularity(c.translate_granularity === "block" ? "block" : "line");
+          setCompareSource(c.translate_compare === true);
+          setFontSize(Math.max(0, Math.min(100, c.translate_font_size || 0)));
         }
         setProvider((prev) =>
-          prev && providerReady(prev, c)
+          prev && c.translate_providers.includes(prev) && providerReady(prev, c)
             ? prev
-            : c.translate_providers.find((p) => providerReady(p, c)) || "",
+            : c.translate_providers.find((p) => providerReady(p, c) && (p !== "ai" || c.ai_trigger !== "manual"))
+              || c.translate_providers.find((p) => providerReady(p, c)) || "",
         );
       })
       .catch((e) => {
@@ -345,12 +357,7 @@ export default function PinText({
     () => (config ? config.translate_providers.filter((p) => providerReady(p, config)) : []),
     [config],
   );
-  const canVision = Boolean(
-    config &&
-      config.vision_api_base.trim() &&
-      config.vision_api_key.trim() &&
-      config.vision_api_model.trim(),
-  );
+  const canVision = !!config && visionReady(config);
 
   // Trigger OCR on initial mount (unless cache hit), language change, or manual re-run.
   useEffect(() => {
@@ -386,8 +393,11 @@ export default function PinText({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pinId, image, lang, config?.ocr_engine, ocrRunSeq.seq, ocrRunSeq.engine]);
 
-  const text = edited ?? ocr?.full_text ?? "";
-  const effectiveText = debouncedEdited ?? ocr?.full_text ?? "";
+  const recognizedText = config?.screenshot_ocr_keep_lines === false
+    ? unwrapLines(ocr?.full_text ?? "")
+    : ocr?.full_text ?? "";
+  const text = edited ?? recognizedText;
+  const effectiveText = debouncedEdited ?? recognizedText;
   const isWide = image.width / Math.max(1, image.height) >= 2.2 || image.height < 140;
 
   const activeBoxes: Box[] = useMemo(() => {
@@ -401,21 +411,39 @@ export default function PinText({
     const trimmed = effectiveText.trim();
     if (!trimmed) return [];
     const paras = trimmed
-      .split(/\n{2,}/)
+      .split(granularity === "line" ? /\r?\n/ : /\n\s*\n/)
       .map((p) => p.trim())
       .filter(Boolean);
     return paras.length > 0 ? paras : [trimmed];
-  }, [ocr, activeBoxes, effectiveText]);
+  }, [ocr, activeBoxes, effectiveText, granularity]);
 
-  const effectiveTarget = targetFor(effectiveText, target);
+  const effectiveTarget = screenshotTarget(effectiveText, target);
+  const [approvedAi, setApprovedAi] = useState("");
+  const aiKey = JSON.stringify([pinId, effectiveText, effectiveTarget, compareAll, granularity]);
+  const aiWaiting = config?.ai_trigger === "manual" && readyProviders.includes("ai") &&
+    (compareAll || provider === "ai") && approvedAi !== aiKey;
+  useEffect(() => setApprovedAi(""), [aiKey, mode, provider]);
 
   // Single-engine block-aligned translation.
   const prevTransKey = useRef("");
-  const transKey = `${mode}|${pinId}|${provider}|${effectiveTarget}|${granularity}|${transRetrySeq}|${sources.join("\u001e")}`;
+  const completedBatches = useRef<{ key: string; output: string[] }>({ key: "", output: [] });
+  const aiProvider = config?.ai_providers.find((item) => item.id === config.ai_translate_provider);
+  const aiCredential = provider === "ai" ? aiProvider?.api_key : undefined;
+  const previousCredential = useRef(aiCredential);
+  const sourceKey = JSON.stringify([pinId, provider, effectiveTarget, granularity, sources,
+    provider === "ai" ? [config?.ai_translate_provider, config?.ai_mode, config?.ai_custom_prompt, aiProvider?.base_url, aiProvider?.model] : null]);
+  const transKey = JSON.stringify([mode, sourceKey, transRetrySeq]);
   useEffect(() => {
-    if (mode !== "translate" || compareAll || !ocr || !sources.length || !provider) {
+    if (previousCredential.current !== aiCredential) {
+      previousCredential.current = aiCredential;
+      completedBatches.current = { key: "", output: [] };
+      prevTransKey.current = "";
+    }
+    if (completedBatches.current.key !== sourceKey) completedBatches.current = { key: sourceKey, output: [] };
+    if (mode !== "translate" || compareAll || !ocr || !sources.length || !readyProviders.includes(provider) || aiWaiting) {
       setTranslationBusy(false);
-      if (!sources.length) {
+      if (!sources.length || aiWaiting) {
+        setTranslationError("");
         setTranslated(null);
       }
       return;
@@ -425,23 +453,29 @@ export default function PinText({
     }
     prevTransKey.current = transKey;
     let alive = true;
-    const requestId = crypto.randomUUID();
+    let settled = false;
+    let requestId: string | null = null;
     setTranslated(null);
     setTranslationBusy(true);
     setTranslationError("");
-    invoke<string[]>("translate_blocks", {
-      blocks: sources,
-      provider,
-      to: effectiveTarget,
-      requestId,
-    })
+    const task = translateInBatches(sources, (blocks) => {
+      requestId = crypto.randomUUID();
+      return provider === "ai"
+        ? invoke<string[]>("ai_translate_blocks", { blocks, target: effectiveTarget, requestId })
+        : invoke<string[]>("translate_blocks", { blocks, provider, to: effectiveTarget, requestId });
+    }, () => !alive, completedBatches.current.output, (output) => {
+      if (alive && completedBatches.current.key === sourceKey) completedBatches.current.output = output;
+    });
+    task
       .then((result) => {
+        settled = true;
         if (alive) {
           setTranslated(result);
           setTranslationBusy(false);
         }
       })
       .catch((e) => {
+        settled = true;
         if (alive) {
           setTranslationError(errText(e));
           setTranslationBusy(false);
@@ -449,12 +483,13 @@ export default function PinText({
       });
     return () => {
       alive = false;
-      void invoke("cancel_translate_blocks", { requestId }).catch(() => {});
+      if (!settled && requestId) void invoke(provider === "ai" ? "ai_cancel" : "cancel_translate_blocks", { requestId }).catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transKey, compareAll, mode, ocr, provider]);
+  }, [transKey, compareAll, mode, ocr, provider, readyProviders, aiWaiting, aiCredential]);
 
   // Multi-engine parallel comparison (HapiGo style).
+  const compareControllers = useRef(new Map<string, AbortController>());
   useEffect(() => {
     if (mode !== "translate" || !compareAll || !effectiveText.trim() || readyProviders.length === 0) {
       return;
@@ -463,27 +498,57 @@ export default function PinText({
     const src = effectiveText.trim();
     setCompareResults(Object.fromEntries(readyProviders.map((p) => [p, { loading: true }])));
     for (const p of readyProviders) {
+      if (p === "ai") continue;
+      const controller = new AbortController();
+      compareControllers.current.set(p, controller);
       api
-        .translate(src, p, effectiveTarget)
-        .then((r) => alive && setCompareResults((s) => ({ ...s, [p]: { loading: false, result: r } })))
-        .catch((e) => alive && setCompareResults((s) => ({ ...s, [p]: { loading: false, error: errText(e) } })));
+        .translate(src, p, effectiveTarget, controller.signal)
+        .then((r) => alive && !controller.signal.aborted && setCompareResults((s) => ({ ...s, [p]: { loading: false, result: r } })))
+        .catch((e) => alive && !controller.signal.aborted && setCompareResults((s) => ({ ...s, [p]: { loading: false, error: errText(e) } })));
     }
     return () => {
       alive = false;
+      compareControllers.current.forEach((controller) => controller.abort());
+      compareControllers.current.clear();
     };
   }, [mode, compareAll, effectiveText, effectiveTarget, readyProviders]);
 
+  const [aiRetry, setAiRetry] = useState(0);
+  useEffect(() => {
+    if (mode !== "translate" || !compareAll || !effectiveText.trim() || !readyProviders.includes("ai") || !config || aiWaiting) return;
+    let alive = true;
+    const update = (ai: CompareState) => {
+      if (alive) setCompareResults((s) => ({ ...s, ai }));
+    };
+    update({ loading: true });
+    let partial = "";
+    const task = startAiTranslation(effectiveText.trim(), effectiveTarget, config.ai_mode, (delta) => {
+      partial += delta;
+      update({ loading: true, partial });
+    });
+    task.result.then((text) => update({ loading: false, result: { provider: "ai", text, detected: null, phonetic: null, dict: [] } }))
+      .catch((e) => update({ loading: false, error: errText(e), partial }));
+    return () => { alive = false; task.cancel(); };
+  }, [mode, compareAll, effectiveText, effectiveTarget, readyProviders, config, aiWaiting, aiRetry]);
+
   const retryCompareProvider = (p: string) => {
+    if (p === "ai") {
+      setAiRetry((n) => n + 1);
+      return;
+    }
     const src = effectiveText.trim();
     if (!src) return;
+    compareControllers.current.get(p)?.abort();
+    const controller = new AbortController();
+    compareControllers.current.set(p, controller);
     setCompareResults((s) => ({ ...s, [p]: { loading: true } }));
     api
-      .translate(src, p, effectiveTarget)
-      .then((r) => setCompareResults((s) => ({ ...s, [p]: { loading: false, result: r } })))
-      .catch((e) => setCompareResults((s) => ({ ...s, [p]: { loading: false, error: errText(e) } })));
+      .translate(src, p, effectiveTarget, controller.signal)
+      .then((r) => { if (!controller.signal.aborted) setCompareResults((s) => ({ ...s, [p]: { loading: false, result: r } })); })
+      .catch((e) => { if (!controller.signal.aborted) setCompareResults((s) => ({ ...s, [p]: { loading: false, error: errText(e) } })); });
   };
 
-  // Clear vision translation when source/target changes.
+  // Vision translates the image independently of the local OCR result.
   useEffect(() => {
     ++visionRequest.current;
     setVisionText(null);
@@ -492,7 +557,14 @@ export default function PinText({
     return () => {
       ++visionRequest.current;
     };
-  }, [mode, pinId, image, lang, effectiveTarget, ocr]);
+  }, [mode, pinId, image, lang, target]);
+
+  const exitVision = () => {
+    ++visionRequest.current;
+    setVisionBusy(false);
+    setVisionError("");
+    setVisionText(null);
+  };
 
   const runVisionTranslation = () => {
     const request = ++visionRequest.current;
@@ -504,7 +576,7 @@ export default function PinText({
       pinId,
       engine: "vision_api",
       lang,
-      visionTranslateTo: effectiveTarget,
+      visionTranslateTo: target === "auto" && (ocrBusy || !effectiveText.trim()) ? "auto" : effectiveTarget,
     })
       .then((result) => {
         if (request === visionRequest.current) {
@@ -552,7 +624,7 @@ export default function PinText({
     const nextCfg: Config = { ...config, ocr_silent: next };
     setConfig(nextCfg);
     api
-      .saveConfig(nextCfg)
+      .updateConfig({ ocr_silent: next })
       .then(() => {
         const hk = nextCfg.screenshot_ocr_hotkey?.trim() || "截图 OCR 快捷键";
         flashTip(next ? `已开启静默 OCR（下次 ${hk} 直接复制）` : "已关闭静默 OCR");
@@ -572,14 +644,14 @@ export default function PinText({
   }, [visionText, compareAll, readyProviders, compareResults, translated, granularity]);
 
   const bilingualText = useMemo(() => {
-    if (activeBoxes.length > 0 && translated && translated.length === activeBoxes.length) {
+    if (!compareAll && !visionText && activeBoxes.length > 0 && translated && translated.length === activeBoxes.length) {
       return activeBoxes.map((b, i) => `${b.text}\n${translated[i]}`).join("\n\n");
     }
     if (text.trim() && resultText.trim()) {
       return `${text.trim()}\n\n${resultText.trim()}`;
     }
     return "";
-  }, [activeBoxes, translated, text, resultText]);
+  }, [activeBoxes, translated, text, resultText, compareAll, visionText]);
 
   // Keyboard shortcuts:
   // - Enter: copy primary result (OCR text / translation)
@@ -653,6 +725,7 @@ export default function PinText({
 
   const showOverlayOnImage =
     mode === "translate" &&
+    !compareAll &&
     !visionText &&
     debouncedEdited === null &&
     Boolean(ocr?.has_boxes) &&
@@ -663,32 +736,34 @@ export default function PinText({
   const overlayBoxStyles = useMemo(() => {
     if (!showOverlayOnImage || !translated) return [];
     return activeBoxes.map((box, i) => ({
-      fontSize: fitFont(translated[i], box, image),
+      fontSize: fontSize || fitFont(translated[i], box, image),
       ...backgroundFor(image, box),
     }));
-  }, [showOverlayOnImage, activeBoxes, translated, image]);
+  }, [showOverlayOnImage, activeBoxes, translated, image, fontSize]);
 
   const emptyOcr = Boolean(ocr && !ocrBusy && !text.trim());
   const charCount = text.trim().length;
 
   const statusText = useMemo(() => {
     if (copyTip) return copyTip;
+    if (mode === "translate" && visionBusy) return "AI 精译中…";
+    if (mode === "translate" && visionText) return "AI 精译完成";
     if (ocrBusy) return "正在识别文字…";
-    if (mode === "translate" && (translationBusy || visionBusy)) return visionBusy ? "AI 精译中…" : "正在翻译…";
+    if (mode === "translate" && translationBusy) return "正在翻译…";
     if (emptyOcr) return "未识别到文字";
     if (ocr && mode === "ocr") return `${charCount} 字`;
     if (ocr && mode === "translate") {
       return activeBoxes.length > 0 ? `${activeBoxes.length} 段` : `${charCount} 字`;
     }
     return "";
-  }, [copyTip, ocrBusy, mode, translationBusy, visionBusy, emptyOcr, ocr, charCount, activeBoxes.length]);
+  }, [copyTip, ocrBusy, mode, translationBusy, visionBusy, visionText, emptyOcr, ocr, charCount, activeBoxes.length]);
 
   const scrollToPara = (i: number) => {
     paraRefs.current[i]?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   };
 
   return (
-    <div className="pt-root">
+    <div className="pt-root" style={{ "--pt-result-size": `${fontSize || 13.5}px` } as React.CSSProperties}>
       {/* External Top Header Bar — never overlaps the screenshot */}
       <header className="pt-header" onMouseDown={onStartDrag}>
         <div className="pt-head-left">
@@ -711,13 +786,16 @@ export default function PinText({
             </button>
           </div>
           {statusText && (
-            <span className={`pt-head-status${copyTip ? " ok" : emptyOcr ? " warn" : ""}`}>
+            <span className={`pt-head-status${copyTip || visionText ? " ok" : emptyOcr ? " warn" : ""}`}>
               {statusText}
             </span>
           )}
         </div>
 
         <div className="pt-head-right" onMouseDown={(e) => e.stopPropagation()}>
+          {mode === "translate" && aiWaiting && !ocrBusy && text.trim() && (
+            <button type="button" className="pt-head-btn" onClick={() => setApprovedAi(aiKey)}>开始 AI 翻译</button>
+          )}
           {locked && (
             <button
               type="button"
@@ -756,6 +834,16 @@ export default function PinText({
           </button>
         </div>
       </header>
+
+      {ocr && !ocrBusy && (
+        <div className="pt-engine-note">
+          识别引擎：{ocr.engine === "vision_api" ? "视觉 API" : ocr.engine === "windows" ? "Windows OCR" : ocr.engine}
+          {config?.ocr_engine === "vision_api" && !canVision && ocr.engine === "windows" ? "（视觉 API 配置不完整，已使用 Windows OCR）" : ""}
+          {!ocr.has_boxes ? " · 此结果不含文字位置，无法在原图框选或原位叠加译文" : ""}
+          {ocr.detected_script && <span> · 识别文字的书写系统：{ocr.detected_script}</span>}
+          {ocr.language_tip && <div role="status">{ocr.language_tip}</div>}
+        </div>
+      )}
 
       {/* Main Split Body */}
       <div className={`pt-body${!panelOpen ? " single" : isWide ? " vertical" : " horizontal"}`}>
@@ -1052,8 +1140,8 @@ export default function PinText({
                           type="button"
                           className={`pt-eng-pill${!compareAll && provider === p ? " active" : ""}`}
                           onClick={() => {
+                            exitVision();
                             setCompareAll(false);
-                            setVisionText(null);
                             setProvider(p);
                           }}
                         >
@@ -1068,7 +1156,7 @@ export default function PinText({
                         className={`pt-eng-pill${compareAll ? " active" : ""}`}
                         title="同时调用全部已配置引擎对比译文（HapiGo 聚合风格）"
                         onClick={() => {
-                          setVisionText(null);
+                          exitVision();
                           setCompareAll((v) => !v);
                         }}
                       >
@@ -1078,14 +1166,14 @@ export default function PinText({
                     <button
                       type="button"
                       className="pt-eng-pill"
-                      title="配置更多翻译引擎（Google / 百度 / 有道 / DeepL）"
+                      title="配置更多翻译引擎（Google / 百度 / 有道 / DeepL / AI）"
                       onClick={() => api.openSettings("translate").catch(() => {})}
                     >
                       + 翻译引擎
                     </button>
                   </div>
 
-                  {ocr?.has_boxes && edited === null && !compareAll && !visionText && (
+                  {!compareAll && !visionText && (
                     <button
                       type="button"
                       title={granularity === "block" ? "当前按段落翻译，点击切为逐行" : "当前逐行翻译，点击切为分段"}
@@ -1095,6 +1183,15 @@ export default function PinText({
                     </button>
                   )}
 
+                  <button type="button" className={compareSource ? "active" : undefined} onClick={() => setCompareSource((v) => !v)}>
+                    原文对照
+                  </button>
+                  <label className="pt-font-control">字号
+                    <select aria-label="译文字号" value={fontSize} onChange={(e) => setFontSize(Number(e.target.value))}>
+                      <option value={0}>自动</option>
+                      {Array.from(new Set([10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 48, ...(fontSize ? [fontSize] : [])])).sort((a, b) => a - b).map((n) => <option key={n} value={n}>{n}px</option>)}
+                    </select>
+                  </label>
                   {canVision && (
                     <button
                       type="button"
@@ -1112,10 +1209,10 @@ export default function PinText({
                   {/* Collapsible Editable Source Box */}
                   {ocr && !emptyOcr && (
                     <div className={`pt-src-card${sourceExpanded ? " open" : ""}`}>
-                      <div className="pt-src-head" onClick={() => setSourceExpanded((v) => !v)}>
+                      <button type="button" className="pt-src-head" aria-expanded={sourceExpanded} onClick={() => setSourceExpanded((v) => !v)}>
                         <span>识别原文{edited !== null ? "（已修改）" : ""}</span>
                         <span className="pt-src-toggle">{sourceExpanded ? "收起" : "展开 / 编辑"}</span>
-                      </div>
+                      </button>
                       {sourceExpanded ? (
                         <textarea
                           className="pt-src-edit"
@@ -1135,13 +1232,16 @@ export default function PinText({
                     </div>
                   )}
 
+                  {compareSource && (compareAll || visionText) && text.trim() && (
+                    <div className="pt-compare-source">{text}</div>
+                  )}
                   {/* States */}
-                  {ocrBusy ? (
+                  {ocrBusy && !visionBusy && !visionError && !visionText ? (
                     <div className="pt-loading">
                       <div className="pt-skel w85" />
                       <div className="pt-skel w60" />
                     </div>
-                  ) : ocrError ? (
+                  ) : ocrError && !visionBusy && !visionError && !visionText ? (
                     <div className="pt-alert">
                       <span>识别失败：{ocrError}</span>
                       <button
@@ -1150,11 +1250,6 @@ export default function PinText({
                       >
                         重试
                       </button>
-                    </div>
-                  ) : emptyOcr ? (
-                    <div className="pt-empty">
-                      <strong>未识别到可翻译文字</strong>
-                      <span>可切到 OCR 调整识别语言{canVision ? "，或点击上方「AI 精译」直接识图翻译" : ""}。</span>
                     </div>
                   ) : visionBusy ? (
                     <div className="pt-loading">
@@ -1177,6 +1272,11 @@ export default function PinText({
                       </div>
                       <div className="pt-result-body">{visionText}</div>
                     </div>
+                  ) : emptyOcr ? (
+                    <div className="pt-empty">
+                      <strong>未识别到可翻译文字</strong>
+                      <span>可切到 OCR 调整识别语言{canVision ? "，或点击上方「AI 精译」直接识图翻译" : ""}。</span>
+                    </div>
                   ) : compareAll ? (
                     <div className="pt-compare-list">
                       {readyProviders.map((p) => {
@@ -1197,7 +1297,11 @@ export default function PinText({
                                 <CopyIcon size={12} /> 复制
                               </button>
                             </div>
-                            {!st || st.loading ? (
+                            {p === "ai" && aiWaiting ? (
+                              <button type="button" onClick={() => setApprovedAi(aiKey)}>开始 AI 翻译</button>
+                            ) : st?.partial ? (
+                              <div className="pt-result-body">{st.partial}</div>
+                            ) : !st || st.loading ? (
                               <div className="pt-loading compact">
                                 <div className="pt-skel w85" />
                                 <div className="pt-skel w55" />
@@ -1214,6 +1318,8 @@ export default function PinText({
                         );
                       })}
                     </div>
+                  ) : aiWaiting ? (
+                    <div className="pt-empty"><button type="button" onClick={() => setApprovedAi(aiKey)}>开始 AI 翻译</button></div>
                   ) : translationBusy ? (
                     <div className="pt-loading">
                       <div className="pt-skel w85" />
@@ -1234,7 +1340,7 @@ export default function PinText({
                         重试
                       </button>
                     </div>
-                  ) : activeBoxes.length > 0 && translated && translated.length === activeBoxes.length ? (
+                  ) : translated && translated.length === sources.length && sources.length > 0 ? (
                     <div className="pt-para-list">
                       {translated.map((item, i) => (
                         <div
@@ -1246,7 +1352,10 @@ export default function PinText({
                           onMouseEnter={() => setHoveredIdx(i)}
                           onMouseLeave={() => setHoveredIdx(null)}
                         >
-                          <div className="pt-para-text">{item}</div>
+                          <div className="pt-para-text">
+                            {compareSource && <div className="pt-compare-source">{sources[i]}</div>}
+                            {item}
+                          </div>
                           <button
                             type="button"
                             className="pt-para-copy"
@@ -1400,7 +1509,7 @@ export default function PinText({
               >
                 {showOriginal ? "显示译文" : "查看原图"}
               </button>
-              {ocr?.has_boxes && edited === null && (
+              {!compareAll && (
                 <button type="button" onClick={() => setGranularity((g) => (g === "block" ? "line" : "block"))}>
                   {granularity === "block" ? "分段" : "逐行"}
                 </button>
@@ -1426,8 +1535,8 @@ export default function PinText({
                     api.openSettings("translate").catch(() => {});
                     return;
                   }
+                  exitVision();
                   setCompareAll(false);
-                  setVisionText(null);
                   setProvider(e.target.value);
                 }}
               >
