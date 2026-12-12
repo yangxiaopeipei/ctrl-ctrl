@@ -1,5 +1,5 @@
 //! Standalone IP & Network Tool: instant Win32 LAN interfaces, direct/proxy public IP, DNS & IP geo lookup.
-use crate::http;
+use crate::config;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
@@ -41,26 +41,24 @@ pub struct IpGeo {
     pub ip: String,
     pub location: String,
     pub isp: String,
+    pub source: String,
 }
 
 pub async fn public_direct() -> Option<IpGeo> {
-    let direct_client = build_client(false, 4);
+    let direct_client = build_client(false, 4)?;
     if let Some(g) = fetch_baidu_direct(&direct_client).await {
         return Some(g);
     }
     if let Some(g) = fetch_ipip_direct(&direct_client).await {
         return Some(g);
     }
-    let geo_client = build_client(true, 4);
+    let geo_client = build_client(true, 4)?;
     fetch_ipw_direct(&direct_client, &geo_client).await
 }
 
 pub async fn public_exit() -> Option<IpGeo> {
-    let proxy_client = build_client(true, 5);
+    let proxy_client = build_client(true, 5)?;
     if let Some((g, _)) = fetch_ipwho(&proxy_client, "").await {
-        return Some(g);
-    }
-    if let Some((g, _)) = fetch_ipapi(&proxy_client, "").await {
         return Some(g);
     }
     fetch_ipinfo_fallback(&proxy_client).await
@@ -74,6 +72,7 @@ pub struct IpLookupResult {
     pub location: String,
     pub isp: String,
     pub asn: String,
+    pub source: String,
 }
 
 fn is_virtual_or_tun(alias: &str, desc: &str, ipv4: &str, mac: Option<&str>, hw: bool) -> bool {
@@ -299,8 +298,20 @@ pub fn local_info() -> LocalNetInfo {
     }
 }
 
-fn build_client(use_proxy: bool, timeout_secs: u64) -> Client {
-    http::client(use_proxy, timeout_secs, "curl/8.5.0").unwrap_or_default()
+fn build_client(use_proxy: bool, timeout_secs: u64) -> Option<Client> {
+    let mut builder = Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .user_agent("curl/8.5.0")
+        .https_only(true);
+    if !use_proxy {
+        builder = builder.no_proxy();
+    } else {
+        let proxy = config::proxy();
+        if !proxy.is_empty() {
+            builder = builder.proxy(reqwest::Proxy::all(&proxy).ok()?);
+        }
+    }
+    builder.build().ok()
 }
 
 /// Mainland China direct endpoint #1: Baidu Cloud Geo API (.baidubce.com -> routed DIRECT in Clash/TUN).
@@ -337,6 +348,7 @@ async fn fetch_baidu_direct(c: &Client) -> Option<IpGeo> {
         ip,
         location: loc.join(" "),
         isp,
+        source: "Baidu Qifu".into(),
     })
 }
 
@@ -366,6 +378,7 @@ async fn fetch_ipip_direct(c: &Client) -> Option<IpGeo> {
         ip,
         location: loc,
         isp,
+        source: "IPIP.net".into(),
     })
 }
 
@@ -383,16 +396,15 @@ async fn fetch_ipw_direct(direct_c: &Client, geo_c: &Client) -> Option<IpGeo> {
     if ip.parse::<Ipv4Addr>().is_err() {
         return None;
     }
-    if let Some((geo, _)) = fetch_ipwho(geo_c, ip).await {
-        return Some(geo);
-    }
-    if let Some((geo, _)) = fetch_ipapi(geo_c, ip).await {
+    if let Some((mut geo, _)) = fetch_ipwho(geo_c, ip).await {
+        geo.source = "ipw.cn / ipwho.is".into();
         return Some(geo);
     }
     Some(IpGeo {
         ip: ip.to_string(),
         location: String::new(),
         isp: String::new(),
+        source: "ipw.cn".into(),
     })
 }
 
@@ -429,42 +441,7 @@ async fn fetch_ipwho(c: &Client, target: &str) -> Option<(IpGeo, String)> {
             ip,
             location: loc.join(" "),
             isp,
-        },
-        asn,
-    ))
-}
-
-async fn fetch_ipapi(c: &Client, target: &str) -> Option<(IpGeo, String)> {
-    let url = if target.is_empty() {
-        "http://ip-api.com/json/?lang=zh-CN&fields=status,country,regionName,city,isp,org,as,query"
-            .to_string()
-    } else {
-        format!(
-            "http://ip-api.com/json/{target}?lang=zh-CN&fields=status,country,regionName,city,isp,org,as,query"
-        )
-    };
-    let v: Value = c.get(url).send().await.ok()?.json().await.ok()?;
-    if v.get("status").and_then(Value::as_str) != Some("success") {
-        return None;
-    }
-    let ip = v.get("query")?.as_str()?.to_string();
-    let loc: Vec<&str> = ["country", "regionName", "city"]
-        .iter()
-        .filter_map(|k| v.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
-        .collect();
-    let isp = v
-        .get("isp")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| v.get("org").and_then(Value::as_str))
-        .unwrap_or("")
-        .to_string();
-    let asn = v.get("as").and_then(Value::as_str).unwrap_or("").to_string();
-    Some((
-        IpGeo {
-            ip,
-            location: loc.join(" "),
-            isp,
+            source: "ipwho.is".into(),
         },
         asn,
     ))
@@ -489,6 +466,7 @@ async fn fetch_ipinfo_fallback(c: &Client) -> Option<IpGeo> {
         ip,
         location: loc.join(" "),
         isp,
+        source: "ipinfo.io".into(),
     })
 }
 
@@ -516,6 +494,34 @@ fn clean_host(raw: &str) -> String {
         authority.split(':').next().unwrap_or(authority).to_string()
     } else {
         authority.trim_matches(['[', ']']).to_string()
+    }
+}
+
+// Do not send local or special-use addresses to an external geolocation service.
+fn local_address_kind(ip: IpAddr) -> Option<&'static str> {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            if ip.is_loopback() { Some("回环地址") }
+            else if ip.is_private() { Some("私有局域网地址") }
+            else if ip.is_link_local() { Some("链路本地地址") }
+            else if a == 0 || a >= 224 || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0 && (c == 0 || c == 2))
+                || (a == 192 && b == 88 && c == 99)
+                || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+                || (a == 203 && b == 0 && c == 113) { Some("保留或特殊用途地址") }
+            else { None }
+        }
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() { return local_address_kind(IpAddr::V4(v4)); }
+            let s = ip.segments();
+            if ip.is_loopback() { Some("回环地址") }
+            else if s[0] & 0xfe00 == 0xfc00 { Some("私有局域网地址") }
+            else if s[0] & 0xffc0 == 0xfe80 { Some("链路本地地址") }
+            else if s[0] & 0xe000 != 0x2000 || (s[0] == 0x2001 && (s[1] == 0x0db8 || s[1] < 0x0200))
+                || (s[0] == 0x3fff && s[1] & 0xf000 == 0) { Some("保留或特殊用途地址") }
+            else { None }
+        }
     }
 }
 
@@ -548,22 +554,14 @@ pub async fn lookup(target: &str) -> Result<IpLookupResult, String> {
             .ok_or_else(|| format!("未解析到 {host} 的 IP 记录"))?
     };
 
-    let client = build_client(true, 5);
-    if let Some((geo, asn)) = fetch_ipwho(&client, &query_ip).await {
+    if let Some(kind) = query_ip.parse::<IpAddr>().ok().and_then(local_address_kind) {
         return Ok(IpLookupResult {
-            host,
-            ip: geo.ip,
-            resolved,
-            location: if geo.location.is_empty() {
-                "局域网 / 保留地址".into()
-            } else {
-                geo.location
-            },
-            isp: geo.isp,
-            asn,
+            host, ip: query_ip, resolved, location: kind.into(),
+            isp: String::new(), asn: String::new(), source: "本地分类".into(),
         });
     }
-    if let Some((geo, asn)) = fetch_ipapi(&client, &query_ip).await {
+    let client = build_client(true, 5);
+    if let Some((geo, asn)) = match client { Some(client) => fetch_ipwho(&client, &query_ip).await, None => None } {
         return Ok(IpLookupResult {
             host,
             ip: geo.ip,
@@ -575,15 +573,17 @@ pub async fn lookup(target: &str) -> Result<IpLookupResult, String> {
             },
             isp: geo.isp,
             asn,
+            source: geo.source,
         });
     }
     Ok(IpLookupResult {
         host,
         ip: query_ip,
         resolved,
-        location: "保留地址或暂未查到归属地".into(),
+        location: "暂未查到归属地".into(),
         isp: String::new(),
         asn: String::new(),
+        source: String::new(),
     })
 }
 
@@ -610,6 +610,16 @@ mod tests {
         assert!(ms < 500, "Win32 GetAdaptersAddresses should complete in <500ms, got {ms}ms");
         if let Some(ip) = &info.primary_ipv4 {
             assert!(!ip.starts_with("198.18."), "Primary LAN IP must not be Clash TUN 198.18.x.x");
+        }
+    }
+
+    #[test]
+    fn local_and_reserved_addresses_stay_offline() {
+        for ip in ["127.0.0.1", "10.2.3.4", "169.254.1.2", "100.64.0.1", "198.18.0.1", "192.0.2.1", "224.0.0.1", "::", "::1", "fe80::1", "fc00::1", "2001:db8::1", "::ffff:192.168.1.1"] {
+            assert!(local_address_kind(ip.parse().unwrap()).is_some(), "{ip}");
+        }
+        for ip in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(local_address_kind(ip.parse().unwrap()).is_none(), "{ip}");
         }
     }
 

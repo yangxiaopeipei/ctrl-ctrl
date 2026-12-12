@@ -8,7 +8,9 @@ function pad2(n: number) {
 }
 
 function fmtLocal(d: Date, withWeekday = false): string {
-  const base = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  const year = d.getFullYear();
+  const yearText = year >= 0 && year <= 9999 ? String(year).padStart(4, "0") : `${year < 0 ? "-" : "+"}${String(Math.abs(year)).padStart(6, "0")}`;
+  const base = `${yearText}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
   if (!withWeekday) return base;
   const wk = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][d.getDay()];
   return `${base} (${wk})`;
@@ -30,6 +32,15 @@ function relativeDelta(targetMs: number, nowMs: number): string {
   return `${(days / 365.25).toFixed(1)} 年${suffix}`;
 }
 
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28;
+  return [4, 6, 9, 11].includes(month) ? 30 : 31;
+}
+
+function validCalendarDate(year: number, month: number, day: number): boolean {
+  return month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth(year, month);
+}
+
 function applyOffset(base: Date, sign: 1 | -1, num: number, unit: string): Date {
   const d = new Date(base.getTime());
   if (unit === "ms" || unit === "毫秒") d.setMilliseconds(d.getMilliseconds() + sign * num);
@@ -38,8 +49,15 @@ function applyOffset(base: Date, sign: 1 | -1, num: number, unit: string): Date 
   else if (unit === "h" || unit === "hr" || unit === "小时") d.setHours(d.getHours() + sign * num);
   else if (unit === "d" || unit === "day" || unit === "天") d.setDate(d.getDate() + sign * num);
   else if (unit === "w" || unit === "week" || unit === "周") d.setDate(d.getDate() + sign * num * 7);
-  else if (unit === "mo" || unit === "month" || unit === "月") d.setMonth(d.getMonth() + sign * num);
-  else if (unit === "y" || unit === "yr" || unit === "年") d.setFullYear(d.getFullYear() + sign * num);
+  else if (unit === "mo" || unit === "month" || unit === "月" || unit === "y" || unit === "yr" || unit === "年") {
+    const day = d.getDate();
+    d.setDate(1);
+    if (unit === "mo" || unit === "month" || unit === "月") d.setMonth(d.getMonth() + sign * num);
+    else d.setFullYear(d.getFullYear() + sign * num);
+    if (!Number.isNaN(d.getTime())) {
+      d.setDate(Math.min(day, daysInMonth(d.getFullYear(), d.getMonth() + 1)));
+    }
+  }
   return d;
 }
 
@@ -50,11 +68,16 @@ interface ParsedTime {
 
 /** Parses Unix seconds/ms, ISO/local date strings, or relative date math like `now + 7d`, `+3h`, `2026-12-01 - 2w`. */
 export function parseSmartTime(raw: string, fallbackNow: number): ParsedTime | { err: string } {
+  return parseTime(raw, fallbackNow, 0);
+}
+
+function parseTime(raw: string, fallbackNow: number, depth: number): ParsedTime | { err: string } {
+  if (depth > 100) return { err: "推算表达式过长" };
   const s = raw.trim();
   if (!s || /^(now|today|当前|现在|今天)$/i.test(s)) {
     const d = new Date(fallbackNow);
     if (/^(today|今天)$/i.test(s)) d.setHours(0, 0, 0, 0);
-    return { date: d, fromKind: "expr" };
+    return Number.isNaN(d.getTime()) ? { err: "时间超出范围" } : { date: d, fromKind: "expr" };
   }
 
   // Pure numeric Unix timestamp (0, 9..10 digits = seconds, 12..14 digits = ms)
@@ -67,7 +90,7 @@ export function parseSmartTime(raw: string, fallbackNow: number): ParsedTime | {
 
   // Local YYYY-MM-DD [HH:mm[:ss[.SSS]]] (parsed in local timezone, rejecting invalid calendar dates)
   const loc = s.match(
-    /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,3}))?)?)?$/,
+    /^(\d{4}|[+-]\d{6})[-/.](\d{1,2})[-/.](\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,3}))?)?)?$/,
   );
   if (loc) {
     const [, yStr, moStr, dStr, hStr = "0", miStr = "0", seStr = "0", msStr = "0"] = loc;
@@ -80,7 +103,10 @@ export function parseSmartTime(raw: string, fallbackNow: number): ParsedTime | {
     if (hr > 23 || mi > 59 || se > 59) {
       return { err: "无效的时间（小时应为 0–23，分秒应为 0–59）" };
     }
-    const d = new Date(y, mo - 1, day, hr, mi, se, Number(msStr.padEnd(3, "0")));
+    if (!validCalendarDate(y, mo, day)) return { err: "无效的日历日期" };
+    const d = new Date(0);
+    d.setFullYear(y, mo - 1, day);
+    d.setHours(hr, mi, se, Number(msStr.padEnd(3, "0")));
     if (d.getFullYear() === y && d.getMonth() === mo - 1 && d.getDate() === day) {
       return { date: d, fromKind: "date" };
     }
@@ -100,12 +126,21 @@ export function parseSmartTime(raw: string, fallbackNow: number): ParsedTime | {
       baseDate = new Date(fallbackNow);
       baseDate.setHours(0, 0, 0, 0);
     } else {
-      const sub = parseSmartTime(basePart, fallbackNow);
+      const sub = parseTime(basePart, fallbackNow, depth + 1);
       if ("err" in sub) return sub;
       baseDate = sub.date;
     }
     const sign: 1 | -1 = rel[2] === "+" ? 1 : -1;
-    return { date: applyOffset(baseDate, sign, Number(rel[3]), rel[4].toLowerCase()), fromKind: "expr" };
+    const amount = Number(rel[3]);
+    if (!Number.isSafeInteger(amount) || Number.isNaN(baseDate.getTime())) return { err: "时间推算超出范围" };
+    const date = applyOffset(baseDate, sign, amount, rel[4].toLowerCase());
+    return Number.isNaN(date.getTime()) ? { err: "时间推算超出范围" } : { date, fromKind: "expr" };
+  }
+
+  // Date.parse normalizes impossible ISO calendar dates, so check their fields first.
+  const isoDate = s.match(/^(\d{4}|[+-]\d{6})-(\d{2})-(\d{2})(?=T|\s|$)/i);
+  if (isoDate && !validCalendarDate(Number(isoDate[1]), Number(isoDate[2]), Number(isoDate[3]))) {
+    return { err: "无效的日历日期" };
   }
 
   // ISO 8601 / RFC 2822 strings (reject bare short integers like "1" or "12")
@@ -251,7 +286,12 @@ export default function TimestampView({ query, keyRef, showSeq, notify, enterMod
                   return;
                 }
                 const base = "err" in parsed ? new Date(nowMs) : parsed.date;
-                enterMode("timestamp", fmtLocal(o.apply(base, nowMs), false));
+                const result = o.apply(base, nowMs);
+                if (Number.isNaN(result.getTime())) {
+                  notify("时间推算超出范围");
+                  return;
+                }
+                enterMode("timestamp", fmtLocal(result, false));
               }}
             >
               {o.label}

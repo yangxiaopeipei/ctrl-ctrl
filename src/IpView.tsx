@@ -35,24 +35,30 @@ export function parseCidr(raw: string): IpCardRow[] | null {
   return [
     { key: "net", label: "网络地址 (Network)", val: `${intToIpv4(net)}/${prefix}`, copyVal: intToIpv4(net) },
     { key: "mask", label: "子网掩码 (Netmask)", val: intToIpv4(mask), copyVal: intToIpv4(mask) },
-    { key: "bcast", label: "广播地址 (Broadcast)", val: intToIpv4(bcast), copyVal: intToIpv4(bcast) },
+    ...(prefix < 31 ? [{ key: "bcast", label: "广播地址 (Broadcast)", val: intToIpv4(bcast), copyVal: intToIpv4(bcast) }] : []),
     { key: "wild", label: "反掩码 (Wildcard)", val: intToIpv4(wildcard), copyVal: intToIpv4(wildcard) },
-    { key: "range", label: "可用主机范围", val: `${intToIpv4(first)} - ${intToIpv4(last)}`, copyVal: `${intToIpv4(first)}-${intToIpv4(last)}` },
+    { key: "range", label: "可用主机范围", val: `${intToIpv4(first)} - ${intToIpv4(last)}`, sub: prefix === 31 ? "点对点链路可使用两个地址（RFC 3021）" : prefix === 32 ? "单主机地址" : undefined, copyVal: `${intToIpv4(first)}-${intToIpv4(last)}` },
     { key: "count", label: "可用主机数量", val: hosts.toLocaleString(), copyVal: String(hosts) },
   ];
+}
+
+function sourceLabel(value: unknown): string {
+  const source = (value as { source?: string }).source;
+  return source ? `来源：${source}` : "";
 }
 
 let cachedLocal: LocalNetInfo | null = null;
 let cachedDirect: IpGeo | null = null;
 let cachedExit: IpGeo | null = null;
 
-export default function IpView({ query, keyRef, showSeq, notify, enterMode }: ViewProps) {
+export default function IpView({ query, config, keyRef, showSeq, notify, enterMode }: ViewProps) {
+  const autoPublic = config.ip_auto_public;
   const [local, setLocal] = useState<LocalNetInfo | null>(cachedLocal);
   const [localLoading, setLocalLoading] = useState<boolean>(!cachedLocal);
-  const [direct, setDirect] = useState<IpGeo | null>(cachedDirect);
-  const [directLoading, setDirectLoading] = useState<boolean>(!cachedDirect);
-  const [exit, setExit] = useState<IpGeo | null>(cachedExit);
-  const [exitLoading, setExitLoading] = useState<boolean>(!cachedExit);
+  const [direct, setDirect] = useState<IpGeo | null>(autoPublic ? cachedDirect : null);
+  const [directLoading, setDirectLoading] = useState<boolean>(autoPublic && !cachedDirect);
+  const [exit, setExit] = useState<IpGeo | null>(autoPublic ? cachedExit : null);
+  const [exitLoading, setExitLoading] = useState<boolean>(autoPublic && !cachedExit);
 
   const [lookup, setLookup] = useState<IpLookupResult | null>(null);
   const [lookupLoading, setLookupLoading] = useState(false);
@@ -68,15 +74,17 @@ export default function IpView({ query, keyRef, showSeq, notify, enterMode }: Vi
 
   const q = query.trim();
   const cidrRows = useMemo(() => (q ? parseCidr(q) : null), [q]);
+  const invalidCidr = /^\d[\d.]*\//.test(q) && !cidrRows;
   const pubLoading = directLoading || exitLoading;
 
-  const refreshOverview = useCallback(() => {
+  const refreshOverview = useCallback((manual = false) => {
     clearRetryTimers();
     const seq = ++reqSeq.current;
     lastRefreshAt.current = Date.now();
     setLocalLoading(true);
-    setDirectLoading(true);
-    setExitLoading(true);
+    const loadPublic = autoPublic || manual;
+    setDirectLoading(loadPublic);
+    setExitLoading(loadPublic);
 
     const schedule = (fn: () => void, ms: number) => {
       const id = window.setTimeout(() => {
@@ -144,9 +152,11 @@ export default function IpView({ query, keyRef, showSeq, notify, enterMode }: Vi
     };
 
     loadLocal(true);
-    loadDirect(true);
-    loadExit(true);
-  }, [clearRetryTimers]);
+    if (loadPublic) {
+      loadDirect(true);
+      loadExit(true);
+    }
+  }, [autoPublic, clearRetryTimers]);
 
   useEffect(() => {
     refreshOverview();
@@ -168,13 +178,14 @@ export default function IpView({ query, keyRef, showSeq, notify, enterMode }: Vi
 
   // Debounced IP / Domain lookup when user types non-CIDR query
   useEffect(() => {
-    if (!q || cidrRows) {
+    if (!q || cidrRows || invalidCidr) {
       setLookup(null);
       setLookupErr("");
       setLookupLoading(false);
       return;
     }
     let alive = true;
+    setLookup(null);
     setLookupLoading(true);
     setLookupErr("");
     const t = window.setTimeout(() => {
@@ -197,7 +208,7 @@ export default function IpView({ query, keyRef, showSeq, notify, enterMode }: Vi
       alive = false;
       clearTimeout(t);
     };
-  }, [q, cidrRows]);
+  }, [q, cidrRows, invalidCidr]);
 
   const copy = (text: string, label = "已复制") =>
     api.copyText(text).then(() => notify(`${label}：${text}`), (e) => notify(errText(e)));
@@ -227,14 +238,14 @@ export default function IpView({ query, keyRef, showSeq, notify, enterMode }: Vi
         key: "direct",
         label: "国内直连出口 IP",
         val: direct ? direct.ip : directLoading ? "获取中…" : "暂未获取",
-        sub: direct ? [direct.location, direct.isp].filter(Boolean).join(" · ") || "直连网络" : "正在检测国内直连出口…",
+        sub: direct ? [direct.location, direct.isp, sourceLabel(direct)].filter(Boolean).join(" · ") || "直连网络" : "正在检测国内直连出口…",
         copyVal: direct?.ip ?? "",
       });
       cards.push({
         key: "exit",
         label: "代理 / 国际出口 IP",
         val: exit ? exit.ip : exitLoading ? "获取中…" : "暂未获取",
-        sub: exit ? [exit.location, exit.isp].filter(Boolean).join(" · ") || "代理出口" : "正在检测代理出口…",
+        sub: exit ? [exit.location, exit.isp, sourceLabel(exit)].filter(Boolean).join(" · ") || "代理出口" : "正在检测代理出口…",
         copyVal: exit?.ip ?? "",
       });
     } else {
@@ -243,7 +254,7 @@ export default function IpView({ query, keyRef, showSeq, notify, enterMode }: Vi
         key: "pub",
         label: "公网出口 IP",
         val: p ? p.ip : pubLoading ? "获取中…" : "暂未获取到公网 IP",
-        sub: p ? [p.location, p.isp].filter(Boolean).join(" · ") : "自动检测公网出口与归属地",
+        sub: p ? [p.location, p.isp, sourceLabel(p)].filter(Boolean).join(" · ") : autoPublic ? "自动检测公网出口与归属地" : "自动公网查询已关闭，点击刷新可查询",
         copyVal: p?.ip ?? "",
       });
     }
@@ -257,13 +268,13 @@ export default function IpView({ query, keyRef, showSeq, notify, enterMode }: Vi
     });
 
     return cards;
-  }, [local, localLoading, direct, directLoading, exit, exitLoading, pubLoading]);
+  }, [local, localLoading, direct, directLoading, exit, exitLoading, pubLoading, autoPublic]);
 
   const lookupCards = useMemo((): IpCardRow[] => {
     if (!lookup) return [];
     const out: IpCardRow[] = [
       { key: "ip", label: "目标 IP 地址", val: lookup.ip, copyVal: lookup.ip },
-      { key: "loc", label: "地理位置", val: lookup.location || "—", copyVal: lookup.location },
+      { key: "loc", label: "地理位置", val: lookup.location || "—", sub: sourceLabel(lookup), copyVal: lookup.location },
       { key: "isp", label: "运营商 / 组织", val: lookup.isp || "—", copyVal: lookup.isp },
       { key: "asn", label: "自治系统 (ASN)", val: lookup.asn || "—", copyVal: lookup.asn },
     ];
@@ -278,13 +289,13 @@ export default function IpView({ query, keyRef, showSeq, notify, enterMode }: Vi
     return out;
   }, [lookup]);
 
-  const activeCards = cidrRows ?? (q ? lookupCards : overviewCards);
+  const activeCards = cidrRows ?? (invalidCidr ? [] : q ? lookupCards : overviewCards);
   const primaryCopy = activeCards[0]?.copyVal || "";
   const primaryLabel = cidrRows ? "复制网络地址" : q ? "复制查询 IP" : "复制局域网 IP";
 
   keyRef.current = (e) => {
     if (e.ctrlKey && e.key.toLowerCase() === "r") {
-      refreshOverview();
+      refreshOverview(true);
       notify("正在刷新本机与公网 IP…");
       return true;
     }
@@ -321,7 +332,7 @@ export default function IpView({ query, keyRef, showSeq, notify, enterMode }: Vi
               className="chip-mini"
               disabled={pubLoading}
               onClick={() => {
-                refreshOverview();
+                refreshOverview(true);
                 notify("正在刷新网络信息…");
               }}
             >
@@ -342,6 +353,7 @@ export default function IpView({ query, keyRef, showSeq, notify, enterMode }: Vi
           </div>
         )}
 
+        {invalidCidr && <div className="tr-error">CIDR 格式无效，请输入有效的 IPv4 地址和 0–32 前缀。</div>}
         {q && !cidrRows && lookupErr && <div className="tr-error">{lookupErr}</div>}
 
         {activeCards.length > 0 && (
@@ -441,7 +453,7 @@ export default function IpView({ query, keyRef, showSeq, notify, enterMode }: Vi
             keycap: "Ctrl+R",
             label: "刷新",
             onClick: () => {
-              refreshOverview();
+              refreshOverview(true);
               notify("正在刷新本机与公网 IP…");
             },
           },

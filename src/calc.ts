@@ -23,7 +23,7 @@ export interface CalcMeta {
   unitCat?: UnitCat;
   fromUnit?: string;
   toUnit?: string;
-  radixValue?: number;
+  radixValue?: bigint;
   hexColor?: string;
   mathExpr?: string;
 }
@@ -979,6 +979,11 @@ export const UNIT_CATEGORIES: UnitCategoryDef[] = [
       { id: "gb", cat: "data", name: "GB", symbol: "GB", factor: 1024 ** 3, defaultTo: "mb", aliases: ["gb", "gib"] },
       { id: "tb", cat: "data", name: "TB", symbol: "TB", factor: 1024 ** 4, defaultTo: "gb", aliases: ["tb", "tib"] },
       { id: "pb", cat: "data", name: "PB", symbol: "PB", factor: 1024 ** 5, defaultTo: "tb", aliases: ["pb", "pib"] },
+      { id: "bit", cat: "data", name: "比特", symbol: "bit", factor: 1 / 8, defaultTo: "b", aliases: ["bit", "bits", "比特"] },
+      { id: "kbit", cat: "data", name: "千比特", symbol: "Kb", factor: 1024 / 8, defaultTo: "kb", aliases: [] },
+      { id: "mbit", cat: "data", name: "兆比特", symbol: "Mb", factor: 1024 ** 2 / 8, defaultTo: "mb", aliases: [] },
+      { id: "gbit", cat: "data", name: "吉比特", symbol: "Gb", factor: 1024 ** 3 / 8, defaultTo: "gb", aliases: [] },
+      { id: "tbit", cat: "data", name: "太比特", symbol: "Tb", factor: 1024 ** 4 / 8, defaultTo: "tb", aliases: [] },
     ],
   },
   {
@@ -1070,6 +1075,12 @@ for (const cat of UNIT_CATEGORIES) {
       UNIT_BY_ALIAS[a.toLowerCase()] = u;
     }
   }
+}
+
+function resolveUnit(token: string): UnitItem | undefined {
+  const bitIds: Record<string, string> = { Kb: "kbit", kb: "kb", Mb: "mbit", Gb: "gbit", Tb: "tbit" };
+  const id = bitIds[token];
+  return id ? UNIT_BY_ID[`data:${id}`] : UNIT_BY_ALIAS[token.toLowerCase()];
 }
 
 // Ambiguous 1-letter Latin units should NOT auto-trigger without an explicit target
@@ -1240,7 +1251,7 @@ export function rgbToHsl(r: number, g: number, b: number): [number, number, numb
     }
     h *= 60;
   }
-  return [Math.round(h), Math.round(s * 100), Math.round(l * 100)];
+  return [Number(h.toFixed(3)), Number((s * 100).toFixed(3)), Number((l * 100).toFixed(3))];
 }
 
 export function hslToRgb(h: number, s: number, l: number): [number, number, number] {
@@ -1259,7 +1270,7 @@ export function hslToRgb(h: number, s: number, l: number): [number, number, numb
   else if (h < 240) [r, g, b] = [0, x, c];
   else if (h < 300) [r, g, b] = [x, 0, c];
   else [r, g, b] = [c, 0, x];
-  return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
+  return [Math.max(0, Math.round((r + m) * 255)), Math.max(0, Math.round((g + m) * 255)), Math.max(0, Math.round((b + m) * 255))];
 }
 
 export function parseColorString(raw: string): [number, number, number, number] | null {
@@ -1278,7 +1289,7 @@ export function parseColorString(raw: string): [number, number, number, number] 
     }
   }
   const hm = q.match(
-    /^hsla?\(\s*(\d{1,3})\s*,\s*(\d{1,3})%\s*,\s*(\d{1,3})%(?:\s*,\s*(0|1|0?\.\d+))?\s*\)$/i,
+    /^hsla?\(\s*(\d{1,3}(?:\.\d+)?)\s*,\s*(\d{1,3}(?:\.\d+)?)%\s*,\s*(\d{1,3}(?:\.\d+)?)%(?:\s*,\s*(0|1|0?\.\d+))?\s*\)$/i,
   );
   if (hm) {
     const [h, s, l] = [Number(hm[1]), Number(hm[2]), Number(hm[3])];
@@ -1293,7 +1304,7 @@ export function parseColorString(raw: string): [number, number, number, number] 
 
 export function formatColorSet(r: number, g: number, b: number, a = 255) {
   const hasAlpha = a < 255;
-  const alphaStr = Number((a / 255).toFixed(2));
+  const alphaStr = Number((a / 255).toFixed(3));
   const hex = rgbToHex(r, g, b, a);
   const hex6 = rgbToHex(r, g, b, 255);
   const rgbStr = hasAlpha ? `rgba(${r}, ${g}, ${b}, ${alphaStr})` : `rgb(${r}, ${g}, ${b})`;
@@ -1351,15 +1362,15 @@ const RADIX_ALIASES: Record<string, RadixTarget> = {
   八进制: "oct",
 };
 
-export function formatBinGrouped(n: number): string {
+export function formatBinGrouped(n: number | bigint): string {
   const sign = n < 0 ? "-" : "";
-  const raw = Math.abs(n).toString(2);
+  const raw = (n < 0 ? -n : n).toString(2);
   const padLen = Math.ceil(raw.length / 4) * 4;
   const padded = raw.length > 4 ? raw.padStart(padLen, "0") : raw;
   return sign + padded.replace(/(.{4})(?=.)/g, "$1 ");
 }
 
-function parseRadixLiteral(raw: string, explicitBase?: RadixTarget): number | null {
+export function parseRadixLiteral(raw: string, explicitBase?: RadixTarget): bigint | null {
   const s = raw.trim().toLowerCase().replace(/[\s_]/g, "");
   if (!s) return null;
   let base = 10;
@@ -1379,24 +1390,27 @@ function parseRadixLiteral(raw: string, explicitBase?: RadixTarget): number | nu
   const re =
     base === 16 ? /^[0-9a-f]+$/ : base === 2 ? /^[01]+$/ : base === 8 ? /^[0-7]+$/ : /^\d+$/;
   if (!body || !re.test(body)) return null;
-  const n = parseInt(body, base);
-  return Number.isSafeInteger(n) ? n : null;
+  try {
+    return BigInt((base === 16 ? "0x" : base === 2 ? "0b" : base === 8 ? "0o" : "") + body);
+  } catch {
+    return null;
+  }
 }
 
 function tryRadix(q: string): CalcResult | null {
   const lq = q.trim().toLowerCase();
-  let n: number | null = null;
+  let n: bigint | null = null;
   let target: RadixTarget = "dec";
 
   // Pattern 1: explicit prefix literal alone: 0xff / 0b1010 / 0o77
   if (/^0x[0-9a-f]+$/i.test(lq)) {
-    n = parseInt(lq.slice(2), 16);
+    n = parseRadixLiteral(lq);
     target = "dec";
   } else if (/^0b[01]+$/i.test(lq)) {
-    n = parseInt(lq.slice(2), 2);
+    n = parseRadixLiteral(lq);
     target = "dec";
   } else if (/^0o[0-7]+$/i.test(lq)) {
-    n = parseInt(lq.slice(2), 8);
+    n = parseRadixLiteral(lq);
     target = "dec";
   }
 
@@ -1434,7 +1448,7 @@ function tryRadix(q: string): CalcResult | null {
     }
   }
 
-  if (n === null || !Number.isSafeInteger(n)) return null;
+  if (n === null) return null;
 
   const dec = String(n);
   const hex = `0x${n.toString(16).toUpperCase()}`;
@@ -1765,13 +1779,13 @@ function tryConvert(q: string, fxRates: Record<string, number>): CalcResult | nu
   if (prefixCode) return null;
 
   // 2. Unit conversion (including temperature)
-  const uf = UNIT_BY_ALIAS[fromKey];
+  const uf = resolveUnit(fromRaw);
   if (uf) {
     // Prevent false positives like "3d", "4k", "5g", "3m" when no target is given
     if (!toKey && AMBIGUOUS_SINGLE_LATIN.has(fromKey)) {
       return null;
     }
-    const ut = toKey ? UNIT_BY_ALIAS[toKey] : UNIT_BY_ID[`${uf.cat}:${uf.defaultTo}`];
+    const ut = toRaw ? resolveUnit(toRaw) : UNIT_BY_ID[`${uf.cat}:${uf.defaultTo}`];
     if (ut && uf.cat === ut.cat) {
       const res = convertUnitValue(amount, uf, ut);
       if (res === null) return null;
@@ -2062,6 +2076,21 @@ export function evaluateMathExpr(raw: string, allowPlainNumber = false): number 
   if (!tok) return null;
   if (!allowPlainNumber && !tok.hasOpOrFn) return null;
   return evalMathTokens(tok.tokens);
+}
+
+export function mathErrorHint(raw: string): string {
+  const s = normalizeMathInput(raw);
+  if (!s) return "请输入算式";
+  const tokens = tokenizeMath(s);
+  if (!tokens) return "包含无法识别的数字、符号或函数";
+  let depth = 0;
+  for (const token of tokens.tokens) {
+    if (token.kind === "op" && token.v === "(") depth++;
+    if (token.kind === "op" && token.v === ")" && --depth < 0) return "括号不匹配";
+  }
+  if (depth !== 0) return "括号不匹配";
+  if (/\/\s*[+-]?0+(?:\.0+)?\s*$/.test(s)) return "除数不能为零";
+  return "表达式不完整、函数参数有误或结果超出范围";
 }
 
 function tryMath(q: string): CalcResult | null {

@@ -21,6 +21,8 @@ import {
   loadFxPair,
   parseColorString,
   parseLocaleNumber,
+  parseRadixLiteral,
+  mathErrorHint,
   resolveCurrencyToken,
   resolveFxRates,
   saveFxFavorites,
@@ -225,7 +227,7 @@ export default function CalcView({
   const mathInputRef = useRef<HTMLInputElement>(null);
 
   // Radix state (4-way synced)
-  const [radixNum, setRadixNum] = useState<number>(255);
+  const [radixNum, setRadixNum] = useState<bigint>(255n);
   const [radixDraft, setRadixDraft] = useState<{ base: "dec" | "hex" | "bin" | "oct"; text: string } | null>(null);
   const [radixErr, setRadixErr] = useState("");
 
@@ -234,12 +236,15 @@ export default function CalcView({
   const [colorText, setColorText] = useState("#D85A30");
   const [colorErr, setColorErr] = useState("");
 
+  const fxRequest = useRef(0);
   const loadFx = useCallback(
     (forceRefresh = false) => {
+      const request = ++fxRequest.current;
       setFxLoading(true);
       api
         .getFxRates(forceRefresh)
         .then((snap) => {
+          if (request !== fxRequest.current) return;
           setFxRates(snap.rates);
           setFxSource(snap.source);
           setFxUpdatedAt(snap.updated_at);
@@ -255,16 +260,17 @@ export default function CalcView({
           }
         })
         .catch(() => {
-          if (forceRefresh) notify("汇率拉取失败，当前使用本地参考汇率");
+          if (request === fxRequest.current && forceRefresh) notify("汇率拉取失败，当前使用本地参考汇率");
         })
-        .finally(() => setFxLoading(false));
+        .finally(() => { if (request === fxRequest.current) setFxLoading(false); });
     },
     [notify],
   );
 
   useEffect(() => {
-    loadFx(false);
-  }, [loadFx, showSeq]);
+    if (tab === "fx") loadFx(false);
+    return () => { fxRequest.current++; };
+  }, [loadFx, showSeq, tab]);
 
   useEffect(() => {
     if (initialTab) setTab(initialTab);
@@ -344,8 +350,8 @@ export default function CalcView({
     } else if (curTab === "unit" && /^-?[\d.,]+$/.test(q)) {
       setUnitAmount(q.replace(/,/g, ""));
     } else if (curTab === "radix" && /^\d+$/.test(q)) {
-      const n = Number(q);
-      if (Number.isSafeInteger(n)) {
+      const n = parseRadixLiteral(q, "dec");
+      if (n !== null) {
         setRadixNum(n);
         setRadixDraft(null);
         setRadixErr("");
@@ -477,16 +483,11 @@ export default function CalcView({
   }, [fxFavorites, fxFrom, fxTo]);
 
   const fxStatusMeta = useMemo(() => {
-    if (fxSource === "live" || fxSource === "cache") {
+    if (fxSource !== "fallback") {
+      const source = { live: "实时汇率", cache: "缓存汇率", stale: "过期缓存" }[fxSource];
       return {
-        cls: " ok",
-        label: fxUpdatedAt > 0 ? `实时汇率 · ${timeAgo(fxUpdatedAt)}` : "实时汇率",
-      };
-    }
-    if (fxSource === "stale") {
-      return {
-        cls: " warn",
-        label: fxUpdatedAt > 0 ? `缓存汇率 · ${timeAgo(fxUpdatedAt)}` : "缓存汇率",
+        cls: fxSource === "stale" ? " warn" : " ok",
+        label: fxUpdatedAt > 0 ? `${source} · ${timeAgo(fxUpdatedAt)}` : source,
       };
     }
     return { cls: "", label: "离线参考" };
@@ -507,6 +508,7 @@ export default function CalcView({
   );
 
   const unitNum = useMemo(() => {
+    if (!unitAmount.trim()) return null;
     const n = Number(unitAmount.replace(/,/g, "").trim());
     return Number.isFinite(n) ? n : null;
   }, [unitAmount]);
@@ -549,12 +551,12 @@ export default function CalcView({
 
   // ---------------- Computed: Radix ----------------
   const radixStrings = useMemo(() => {
-    const n = Math.max(0, Math.floor(radixNum));
+    const n = radixNum;
     const dec = String(n);
     const hex = n.toString(16).toUpperCase();
     const bin = n.toString(2);
     const oct = n.toString(8);
-    const bits = n === 0 ? 1 : bin.length;
+    const bits = n === 0n ? 1 : bin.length;
     const bytes = Math.ceil(bits / 8);
     return {
       dec,
@@ -605,9 +607,9 @@ export default function CalcView({
       setRadixErr(hint);
       return;
     }
-    const parsed = parseInt(stripped, base === "dec" ? 10 : base === "hex" ? 16 : base === "bin" ? 2 : 8);
-    if (!Number.isSafeInteger(parsed)) {
-      setRadixErr("数值超出安全整数范围");
+    const parsed = parseRadixLiteral((base === "hex" ? "0x" : base === "bin" ? "0b" : base === "oct" ? "0o" : "") + stripped, base);
+    if (parsed === null) {
+      setRadixErr("无法解析该数值");
       return;
     }
     setRadixErr("");
@@ -635,9 +637,9 @@ export default function CalcView({
       return targetVal !== null ? fmtFxCopy(targetVal) : "";
     }
     if (tab === "unit") return unitOut !== null ? fmtNum(unitOut, unitDec) : "";
-    if (tab === "radix") return radixStrings.hexPref;
-    return colorSet.hex;
-  }, [tab, mathStr, fxEditSide, fxNum, fxOut, unitOut, unitDec, radixStrings.hexPref, colorSet.hex]);
+    if (tab === "radix") return radixErr || (radixDraft && !radixDraft.text.trim()) ? "" : radixStrings.hexPref;
+    return colorErr || !colorText.trim() ? "" : colorSet.hex;
+  }, [tab, mathStr, fxEditSide, fxNum, fxOut, unitOut, unitDec, radixStrings.hexPref, radixErr, radixDraft, colorSet.hex, colorErr, colorText]);
 
   const primaryLabel = useMemo(() => {
     if (tab === "math") return "复制计算结果";
@@ -790,7 +792,7 @@ export default function CalcView({
                     }
                   }}
                 >
-                  {mathStr ? `= ${mathStr}` : mathExpr.trim() ? "无法计算该表达式" : "请输入算式"}
+                  {mathStr ? `= ${mathStr}` : mathErrorHint(mathExpr)}
                 </div>
                 {mathStr && (
                   <div className="calc-result-acts">
@@ -1358,9 +1360,9 @@ export default function CalcView({
                   <button
                     key={n}
                     type="button"
-                    className={`chip-mini mono${radixNum === n && !radixDraft ? " active" : ""}`}
+                    className={`chip-mini mono${radixNum === BigInt(n) && !radixDraft ? " active" : ""}`}
                     onClick={() => {
-                      setRadixNum(n);
+                      setRadixNum(BigInt(n));
                       setRadixDraft(null);
                       setRadixErr("");
                     }}
@@ -1384,7 +1386,7 @@ export default function CalcView({
                     label: "十进制 (DEC · 日常数字 0–9)",
                     val: radixDraft?.base === "dec" ? radixDraft.text : radixStrings.dec,
                     copyVal: radixStrings.dec,
-                    sub: Number(radixStrings.dec).toLocaleString("zh-CN"),
+                    sub: radixNum.toLocaleString("zh-CN"),
                     alt: 1,
                   },
                   {
@@ -1553,7 +1555,12 @@ export default function CalcView({
                     min={0}
                     max={255}
                     value={rgba[3]}
-                    onChange={(e) => setRgba([rgba[0], rgba[1], rgba[2], Number(e.target.value)])}
+                    onChange={(e) => {
+                      const next: [number, number, number, number] = [rgba[0], rgba[1], rgba[2], Number(e.target.value)];
+                      setRgba(next);
+                      setColorText(formatColorSet(...next).hex);
+                      setColorErr("");
+                    }}
                   />
                   <span className="mono tabular calc-alpha-val">{alphaPct}%</span>
                 </div>

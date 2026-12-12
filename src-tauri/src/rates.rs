@@ -225,7 +225,7 @@ pub async fn get_rates(force_refresh: bool) -> FxRatesSnapshot {
 }
 
 async fn fetch_live_rates() -> Option<(HashMap<String, f64>, Option<i64>)> {
-    let client = http::client(true, 6, "CtrlCtrl/0.1").ok()?;
+    let client = http::client(true, 6, http::USER_AGENT).ok()?;
 
     // Primary: ExchangeRate-API Open Access (clean 166 ISO-4217 fiat currencies + update timestamp).
     if let Some(res) = fetch_er_api(&client, "https://open.er-api.com/v6/latest/USD").await {
@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn parse_fawaz_filters_crypto_and_keeps_fiat() {
-        let mut pairs = vec![
+        let pairs = [
             r#""usd": 1"#,
             r#""cny": 6.67"#,
             r#""try": 50.85"#,
@@ -377,7 +377,7 @@ mod tests {
             r#""zero": 0"#,
             r#""neg": -1"#,
         ];
-        let body = format!(r#"{{"date":"2026-12-03","usd":{{{}}}}}"#, pairs.drain(..).collect::<Vec<_>>().join(","));
+        let body = format!(r#"{{"date":"2026-12-03","usd":{{{}}}}}"#, pairs.join(","));
         let (map, _) = parse_fawaz_api(&body).expect("should parse");
         assert_eq!(map.get("TRY"), Some(&50.85));
         assert_eq!(map.get("CNY"), Some(&6.67));

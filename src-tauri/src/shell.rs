@@ -6,7 +6,7 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use tauri::AppHandle;
@@ -17,7 +17,31 @@ const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_RUN_DURATION: Duration = Duration::from_secs(60);
 
-static RUNNING_PID: AtomicU32 = AtomicU32::new(0);
+struct RunState {
+    cancelled: bool,
+    accepting_cancel: bool,
+}
+
+static RUNNING: Mutex<Option<RunState>> = Mutex::new(None);
+
+struct RunGuard;
+
+impl RunGuard {
+    fn acquire() -> Result<Self, String> {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if running.is_some() {
+            return Err("已有命令正在运行，请先等待结束或按 Ctrl+C 终止".into());
+        }
+        *running = Some(RunState { cancelled: false, accepting_cancel: true });
+        Ok(Self)
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 
 #[derive(Serialize, Clone, Debug)]
 pub struct ShellInfo {
@@ -165,7 +189,7 @@ fn strip_ansi(s: &str) -> String {
             match chars.peek().copied() {
                 Some('[') => {
                     chars.next();
-                    while let Some(nc) = chars.next() {
+                    for nc in chars.by_ref() {
                         if ('@'..='~').contains(&nc) {
                             break;
                         }
@@ -192,28 +216,34 @@ fn strip_ansi(s: &str) -> String {
     out.trim_end().to_string()
 }
 
-fn resolve_cwd(cwd: Option<String>) -> PathBuf {
-    let candidates = [
-        cwd.unwrap_or_default(),
-        config::get().shell_cwd,
-        std::env::var("USERPROFILE").unwrap_or_default(),
-    ];
-    for c in candidates {
-        let trimmed = c.trim();
-        if !trimmed.is_empty() {
-            let expanded = if let Some(rest) = trimmed.strip_prefix('~') {
-                let home = std::env::var("USERPROFILE").unwrap_or_default();
-                format!("{home}{rest}")
-            } else {
-                trimmed.to_string()
-            };
-            let p = PathBuf::from(&expanded);
-            if p.is_dir() {
-                return p;
+fn expand_cwd(cwd: &str) -> PathBuf {
+    let trimmed = cwd.trim();
+    if let Some(rest) = trimmed.strip_prefix('~') {
+        PathBuf::from(format!("{}{rest}", std::env::var("USERPROFILE").unwrap_or_default()))
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+fn resolve_cwd(cwd: Option<String>) -> Result<PathBuf, String> {
+    if let Some(explicit) = cwd.as_deref().filter(|value| !value.trim().is_empty()) {
+        let path = expand_cwd(explicit);
+        return if path.is_dir() {
+            Ok(path)
+        } else {
+            Err(format!("工作目录不存在或不是目录: {explicit}"))
+        };
+    }
+    for candidate in [config::get().shell_cwd, std::env::var("USERPROFILE").unwrap_or_default()] {
+        if !candidate.trim().is_empty() {
+            let path = expand_cwd(&candidate);
+            if path.is_dir() {
+                return Ok(path);
             }
         }
     }
-    paths::data_dir().to_path_buf()
+    let fallback = paths::data_dir().to_path_buf();
+    if fallback.is_dir() { Ok(fallback) } else { Err("无法找到有效的工作目录".into()) }
 }
 
 fn build_inline_cmd(shell: &str, cmd_str: &str) -> Result<(Command, String), String> {
@@ -261,6 +291,31 @@ fn build_inline_cmd(shell: &str, cmd_str: &str) -> Result<(Command, String), Str
     }
 }
 
+// A descendant may inherit the writer. Drain the available bytes without
+// waiting for EOF, even when the shell itself has already exited.
+fn drain_pipe(pipe: &mut (impl Read + std::os::windows::io::AsRawHandle), output: &mut Vec<u8>) -> bool {
+    use windows::Win32::{Foundation::HANDLE, System::Pipes::PeekNamedPipe};
+    let mut available = 0;
+    let handle = HANDLE(pipe.as_raw_handle());
+    // We own the only reader, so the peeked bytes cannot be consumed elsewhere.
+    if unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut available), None) }.is_err() {
+        return false;
+    }
+    let mut buf = [0; 8192];
+    let mut read_any = false;
+    while available > 0 {
+        let len = buf.len().min(available as usize);
+        let Ok(n) = pipe.read(&mut buf[..len]) else { break };
+        if n == 0 { break; }
+        read_any = true;
+        available -= n as u32;
+        // Keep draining after truncation so a large write cannot block the command.
+        let keep = n.min(MAX_OUTPUT_BYTES + 1 - output.len());
+        output.extend_from_slice(&buf[..keep]);
+    }
+    read_any
+}
+
 fn kill_pid_tree(pid: u32) {
     let _ = Command::new("taskkill.exe")
         .args(["/F", "/T", "/PID", &pid.to_string()])
@@ -273,10 +328,8 @@ pub fn run(command: &str, shell: &str, cwd: Option<String>) -> Result<ShellOutpu
     if trimmed.is_empty() {
         return Err("请输入要执行的命令".into());
     }
-    if RUNNING_PID.load(Ordering::SeqCst) != 0 {
-        return Err("已有命令正在运行，请先等待结束或按 Ctrl+C 终止".into());
-    }
-    let work_dir = resolve_cwd(cwd);
+    let _guard = RunGuard::acquire()?;
+    let work_dir = resolve_cwd(cwd)?;
     let (mut cmd, actual_shell) = build_inline_cmd(shell, trimmed)?;
     cmd.current_dir(&work_dir)
         .env("TERM", "dumb")
@@ -288,56 +341,77 @@ pub fn run(command: &str, shell: &str, cwd: Option<String>) -> Result<ShellOutpu
     let start = Instant::now();
     let mut child = cmd.spawn().map_err(|e| format!("启动终端失败: {e}"))?;
     let pid = child.id();
-    RUNNING_PID.store(pid, Ordering::SeqCst);
 
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let t_out = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = out_pipe {
-            let _ = r.take((MAX_OUTPUT_BYTES + 1) as u64).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = err_pipe {
-            let _ = r.take((MAX_OUTPUT_BYTES + 1) as u64).read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let mut timed_out = false;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let mut termination_message = None;
     let status = loop {
+        let wrote_out = drain_pipe(&mut stdout, &mut stdout_bytes);
+        let wrote_err = drain_pipe(&mut stderr, &mut stderr_bytes);
+        // Serialize cancellation with observing exit. The child handle stays open
+        // until termination completes, so its PID cannot be reused during taskkill.
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        let state = running.as_mut().unwrap();
         match child.try_wait() {
-            Ok(Some(st)) => break Ok(st),
-            Ok(None) => {
-                if start.elapsed() >= MAX_RUN_DURATION {
-                    timed_out = true;
-                    kill_pid_tree(pid);
-                    let _ = child.wait();
-                    break Err("命令执行超过 60 秒已自动终止（长耗时任务请按 Ctrl+Enter 在外部终端运行）".into());
-                }
-                std::thread::sleep(Duration::from_millis(25));
+            Ok(Some(st)) => {
+                state.accepting_cancel = false;
+                drop(running);
+                // The last writes can arrive between the first drain and exit.
+                drain_pipe(&mut stdout, &mut stdout_bytes);
+                drain_pipe(&mut stderr, &mut stderr_bytes);
+                break Ok(st);
             }
-            Err(e) => break Err(format!("等待命令结束失败: {e}")),
+            Ok(None) => {
+                let timed_out = !state.cancelled && start.elapsed() >= MAX_RUN_DURATION;
+                if state.cancelled || timed_out {
+                    state.accepting_cancel = false;
+                    drop(running);
+                    kill_pid_tree(pid);
+                    // Fall back to killing the root if taskkill failed.
+                    let _ = child.kill();
+                    let result = child.wait().map_err(|e| format!("等待命令结束失败: {e}"));
+                    drain_pipe(&mut stdout, &mut stdout_bytes);
+                    drain_pipe(&mut stderr, &mut stderr_bytes);
+                    termination_message = Some(if timed_out {
+                        "命令执行超过 60 秒已自动终止（长耗时任务请按 Ctrl+Enter 在外部终端运行）"
+                    } else {
+                        "命令已终止"
+                    });
+                    break result;
+                }
+                drop(running);
+                if !wrote_out && !wrote_err {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Err(e) => {
+                state.accepting_cancel = false;
+                drop(running);
+                kill_pid_tree(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("等待命令结束失败: {e}"));
+            }
         }
     };
-    if RUNNING_PID.load(Ordering::SeqCst) == pid {
-        RUNNING_PID.store(0, Ordering::SeqCst);
-    }
     let status = status?;
-    let _ = timed_out;
-    let mut stdout_bytes = t_out.join().unwrap_or_default();
-    let mut stderr_bytes = t_err.join().unwrap_or_default();
     let truncated = stdout_bytes.len() > MAX_OUTPUT_BYTES || stderr_bytes.len() > MAX_OUTPUT_BYTES;
     stdout_bytes.truncate(MAX_OUTPUT_BYTES);
     stderr_bytes.truncate(MAX_OUTPUT_BYTES);
 
+    let mut stderr_text = decode_bytes(&stderr_bytes);
+    if let Some(message) = termination_message {
+        if !stderr_text.is_empty() {
+            stderr_text.push('\n');
+        }
+        stderr_text.push_str(message);
+    }
     Ok(ShellOutput {
-        exit_code: status.code().unwrap_or(-1),
+        exit_code: if termination_message.is_some() { -1 } else { status.code().unwrap_or(-1) },
         stdout: decode_bytes(&stdout_bytes),
-        stderr: decode_bytes(&stderr_bytes),
+        stderr: stderr_text,
         duration_ms: start.elapsed().as_millis() as u64,
         shell: actual_shell,
         cwd: work_dir.to_string_lossy().into_owned(),
@@ -346,12 +420,14 @@ pub fn run(command: &str, shell: &str, cwd: Option<String>) -> Result<ShellOutpu
 }
 
 pub fn cancel() -> bool {
-    let pid = RUNNING_PID.swap(0, Ordering::SeqCst);
-    if pid == 0 {
-        return false;
+    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    match running.as_mut() {
+        Some(state) if state.accepting_cancel && !state.cancelled => {
+            state.cancelled = true;
+            true
+        }
+        _ => false,
     }
-    kill_pid_tree(pid);
-    true
 }
 
 pub fn open_in_terminal(
@@ -360,7 +436,7 @@ pub fn open_in_terminal(
     shell: &str,
     cwd: Option<String>,
 ) -> Result<(), String> {
-    let work_dir = resolve_cwd(cwd);
+    let work_dir = resolve_cwd(cwd)?;
     let trimmed = command.trim();
     let mut c = match shell {
         "sh" => {
@@ -415,6 +491,41 @@ pub fn open_in_terminal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_does_not_wait_for_inherited_writer_or_overfill_output() {
+        use std::io::Write;
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        let mut output = vec![0; MAX_OUTPUT_BYTES - 1];
+        writer.write_all(b"abcd").unwrap();
+        assert!(drain_pipe(&mut reader, &mut output));
+        assert_eq!(&output[MAX_OUTPUT_BYTES - 1..], b"ab");
+        assert!(!drain_pipe(&mut reader, &mut output));
+        drop(writer);
+    }
+
+    #[test]
+    fn inline_command_captures_both_streams() {
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let result = run("echo hello & echo error 1>&2", "cmd", Some(cwd)).unwrap();
+        assert_eq!(result.stdout, "hello");
+        assert_eq!(result.stderr, "error");
+
+        let guard = RunGuard::acquire().unwrap();
+        assert!(RunGuard::acquire().is_err());
+        assert!(cancel());
+        assert!(!cancel());
+        assert!(RunGuard::acquire().is_err());
+        drop(guard);
+        assert!(!cancel());
+        assert!(RunGuard::acquire().is_ok());
+    }
+
+    #[test]
+    fn explicit_invalid_cwd_is_rejected() {
+        let path = std::env::temp_dir().join(format!("pipe-missing-cwd-{}", std::process::id())).join("missing");
+        assert!(resolve_cwd(Some(path.to_string_lossy().into_owned())).is_err());
+    }
 
     #[test]
     fn strip_ansi_removes_csi_and_osc_sequences() {

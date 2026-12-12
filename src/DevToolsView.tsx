@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { api, errText } from "./api";
 import type { ViewProps } from "./Launcher";
 import { ActionDock, CopyIcon, PasteIcon, RefreshIcon, TrashIcon } from "./ui";
@@ -41,7 +42,7 @@ function b64Decode(s: string): string {
   const padded = norm + "=".repeat((4 - (norm.length % 4)) % 4);
   const bin = atob(padded);
   const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
-  return new TextDecoder().decode(bytes);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
 function genUuid(): string {
@@ -88,7 +89,10 @@ export default function DevToolsView({
   const [debouncedInput, setDebouncedInput] = useState("");
   const [compact, setCompact] = useState(false);
   const [codecKind, setCodecKind] = useState<"b64e" | "b64d" | "urle" | "urld">("b64e");
-  const [hashes, setHashes] = useState<Record<string, string>>({});
+  const [hashResult, setHashResult] = useState<{ input: string; values?: Record<string, string>; error?: string } | null>(null);
+  const [now, setNow] = useState(Date.now());
+  const [uuidCount, setUuidCount] = useState(4);
+  const [uuidFormat, setUuidFormat] = useState<"standard" | "compact" | "upper">("standard");
   const [pwLen, setPwLen] = useState(20);
   const [pwSym, setPwSym] = useState(true);
   const [genSeq, setGenSeq] = useState(0);
@@ -120,6 +124,16 @@ export default function DevToolsView({
 
   const src = input;
   const evalSrc = debouncedInput;
+  const pending = src !== evalSrc;
+  const hashes = hashResult?.input === src ? hashResult.values ?? {} : {};
+  const hashError = hashResult?.input === src ? hashResult.error : undefined;
+
+  useEffect(() => {
+    if (tool !== "jwt") return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [tool]);
 
   const jsonRes = useMemo(() => {
     if (tool !== "json" || !evalSrc.trim()) return { ok: true, out: "" };
@@ -155,21 +169,21 @@ export default function DevToolsView({
         header: JSON.stringify(header, null, 2),
         payload: JSON.stringify(payload, null, 2),
         exp,
-        expired: exp != null && exp < Date.now(),
+        expired: exp != null && exp <= now,
       };
     } catch (e) {
       return { err: `JWT 解析失败：${errText(e)}` };
     }
-  }, [tool, src]);
+  }, [tool, src, now]);
 
   useEffect(() => {
-    if (tool !== "hash" || !src) {
-      setHashes({});
-      return;
-    }
+    if (tool !== "hash" || !src) return;
     let alive = true;
     const t = setTimeout(() => {
-      api.computeHashes(src).then((h) => alive && setHashes(h)).catch(console.error);
+      api.computeHashes(src).then(
+        (values) => { if (alive) setHashResult({ input: src, values }); },
+        (e) => { if (alive) setHashResult({ input: src, error: errText(e) }); },
+      );
     }, 80);
     return () => {
       alive = false;
@@ -179,27 +193,31 @@ export default function DevToolsView({
 
   const generated = useMemo(
     () => ({
-      uuids: Array.from({ length: 4 }, () => genUuid()),
+      uuids: Array.from({ length: uuidCount }, () => {
+        const id = genUuid();
+        return uuidFormat === "compact" ? id.replace(/-/g, "") : uuidFormat === "upper" ? id.toUpperCase() : id;
+      }),
       passwords: Array.from({ length: 4 }, () => genPassword(pwLen, pwSym)),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [pwLen, pwSym, genSeq],
+    [pwLen, pwSym, genSeq, uuidCount, uuidFormat],
   );
 
   const copy = (text: string, label = "已复制到剪贴板") =>
     text && api.copyText(text).then(() => notify(label), (e) => notify(errText(e)));
   const paste = (text: string) => text && api.pasteText(text).catch((e) => notify(errText(e)));
 
-  const primaryOut =
-    tool === "json" && jsonRes.ok
-      ? jsonRes.out
-      : tool === "codec" && codecRes.ok
-        ? codecRes.out
-        : tool === "jwt" && jwtRes && "payload" in jwtRes
-          ? jwtRes.payload ?? ""
-          : tool === "hash"
-            ? hashes.sha256 ?? ""
-            : generated.uuids[0];
+  const sensitive = (text: string, paste: boolean) => {
+    void invoke("write_sensitive_text", { text, paste }).then(
+      () => { if (!paste) notify("已复制密码，60 秒后自动清除"); },
+      (e) => notify(errText(e)),
+    );
+  };
+  const primaryOut = tool === "json" ? (!pending && jsonRes.ok ? jsonRes.out : "")
+    : tool === "codec" ? (!pending && codecRes.ok ? codecRes.out : "")
+    : tool === "jwt" ? (jwtRes && "payload" in jwtRes ? jwtRes.payload ?? "" : "")
+    : tool === "hash" ? hashes.sha256 ?? ""
+    : generated.uuids[0] ?? "";
 
   const cycleTool = (delta = 1) => {
     const idx = DEV_TOOLS.findIndex((t) => t.id === tool);
@@ -212,16 +230,15 @@ export default function DevToolsView({
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing) return;
-      const inEditable =
-        document.activeElement instanceof HTMLTextAreaElement ||
-        document.activeElement instanceof HTMLInputElement;
+      const target = e.target instanceof Element ? e.target : null;
+      const inControl = !!target?.closest('input, textarea, select, button, a[href], [contenteditable]:not([contenteditable="false"]), [role="button"]');
 
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !target?.closest("select")) {
         e.preventDefault();
         enterMode("search");
         return;
       }
-      if (e.key === "Tab" && (e.ctrlKey || !inEditable)) {
+      if (e.key === "Tab" && e.ctrlKey) {
         e.preventDefault();
         cycleTool(e.shiftKey ? -1 : 1);
         return;
@@ -231,7 +248,7 @@ export default function DevToolsView({
         paste(primaryOut);
         return;
       }
-      if (e.key === "Enter" && !inEditable && primaryOut) {
+      if (e.key === "Enter" && !inControl && primaryOut) {
         e.preventDefault();
         copy(primaryOut, tool === "gen" ? "已复制 UUID" : "已复制到剪贴板");
         return;
@@ -331,15 +348,15 @@ export default function DevToolsView({
             <div className="dev-out-pane">
               <div className="dev-out-head">
                 <span className={jsonRes.ok ? "ok-txt" : "err-txt"}>
-                  {src.trim() ? (jsonRes.ok ? "有效 JSON" : "格式错误") : "输出结果"}
+                  {pending ? "处理中…" : src.trim() ? (jsonRes.ok ? "有效 JSON" : "格式错误") : "输出结果"}
                 </span>
-                {jsonRes.ok && jsonRes.out && (
+                {!pending && jsonRes.ok && jsonRes.out && (
                   <button type="button" className="mini-btn" title="复制" onClick={() => copy(jsonRes.out)}>
                     <CopyIcon size={13} />
                   </button>
                 )}
               </div>
-              <pre className={`dev-pre mono${jsonRes.ok ? "" : " err-txt"}`}>{jsonRes.out || "等待输入…"}</pre>
+              <pre className={`dev-pre mono${jsonRes.ok ? "" : " err-txt"}`}>{pending ? "处理中…" : jsonRes.out || "等待输入…"}</pre>
             </div>
           </div>
         )}
@@ -356,19 +373,20 @@ export default function DevToolsView({
             <div className="dev-out-pane">
               <div className="dev-out-head">
                 <span>转换结果</span>
-                {codecRes.ok && codecRes.out && (
+                {!pending && codecRes.ok && codecRes.out && (
                   <button type="button" className="mini-btn" onClick={() => copy(codecRes.out)}>
                     <CopyIcon size={13} />
                   </button>
                 )}
               </div>
-              <pre className={`dev-pre mono${codecRes.ok ? "" : " err-txt"}`}>{codecRes.out || "等待输入…"}</pre>
+              <pre className={`dev-pre mono${codecRes.ok ? "" : " err-txt"}`}>{pending ? "处理中…" : codecRes.out || "等待输入…"}</pre>
             </div>
           </div>
         )}
 
         {tool === "jwt" && (
           <div className="dev-stack">
+            <div className="status-pill">仅解码，未验证签名；过期时间以本机时钟为准</div>
             <textarea
               ref={areaRef}
               className="dev-area mono small-area"
@@ -395,7 +413,7 @@ export default function DevToolsView({
                       Payload{" "}
                       {jwtRes.exp != null && (
                         <span className={`ready-tag${jwtRes.expired ? " warn" : " ok"}`}>
-                          {jwtRes.expired ? "已过期" : "有效"} · {new Date(jwtRes.exp).toLocaleString()}
+                          {jwtRes.expired ? "已过期" : "未过期"} · {new Date(jwtRes.exp).toLocaleString()}
                         </span>
                       )}
                     </span>
@@ -421,6 +439,7 @@ export default function DevToolsView({
               value={src}
               onChange={(e) => setInput(e.target.value)}
             />
+            {hashError && <div className="tr-error">哈希计算失败：{hashError}</div>}
             <div className="hash-list">
               {(
                 [
@@ -448,6 +467,13 @@ export default function DevToolsView({
             <div className="dev-out-pane">
               <div className="dev-out-head">
                 <span>UUID v4</span>
+                <div className="gen-opts">
+                  <label>数量 <input type="number" min={1} max={100} value={uuidCount} onChange={(e) => setUuidCount(Math.max(1, Math.min(100, Number(e.target.value) || 1)))} /></label>
+                  <select aria-label="UUID 格式" value={uuidFormat} onChange={(e) => setUuidFormat(e.target.value as typeof uuidFormat)}>
+                    <option value="standard">标准</option><option value="compact">无连字符</option><option value="upper">大写</option>
+                  </select>
+                  <button type="button" className="mini-btn" onClick={() => copy(generated.uuids.join("\n"), "已复制全部 UUID")}>复制全部</button>
+                </div>
               </div>
               <div className="gen-list">
                 {generated.uuids.map((u) => (
@@ -487,10 +513,10 @@ export default function DevToolsView({
                   <div key={p} className="gen-row">
                     <span className="mono">{p}</span>
                     <div className="pv-tools">
-                      <button type="button" className="mini-btn" title="复制" onClick={() => copy(p, "已复制密码")}>
+                      <button type="button" className="mini-btn" title="复制" onClick={() => sensitive(p, false)}>
                         <CopyIcon size={13} />
                       </button>
-                      <button type="button" className="mini-btn" title="粘贴回原应用" onClick={() => paste(p)}>
+                      <button type="button" className="mini-btn" title="粘贴回原应用" onClick={() => sensitive(p, true)}>
                         <PasteIcon size={13} />
                       </button>
                     </div>

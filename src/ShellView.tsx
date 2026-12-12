@@ -5,6 +5,15 @@ import type { ViewProps } from "./Launcher";
 import { ActionDock, CopyIcon, FolderIcon, PasteIcon, TerminalIcon, TrashIcon } from "./ui";
 
 const HIST_KEY = "pipe.shell.history";
+const HIST_DISABLED_KEY = "pipe.shell.history.disabled";
+
+function historyDisabled(): boolean {
+  try {
+    return localStorage.getItem(HIST_DISABLED_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
 
 interface HistItem {
   cmd: string;
@@ -38,6 +47,8 @@ export default function ShellView({ query, config, keyRef, notify, enterMode }: 
   const [out, setOut] = useState<ShellOutput | null>(null);
   const [err, setErr] = useState<string>("");
   const [history, setHistory] = useState<HistItem[]>(() => loadHistory());
+  const [historyOff, setHistoryOff] = useState(historyDisabled);
+  const [privateOnce, setPrivateOnce] = useState(false);
   const [sel, setSel] = useState(0);
   const runningRef = useRef(false);
   runningRef.current = running;
@@ -72,10 +83,10 @@ export default function ShellView({ query, config, keyRef, notify, enterMode }: 
     (id: string) => {
       setShell(id);
       if (config.default_shell !== id) {
-        api.saveConfig({ ...config, default_shell: id }).catch(() => {});
+        api.updateConfig({ default_shell: id }).catch((e) => notify(errText(e)));
       }
     },
-    [config],
+    [config.default_shell, notify],
   );
 
   const cycleShell = useCallback(() => {
@@ -87,17 +98,20 @@ export default function ShellView({ query, config, keyRef, notify, enterMode }: 
   }, [availableShells, shell, pickShell, notify]);
 
   const pushHist = useCallback((cmd: string, sh: string) => {
+    setPrivateOnce(false);
+    if (historyOff || privateOnce) return;
     setHistory((prev) => {
       const next = [{ cmd, shell: sh, ts: Date.now() }, ...prev.filter((x) => x.cmd !== cmd)].slice(0, 25);
       saveHistory(next);
       return next;
     });
-  }, []);
+  }, [historyOff, privateOnce]);
 
   const execInline = useCallback(
     (rawCmd: string, targetShell = shell) => {
       const c = rawCmd.trim();
-      if (!c || running) return;
+      if (!c || runningRef.current) return;
+      runningRef.current = true;
       setRunning(true);
       setRunningCmd(c);
       setOut(null);
@@ -107,9 +121,12 @@ export default function ShellView({ query, config, keyRef, notify, enterMode }: 
         .runShell(c, targetShell, cwd)
         .then((res) => setOut(res))
         .catch((e) => setErr(errText(e)))
-        .finally(() => setRunning(false));
+        .finally(() => {
+          runningRef.current = false;
+          setRunning(false);
+        });
     },
-    [shell, cwd, running, pushHist],
+    [shell, cwd, pushHist],
   );
 
   const execExternal = useCallback(
@@ -123,8 +140,8 @@ export default function ShellView({ query, config, keyRef, notify, enterMode }: 
 
   const stop = useCallback(() => {
     api.cancelShell().then((ok) => {
-      if (ok) notify("已终止正在运行的命令");
-    });
+      if (ok) notify("正在终止命令");
+    }).catch((e) => notify(errText(e)));
   }, [notify]);
 
   // Allow Ctrl+C anywhere inside ShellView while a command is running (unless copying selected text).
@@ -246,7 +263,7 @@ export default function ShellView({ query, config, keyRef, notify, enterMode }: 
             onBlur={() => {
               const trimmed = cwd.trim();
               if (trimmed !== config.shell_cwd) {
-                api.saveConfig({ ...config, shell_cwd: trimmed }).catch(() => {});
+                api.updateConfig({ shell_cwd: trimmed }).catch((e) => notify(errText(e)));
               }
             }}
             onKeyDown={(e) => {
@@ -259,6 +276,23 @@ export default function ShellView({ query, config, keyRef, notify, enterMode }: 
             }}
           />
         </div>
+      </div>
+
+      <div className="subbar">
+        <label title="关闭后不再记录新命令，已有历史可手动删除">
+          <input type="checkbox" checked={!historyOff} onChange={(e) => {
+            const disabled = !e.target.checked;
+            try {
+              localStorage.setItem(HIST_DISABLED_KEY, String(disabled));
+              setHistoryOff(disabled);
+            } catch {
+              notify("无法保存历史记录设置");
+            }
+          }} /> 记录命令历史
+        </label>
+        <label title="下一条命令不会保存到历史记录">
+          <input type="checkbox" checked={privateOnce} onChange={(e) => setPrivateOnce(e.target.checked)} /> 下一次不记录
+        </label>
       </div>
 
       <div className="sh-body">
@@ -345,7 +379,7 @@ export default function ShellView({ query, config, keyRef, notify, enterMode }: 
                   {out?.stdout}
                   {out?.stdout && out?.stderr ? "\n" : ""}
                   {out?.stderr && <span className="err-txt">{out.stderr}</span>}
-                  {!out?.stdout && !out?.stderr && <span className="sh-muted">（命令执行成功，无输出内容）</span>}
+                  {!out?.stdout && !out?.stderr && <span className="sh-muted">（无输出内容）</span>}
                 </>
               )}
             </pre>
@@ -391,6 +425,17 @@ export default function ShellView({ query, config, keyRef, notify, enterMode }: 
                 </div>
                 <div className="row-right">
                   <span className="cmd-trigger mono">{h.shell}</span>
+                  <button type="button" className="mini-btn danger" title="删除这条历史" aria-label={`删除历史：${h.cmd}`} onClick={(e) => {
+                    e.stopPropagation();
+                    setHistory((prev) => {
+                      const next = prev.filter((item) => item !== h);
+                      saveHistory(next);
+                      return next;
+                    });
+                    setSel((current) => Math.max(0, Math.min(current, filteredHist.length - 2)));
+                  }}>
+                    <TrashIcon size={13} />
+                  </button>
                   <button
                     type="button"
                     className="chip-mini"
