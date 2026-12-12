@@ -1,7 +1,7 @@
 {
   "name": "ctrl-ctrl",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Ctrl Ctrl — Double-tap Ctrl productivity launcher for Windows",
   "license": "GPL-3.0-only",
   "author": "yangxiaopeipei",
@@ -16,6 +16,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test --test-concurrency=1 \"src/**/*.test.mjs\"",
     "build": "tsc --noEmit && vite build",
     "build:exe": "npm run build && cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol",
     "preview": "vite preview",

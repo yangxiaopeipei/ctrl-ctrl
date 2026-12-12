@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Ctrl Ctrl",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "io.github.yangxiaopeipei.ctrl-ctrl",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -15,8 +15,8 @@
       {
         "label": "main",
         "title": "Ctrl Ctrl",
-        "width": 840,
-        "height": 540,
+        "width": 680,
+        "height": 520,
         "resizable": false,
         "maximizable": false,
         "minimizable": false,
@@ -65,6 +65,7 @@
       },
       {
         "label": "screenshot",
+        "create": false,
         "title": "Ctrl Ctrl Screenshot",
         "width": 800,
         "height": 600,

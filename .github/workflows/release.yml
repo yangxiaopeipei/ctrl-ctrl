@@ -29,8 +29,8 @@ jobs:
           if ($pkg -ne $tauri -or $pkg -ne $cargo) {
             throw "Version mismatch: package.json=$pkg, tauri.conf.json=$tauri, Cargo.toml=$cargo"
           }
-          if ("${{ github.ref_type }}" -eq "tag") {
-            $tagVer = "${{ github.ref_name }}".TrimStart("v")
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tagVer = $env:GITHUB_REF_NAME -replace '^v', ''
             if ($tagVer -ne $pkg) {
               throw "Tag version ($tagVer) does not match package version ($pkg)"
             }
@@ -54,10 +54,11 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build frontend & run Rust tests
-        run: |
-          npm run build
-          cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Run frontend and browser tests
+        run: npm test
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build Tauri NSIS installer
         run: npm run tauri -- build

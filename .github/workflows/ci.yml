@@ -54,6 +54,9 @@ jobs:
       - name: Typecheck & build frontend
         run: npm run build
 
+      - name: Run frontend and browser tests
+        run: npm test
+
       - name: Check Rust workspace
         run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 
