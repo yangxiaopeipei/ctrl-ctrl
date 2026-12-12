@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { clipboardEmptyMessage, clipThumbShouldContain, useClipboardHistory, useClipboardSelection } from "./clipboardHistory";
+import { cacheClipImage, imageCache, thumbCache, clipboardEmptyMessage, clipboardTranslationText, clipThumbShouldContain, keepClipboardFocus, useClipboardHistory, useClipboardSelection, useClipPreview, useHistoryRows } from "./clipboardHistory";
 import type { KeyboardEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -34,21 +34,7 @@ import {
   XIcon,
 } from "./ui";
 
-const thumbCache = new Map<number, string>();
-const imageCache = new Map<number, string>();
-const MAX_THUMB_CACHE = 80;
-const MAX_IMAGE_CACHE = 16;
 const IMG_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|ico|svg)$/i;
-
-function setBounded<K, V>(map: Map<K, V>, key: K, val: V, max: number) {
-  if (map.has(key)) map.delete(key);
-  map.set(key, val);
-  while (map.size > max) {
-    const first = map.keys().next().value;
-    if (first === undefined) break;
-    map.delete(first);
-  }
-}
 
 function ClipImage({
   id,
@@ -60,7 +46,6 @@ function ClipImage({
   thumb?: boolean;
 }) {
   const cache = thumb ? thumbCache : imageCache;
-  const maxSize = thumb ? MAX_THUMB_CACHE : MAX_IMAGE_CACHE;
   const [src, setSrc] = useState<string | null>(() => cache.get(id) ?? null);
   const [failed, setFailed] = useState(false);
   const [visible, setVisible] = useState(!thumb);
@@ -100,8 +85,9 @@ function ClipImage({
     const req = thumb ? api.clipThumb(id) : api.clipImage(id);
     req
       .then((url) => {
-        setBounded(cache, id, url, maxSize);
-        if (alive) setSrc(url);
+        if (!alive) return;
+        cacheClipImage(cache, id, url);
+        setSrc(url);
       })
       .catch(() => {
         if (alive) setFailed(true);
@@ -109,7 +95,7 @@ function ClipImage({
     return () => {
       alive = false;
     };
-  }, [id, thumb, visible, cache, maxSize]);
+  }, [id, thumb, visible, cache]);
 
   if (src) return <img className={className} src={src} alt="" draggable={false} />;
   return (
@@ -326,17 +312,30 @@ export default function ClipboardPopup() {
     api.getConfig().then(setConfig).catch(console.error);
   }, []);
 
-  const { clips: rawClips, status } = useClipboardHistory(query, showSeq, notify);
+  const [visible, setVisible] = useState(false);
+  const { clips: rawClips, status } = useClipboardHistory(query, showSeq, notify, visible);
 
   useEffect(() => {
     reloadConfig();
+    let checkInitialVisibility = true;
     const unShow = listen<{ query: string | null }>("clipboard-show", (e) => {
+      checkInitialVisibility = false;
+      setVisible(true);
       setQuery(e.payload.query ?? "");
       setPreviewId(null);
       setHelpOpen(false);
       setShowSeq((s) => s + 1);
       focusInput(true);
     });
+    const unHide = listen("clipboard-hide", () => {
+      checkInitialVisibility = false;
+      setVisible(false);
+      setPreviewId(null);
+    });
+    // The first hotkey can arrive before the event listeners are installed.
+    void Promise.all([unShow, unHide]).then(() => getCurrentWindow().isVisible()).then(shown => {
+      if (checkInitialVisibility) setVisible(shown);
+    }).catch(console.error);
     const unCfg = listen("config-changed", reloadConfig);
     const unFocus = getCurrentWindow().onFocusChanged(({ payload }) => {
       if (payload) {
@@ -375,6 +374,8 @@ export default function ClipboardPopup() {
     window.addEventListener("keyup", onWinKeyUp);
     return () => {
       clearTimeout(toastTimer.current);
+      checkInitialVisibility = false;
+      unHide.then((f) => f());
       unShow.then((f) => f());
       unCfg.then((f) => f());
       unFocus.then((f) => f());
@@ -454,6 +455,7 @@ export default function ClipboardPopup() {
   const visibleItems = useMemo(() => [...pinnedShown, ...unpinned], [pinnedShown, unpinned]);
 
   const { sel, setSel } = useClipboardSelection(visibleItems, query, filter, showSeq);
+  const rows = useHistoryRows(sel, visibleItems.length, query, filter, showSeq);
   const onHover = useHoverSelect(setSel);
   useScrollIntoView(listRef, sel);
 
@@ -463,6 +465,8 @@ export default function ClipboardPopup() {
     () => (previewId == null ? null : enriched.find((e) => e.clip.id === previewId) ?? null),
     [previewId, enriched],
   );
+
+  const preview = useClipPreview(previewItem?.clip);
 
   // Clear stale previewId if the item was deleted or filtered out so Space/Esc stay responsive.
   useEffect(() => {
@@ -498,7 +502,7 @@ export default function ClipboardPopup() {
   );
   const translateClip = useCallback((c?: Clip) => {
     if (!c || c.kind !== "text") return;
-    api.openTranslate(c.content.trim().slice(0, 2000), false).catch(fail);
+    clipboardTranslationText(c).then((text) => api.openTranslate(text, false)).catch(fail);
   }, [fail]);
 
   const toggleWinPin = () => {
@@ -794,7 +798,7 @@ export default function ClipboardPopup() {
   let lastDay = "";
 
   return (
-    <div className={`cbp-shell${altHeld ? " alt-held" : ""}`}>
+    <div className={`cbp-shell${altHeld ? " alt-held" : ""}`} onMouseDown={keepClipboardFocus}>
       <header className="cbp-head" data-tauri-drag-region inert={overlayOpen}>
         <div className="cbp-search-box">
           <span className="cbp-search-ic">
@@ -893,7 +897,7 @@ export default function ClipboardPopup() {
         ))}
       </div>
 
-      <div className="cbp-list" ref={listRef} inert={overlayOpen}>
+      <div className="cbp-list" ref={listRef} onScroll={rows.onScroll} inert={overlayOpen}>
         {visibleItems.length === 0 && (
           <div className="empty-list" role="status">{clipboardEmptyMessage(status, query.trim(), filter !== "all")}</div>
         )}
@@ -901,7 +905,7 @@ export default function ClipboardPopup() {
         {usePinnedGroup && pinnedAll.length > 0 && (
           <div className="cb-section">
             <div className="cb-sec-title">已固定</div>
-            {pinnedShown.map((item, i) => renderRow(item, i))}
+            {pinnedShown.slice(0, rows.count).map((item, i) => renderRow(item, i))}
             {pinnedAll.length > PINNED_FOLD_LIMIT && (
               <button
                 type="button"
@@ -918,7 +922,7 @@ export default function ClipboardPopup() {
           </div>
         )}
 
-        {unpinned.map((item, rawIdx) => {
+        {unpinned.slice(0, Math.max(0, rows.count - pinnedShown.length)).map((item, rawIdx) => {
           const idx = pinnedShown.length + rawIdx;
           const label = dayLabel(item.clip.created_at);
           const header = label !== lastDay ? label : null;
@@ -1154,7 +1158,7 @@ export default function ClipboardPopup() {
                 <pre
                   className={`cb-pv-text${previewItem.cls === "code" || previewItem.cls === "url" ? " mono" : ""}`}
                 >
-                  {previewItem.clip.content}
+                  {preview?.text}
                 </pre>
               )}
             </div>
@@ -1162,7 +1166,7 @@ export default function ClipboardPopup() {
             <div className="cb-pv-foot">
               <span className="cb-pv-stat tabular">
                 {previewItem.clip.kind === "text"
-                  ? `${previewItem.clip.content.length} 字符 · ${previewItem.clip.content.split("\n").length} 行`
+                  ? preview?.stats
                   : previewItem.clip.kind === "image"
                     ? `${previewItem.clip.width ?? "?"} × ${previewItem.clip.height ?? "?"} px`
                     : summary(previewItem.clip)}

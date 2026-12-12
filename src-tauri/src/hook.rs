@@ -1,6 +1,6 @@
 //! Low-level keyboard hook that detects double-tapping a modifier key (e.g. Ctrl, Ctrl)
 //! and optionally expands global snippet keywords (e.g. `;mail`).
-use crate::{clipboard, config, input, snippets};
+use crate::{config, input, snippets};
 use std::{
     cell::RefCell,
     sync::{
@@ -24,11 +24,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// 0 = disabled, 1 = Ctrl, 2 = Alt, 3 = Shift
 static MODE: AtomicU8 = AtomicU8::new(0);
 static TX: OnceLock<mpsc::Sender<HookEvent>> = OnceLock::new();
+static INSTALL_STATUS: OnceLock<Result<(), String>> = OnceLock::new();
+
+pub fn installation_status() -> Result<(), String> {
+    INSTALL_STATUS.get().cloned().unwrap_or_else(|| Err("键盘钩子尚未启动".into()))
+}
 
 enum HookEvent {
     Toggle,
-    CancelLive,
-    Expand(usize, String),
+    CancelLive(Option<u64>),
+    Expand(isize, usize, String),
 }
 
 const MAX_PRESS_MS: u32 = 350;
@@ -43,6 +48,7 @@ struct Tap {
     last_tap: u32,
     buf: String,
     last_char_at: u32,
+    foreground: isize,
 }
 
 thread_local! {
@@ -60,41 +66,38 @@ pub fn start(app: AppHandle) {
         for ev in rx {
             match ev {
                 HookEvent::Toggle => crate::window::toggle(&app, "search"),
-                HookEvent::CancelLive => {
+                HookEvent::CancelLive(session_id) => {
                     crate::capture_live::cancel_ready_or_scroll(&app);
-                    crate::screenshot::handle_global_escape(&app);
+                    if let Some(id) = session_id {
+                        crate::screenshot::handle_global_escape(&app, id);
+                    }
                 }
-                HookEvent::Expand(len, template) => {
-                    // Don't auto-expand while typing inside Pipe's own windows.
-                    if crate::window::is_own_hwnd(&app, input::foreground_hwnd())
+                HookEvent::Expand(target, len, template) => {
+                    // Never erase text in a different window if focus changed while queued.
+                    if target == 0 || input::foreground_hwnd() != target || crate::window::is_own_hwnd(&app, target)
                         || !config::get().snippet_expand_enabled
                     {
                         continue;
                     }
                     let expanded = snippets::expand(&template);
-                    let prev_text = clipboard::read_text_bounded(256 * 1024);
-                    clipboard::suppress_for_ms(1200);
-                    if clipboard::set_text(&expanded).is_ok() {
-                        thread::sleep(Duration::from_millis(25));
-                        input::send_backspaces(len);
-                        thread::sleep(Duration::from_millis(35));
-                        input::send_ctrl_combo(0x56);
-                        if let Some(prev) = prev_text {
-                            thread::sleep(Duration::from_millis(180));
-                            clipboard::suppress_for_ms(600);
-                            let _ = clipboard::set_text(&prev);
-                        }
+                    // Let the triggering key reach the foreground application first.
+                    thread::sleep(Duration::from_millis(25));
+                    if input::foreground_hwnd() == target {
+                        input::send_snippet_expansion(len, &expanded);
                     }
                 }
             }
         }
     });
-    thread::spawn(|| unsafe {
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    thread::spawn(move || unsafe {
         let hmod = GetModuleHandleW(None).ok();
-        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod.map(|m| m.into()), 0);
-        if let Err(e) = hook {
-            eprintln!("failed to install keyboard hook: {e}");
-            return;
+        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod.map(|m| m.into()), 0) {
+            Ok(_) => { let _ = ready_tx.send(Ok(())); }
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("无法安装键盘钩子: {e}")));
+                return;
+            }
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -102,6 +105,8 @@ pub fn start(app: AppHandle) {
             DispatchMessageW(&msg);
         }
     });
+    let result = ready_rx.recv().unwrap_or_else(|e| Err(format!("键盘钩子启动失败: {e}")));
+    let _ = INSTALL_STATUS.set(result);
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -154,8 +159,10 @@ fn vk_to_ascii(vk: u32, shift: bool) -> Option<char> {
 fn on_key(vk: u32, msg: u32, time: u32) {
     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     if down && vk == 0x1B {
+        let cancelled_delay = crate::screenshot::cancel_capture_delay();
+        let session_id = if cancelled_delay { None } else { crate::screenshot::hook_session_id() };
         if let Some(tx) = TX.get() {
-            let _ = tx.send(HookEvent::CancelLive);
+            let _ = tx.send(HookEvent::CancelLive(session_id));
         }
     }
     let mode = MODE.load(Ordering::Relaxed);
@@ -200,6 +207,11 @@ fn on_key(vk: u32, msg: u32, time: u32) {
 
         // 2. Rolling ASCII buffer for snippet keyword auto-expansion
         if out.is_none() && down && !is_mod {
+            let foreground = input::foreground_hwnd();
+            if foreground != t.foreground {
+                t.buf.clear();
+                t.foreground = foreground;
+            }
             let ctrl_or_alt = unsafe {
                 (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000 != 0)
                     || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000 != 0)
@@ -221,7 +233,7 @@ fn on_key(vk: u32, msg: u32, time: u32) {
                     }
                     if let Some((len, content)) = snippets::match_suffix(&t.buf) {
                         t.buf.clear();
-                        out = Some(HookEvent::Expand(len, content));
+                        out = Some(HookEvent::Expand(foreground, len, content));
                     }
                 } else {
                     t.buf.clear();

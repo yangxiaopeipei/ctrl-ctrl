@@ -20,37 +20,57 @@ const TEMPLATES = [
   { name: "随机 UUID", keyword: ";uuid", content: "{uuid}" },
 ];
 
-export default function SnippetsView({ query, config, keyRef, showSeq, notify, enterMode, focusSearch }: ViewProps) {
-  const [items, setItems] = useState<Snippet[]>([]);
+export type SnippetDraft = { id: number | null; name: string; keyword: string; content: string };
+
+type SnippetProps = ViewProps & {
+  editing: SnippetDraft | null;
+  setEditing: (value: SnippetDraft | null) => void;
+  saving: boolean;
+  submit: () => Promise<void>;
+};
+
+export default function SnippetsView({ query, config, keyRef, showSeq, notify, enterMode, focusSearch,
+  editing, setEditing, saving, submit }: SnippetProps) {
+  const [result, setResult] = useState<{ query: string; showSeq: number; items: Snippet[]; error?: string } | null>(null);
+  const current = result?.query === query && result.showSeq === showSeq ? result : null;
+  const items = current?.items ?? [];
   const [sel, setSel] = useState(0);
-  const [editing, setEditing] = useState<null | { id: number | null; name: string; keyword: string; content: string }>(
-    null,
-  );
+
   const [preview, setPreview] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
+  const contentRef = useRef<HTMLTextAreaElement>(null);
   const loadSeq = useRef(0);
   const onHover = useHoverSelect(setSel);
 
   const load = useCallback(() => {
     const seq = ++loadSeq.current;
+    setResult(null);
     api
       .snippetList(query)
       .then((list) => {
-        if (loadSeq.current === seq) setItems(list);
+        if (loadSeq.current === seq) setResult({ query, showSeq, items: list });
       })
       .catch((e) => {
-        if (loadSeq.current === seq) notify(errText(e));
+        if (loadSeq.current === seq) {
+          const error = errText(e);
+          setResult({ query, showSeq, items: [], error });
+          notify(error);
+        }
       });
-  }, [query, notify]);
+  }, [query, showSeq, notify]);
 
   useEffect(() => {
+    if (saving) {
+      setResult(null);
+      return;
+    }
     const t = setTimeout(load, 40);
     return () => {
       clearTimeout(t);
       loadSeq.current++;
     };
-  }, [load, showSeq]);
+  }, [load, saving]);
 
   useEffect(() => setSel(0), [query, showSeq]);
   useEffect(() => {
@@ -60,14 +80,20 @@ export default function SnippetsView({ query, config, keyRef, showSeq, notify, e
 
   const cur = items[sel];
 
+  const template = editing?.content ?? cur?.content ?? "";
   useEffect(() => {
-    if (!cur) return setPreview("");
+    setPreview("");
+    if (!template) return;
     let alive = true;
-    api.snippetExpand(cur.content).then((s) => alive && setPreview(s)).catch(() => alive && setPreview(cur.content));
+    const timer = setTimeout(() => {
+      const safeTemplate = template.replaceAll("{clipboard}", "〔粘贴时读取剪贴板〕");
+      api.snippetExpand(safeTemplate).then((s) => alive && setPreview(s)).catch(() => alive && setPreview(template));
+    }, 120);
     return () => {
       alive = false;
+      clearTimeout(timer);
     };
-  }, [cur]);
+  }, [template, showSeq]);
 
   const fail = (e: unknown) => notify(errText(e));
 
@@ -75,7 +101,9 @@ export default function SnippetsView({ query, config, keyRef, showSeq, notify, e
   const copy = async (s?: Snippet) => {
     if (!s) return;
     try {
+      const seq = loadSeq.current;
       const text = await api.snippetExpand(s.content);
+      if (loadSeq.current !== seq) return;
       await api.copyText(text);
       notify("已复制展开后的文本片段");
     } catch (e) {
@@ -83,7 +111,7 @@ export default function SnippetsView({ query, config, keyRef, showSeq, notify, e
     }
   };
   const remove = (s?: Snippet) =>
-    s &&
+    s && window.confirm(`确定删除片段“${s.name}”吗？`) &&
     api.snippetDelete(s.id).then(() => {
       notify("片段已删除");
       if (editing?.id === s.id) setEditing(null);
@@ -106,28 +134,16 @@ export default function SnippetsView({ query, config, keyRef, showSeq, notify, e
     setTimeout(() => nameInputRef.current?.focus(), 20);
   };
 
-  const submit = async () => {
-    if (!editing) return;
-    try {
-      await api.snippetSave(editing.id, editing.name, editing.keyword, editing.content);
-      notify(editing.id ? "片段已更新" : "片段已创建");
-      setEditing(null);
-      load();
-      focusSearch();
-    } catch (e) {
-      fail(e);
-    }
-  };
-
   keyRef.current = (e) => {
     if (editing) {
+      if (saving) return e.key === "Escape" || (e.key === "Enter" && e.ctrlKey);
       if (e.key === "Escape") {
         setEditing(null);
         focusSearch();
         return true;
       }
       if (e.key === "Enter" && e.ctrlKey) {
-        void submit();
+        if (!e.repeat) void submit();
         return true;
       }
       return false;
@@ -165,7 +181,7 @@ export default function SnippetsView({ query, config, keyRef, showSeq, notify, e
       return true;
     }
     if (e.ctrlKey && (e.key.toLowerCase() === "d" || e.key === "Delete") && cur) {
-      remove(cur);
+      if (!e.repeat) remove(cur);
       return true;
     }
     return false;
@@ -189,9 +205,9 @@ export default function SnippetsView({ query, config, keyRef, showSeq, notify, e
       <div className="split-body clip-split">
         <div className="list-pane" ref={listRef}>
           {items.length === 0 && (
-            <div className="empty-list">
-              <div>{query ? "没有匹配的文本片段" : "还没有文本片段"}</div>
-              {!query && !editing && (
+            <div className="empty-list" role="status">
+              <div>{saving ? "正在保存片段…" : !current ? "正在加载文本片段…" : current.error ? `加载失败：${current.error}` : query ? "没有匹配的文本片段" : "还没有文本片段"}</div>
+              {current && !current.error && !query && !editing && (
                 <div className="tpl-row">
                   {TEMPLATES.map((t) => (
                     <button key={t.name} type="button" className="link-pill" onClick={() => startNew(t)}>
@@ -237,26 +253,28 @@ export default function SnippetsView({ query, config, keyRef, showSeq, notify, e
         <div className="preview-pane">
           {editing ? (
             <div
-              className="snip-editor"
+              className="snip-editor" aria-busy={saving}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing) return;
                 if (e.key === "Escape") {
                   e.preventDefault();
                   e.stopPropagation();
-                  setEditing(null);
-                  focusSearch();
+                  if (!saving) {
+                    setEditing(null);
+                    focusSearch();
+                  }
                 } else if (e.key === "Enter" && e.ctrlKey) {
                   e.preventDefault();
                   e.stopPropagation();
-                  submit();
+                  if (!e.repeat) void submit();
                 }
               }}
             >
               <div className="pv-header">
                 <span className="pv-pill tone-indigo">{editing.id ? "编辑片段" : "新建片段"}</span>
-                <span className="pv-title">支持动态变量 {"{date}"} {"{time}"} {"{datetime}"} {"{uuid}"} {"{clipboard}"}</span>
+                <span className="pv-title">缩写限 2–32 个 ASCII 字符；依赖键盘布局，输入法组合输入可能无法触发</span>
               </div>
-              <div className="snip-form">
+              <div className="snip-form" inert={saving}>
                 <div className="snip-row-2">
                   <input
                     ref={nameInputRef}
@@ -272,23 +290,34 @@ export default function SnippetsView({ query, config, keyRef, showSeq, notify, e
                   />
                 </div>
                 <textarea
+                  ref={contentRef}
                   className="mono"
                   placeholder="输入片段正文，可插入 {date}、{time}、{datetime}、{timestamp}、{uuid}、{clipboard}"
                   value={editing.content}
                   onChange={(e) => setEditing({ ...editing, content: e.target.value })}
                 />
                 <div className="snip-vars">
-                  {["{date}", "{time}", "{datetime}", "{uuid}", "{clipboard}"].map((v) => (
+                  {["{date}", "{time}", "{datetime}", "{timestamp}", "{uuid}", "{clipboard}"].map((v) => (
                     <button
                       key={v}
                       type="button"
                       className="chip-mini mono"
-                      onClick={() => setEditing({ ...editing, content: editing.content + v })}
+                      onClick={() => {
+                        const el = contentRef.current;
+                        if (!el) return;
+                        el.setRangeText(v, el.selectionStart, el.selectionEnd, "end");
+                        setEditing({ ...editing, content: el.value });
+                        el.focus();
+                      }}
                     >
                       +{v}
                     </button>
                   ))}
                 </div>
+                {editing.content.includes("{") && <div className="snip-preview">
+                  <strong>展开预览</strong>
+                  <pre>{preview}</pre>
+                </div>}
               </div>
             </div>
           ) : cur ? (
@@ -354,11 +383,11 @@ export default function SnippetsView({ query, config, keyRef, showSeq, notify, e
         actions={
           editing
             ? [
-                { keycap: "Ctrl+↵", label: "保存片段", primary: true, onClick: submit },
+                { keycap: "Ctrl+↵", label: saving ? "保存片段中…" : "保存片段", primary: true, onClick: saving ? undefined : submit },
                 {
                   keycap: "Esc",
                   label: "取消编辑",
-                  onClick: () => {
+                  onClick: saving ? undefined : () => {
                     setEditing(null);
                     focusSearch();
                   },
@@ -368,7 +397,7 @@ export default function SnippetsView({ query, config, keyRef, showSeq, notify, e
                 { keycap: "Ctrl+N", label: "新建", onClick: () => startNew() },
                 { keycap: "Ctrl+E", label: "编辑", onClick: cur ? () => startEdit(cur) : undefined },
                 { keycap: "Ctrl+C", label: "复制", onClick: cur ? () => copy(cur) : undefined },
-                { keycap: "Ctrl+D", label: "删除", onClick: cur ? () => remove(cur) : undefined },
+                { keycap: "Ctrl+D", label: "删除", danger: true, onClick: cur ? () => remove(cur) : undefined },
                 { keycap: "↵", label: "展开并粘贴", primary: true, onClick: cur ? () => paste(cur) : undefined },
                 {
                   keycap: "Esc",

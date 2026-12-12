@@ -1,26 +1,28 @@
 //! Clipboard history: watcher, storage (SQLite), thumbnails and write-back.
 use crate::{config, db, icons, input, paths};
 use rusqlite::{params, Connection};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
-    borrow::Cow,
-    ffi::c_void,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicI64, Ordering},
+    sync::{LazyLock, Mutex, MutexGuard, mpsc},
     thread,
     time::Duration,
 };
 use tauri::{AppHandle, Emitter};
 use windows::core::w;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, TranslateMessage,
+    HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE,
+};
 
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
@@ -31,13 +33,16 @@ const MAX_IMAGE_RGBA_BYTES: usize = 64 * 1024 * 1024;
 const THUMB_TARGET_W: usize = 720;
 const THUMB_TARGET_H: usize = 240;
 const THUMB_MAX_LONG_SIDE: usize = 2400;
-const PREVIEW_CHARS: usize = 5000;
+const PREVIEW_CHARS: usize = 2048;
 
-static SUPPRESS_UNTIL: AtomicI64 = AtomicI64::new(0);
+// Keep image files and their database references in sync across capture and deletion.
+static IMAGE_STORAGE: Mutex<()> = Mutex::new(());
+// File-list writes use a temporary HWND. Remember their exact clipboard sequence
+// while that HWND is still alive so an unknown owner is never guessed.
+static OWN_FILE_SEQUENCE: Mutex<u32> = Mutex::new(0);
 
-/// Temporarily suppresses clipboard history capture (e.g. during snippet auto-expansion).
-pub fn suppress_for_ms(ms: i64) {
-    SUPPRESS_UNTIL.store(paths::now_ms().saturating_add(ms), Ordering::SeqCst);
+fn lock_image_storage() -> MutexGuard<'static, ()> {
+    IMAGE_STORAGE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -47,6 +52,7 @@ pub struct Clip {
     pub kind: String,
     /// text, PNG path for images, newline separated paths for files
     pub content: String,
+    pub text_chars: Option<usize>,
     pub source: Option<String>,
     pub created_at: i64,
     pub pinned: bool,
@@ -62,6 +68,88 @@ pub struct ClipStats {
     pub disk_bytes: u64,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct ClipboardControls {
+    pub paused_until: i64,
+    pub excluded_apps: Vec<String>,
+}
+
+fn valid_controls(settings: &ClipboardControls) -> bool {
+    settings.paused_until >= -1 && settings.excluded_apps.len() <= 200
+        && settings.excluded_apps.iter().all(|s| s.len() <= 260)
+}
+
+fn parse_controls(data: &[u8]) -> ClipboardControls {
+    match serde_json::from_slice::<ClipboardControls>(data) {
+        Ok(settings) if valid_controls(&settings) => settings,
+        _ => ClipboardControls { paused_until: -1, excluded_apps: Vec::new() },
+    }
+}
+
+fn load_controls(path: &Path) -> ClipboardControls {
+    match std::fs::read(path) {
+        Ok(data) => parse_controls(&data),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ClipboardControls::default(),
+        Err(_) => ClipboardControls { paused_until: -1, excluded_apps: Vec::new() },
+    }
+}
+
+static CONTROLS: LazyLock<Mutex<ClipboardControls>> = LazyLock::new(|| {
+    Mutex::new(load_controls(&paths::data_dir().join("clipboard-controls.json")))
+});
+
+fn controls() -> ClipboardControls {
+    CONTROLS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn capture_allowed(settings: &ClipboardControls, source: Option<&str>, now: i64) -> bool {
+    if settings.paused_until == -1 || settings.paused_until > now { return false; }
+    let normalize = |s: &str| s.rsplit(['\\', '/']).next().unwrap_or(s).trim().to_lowercase().trim_end_matches(".exe").to_owned();
+    !source.map(|s| settings.excluded_apps.iter().any(|app| normalize(app) == normalize(s))).unwrap_or(false)
+}
+
+fn merge_controls(current: &ClipboardControls, paused_until: Option<i64>, excluded_apps: Option<Vec<String>>) -> Result<ClipboardControls, String> {
+    let next = ClipboardControls {
+        paused_until: paused_until.unwrap_or(current.paused_until),
+        excluded_apps: excluded_apps.map(|apps| apps.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_else(|| current.excluded_apps.clone()),
+    };
+    if !valid_controls(&next) { return Err("剪贴板设置无效".into()); }
+    Ok(next)
+}
+
+#[tauri::command]
+pub fn clipboard_controls_get() -> ClipboardControls { controls() }
+
+#[tauri::command]
+pub fn clipboard_controls_set(app: AppHandle, paused_until: Option<i64>, excluded_apps: Option<Vec<String>>) -> Result<(), String> {
+    let mut current = CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+    let next = merge_controls(&current, paused_until, excluded_apps)?;
+    let data = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+    config::atomic_write(&paths::data_dir().join("clipboard-controls.json"), &data)?;
+    *current = next;
+    let _ = app.emit("clipboard-controls-changed", ());
+    Ok(())
+}
+
+fn clipboard_notifications() -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || unsafe {
+        let Ok(hwnd) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0),
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) else { return };
+        if AddClipboardFormatListener(hwnd).is_ok() {
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.message == WM_CLIPBOARDUPDATE { let _ = tx.try_send(()); }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = RemoveClipboardFormatListener(hwnd);
+        }
+        let _ = DestroyWindow(hwnd);
+    });
+    rx
+}
+
 pub fn start_watcher(app: AppHandle) {
     // Periodic cleanup thread: runs once on startup and every hour afterwards.
     let app_clean = app.clone();
@@ -75,61 +163,81 @@ pub fn start_watcher(app: AppHandle) {
     });
 
     thread::spawn(move || {
+        let notifications = clipboard_notifications();
         let mut last = unsafe { GetClipboardSequenceNumber() };
         let exclude =
             unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
         let can_history =
             unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
         loop {
-            thread::sleep(Duration::from_millis(350));
+            if matches!(notifications.recv_timeout(Duration::from_millis(350)), Err(mpsc::RecvTimeoutError::Disconnected)) {
+                thread::sleep(Duration::from_millis(350));
+            }
             let seq = unsafe { GetClipboardSequenceNumber() };
-            if seq == last {
+            if seq == 0 || seq == last {
                 continue;
             }
-            last = seq;
-            if paths::now_ms() < SUPPRESS_UNTIL.load(Ordering::SeqCst) {
-                continue;
-            }
-            if !config::get().clipboard_enabled {
+            if !config::get().clipboard_enabled || exclude == 0 || can_history == 0 {
+                last = seq;
                 continue;
             }
             thread::sleep(Duration::from_millis(60));
-            // Password managers mark sensitive content with these formats.
-            if exclude != 0 && unsafe { IsClipboardFormatAvailable(exclude) }.is_ok() {
-                continue;
-            }
-            if can_history != 0 && is_history_disallowed(can_history) {
-                continue;
-            }
-            match capture() {
-                Ok(true) => {
+            // A locked clipboard is retried on the next poll, including its privacy check.
+            match capture_checked(seq, || history_permission(exclude, can_history), || unsafe { GetClipboardSequenceNumber() }, capture) {
+                Ok(Some(true)) => {
+                    last = seq;
                     let _ = app.emit("clipboard-changed", ());
                 }
-                Ok(false) => {}
-                Err(e) => eprintln!("clipboard capture failed: {e}"),
+                Ok(Some(false)) => last = seq,
+                Ok(None) => {},
+                Err(e) => { last = seq; eprintln!("clipboard capture failed: {e}"); }
             }
         }
     });
 }
 
-fn is_history_disallowed(fmt: u32) -> bool {
+fn capture_checked(
+    seq: u32,
+    permission: impl FnOnce() -> Option<bool>,
+    current_sequence: impl FnOnce() -> u32,
+    capture_clipboard: impl FnOnce(u32) -> Result<Option<bool>, String>,
+) -> Result<Option<bool>, String> {
+    match permission() {
+        None => Ok(None),
+        Some(false) => Ok(Some(false)),
+        Some(true) if current_sequence() == seq => capture_clipboard(seq),
+        Some(true) => Ok(Some(false)),
+    }
+}
+
+fn history_permission(exclude: u32, fmt: u32) -> Option<bool> {
     unsafe {
-        if IsClipboardFormatAvailable(fmt).is_err() || !open_clipboard() {
-            return false;
+        if !open_clipboard(None) {
+            return None;
         }
-        let mut disallowed = false;
-        if let Ok(h) = GetClipboardData(fmt) {
+        let disallowed = if IsClipboardFormatAvailable(exclude).is_ok() {
+            true
+        } else if IsClipboardFormatAvailable(fmt).is_err() {
+            false
+        } else if let Ok(h) = GetClipboardData(fmt) {
             let hg = HGLOBAL(h.0);
-            if GlobalSize(hg) >= 4 {
+            if GlobalSize(hg) < 4 {
+                true
+            } else {
                 let ptr = GlobalLock(hg) as *const u32;
-                if !ptr.is_null() {
-                    disallowed = ptr.read_unaligned() == 0;
+                if ptr.is_null() {
+                    true
+                } else {
+                    let disallowed = ptr.read_unaligned() == 0;
                     let _ = GlobalUnlock(hg);
+                    disallowed
                 }
             }
-        }
+        } else {
+            true
+        };
         let _ = CloseClipboard();
-        disallowed
+        Some(!disallowed)
     }
 }
 
@@ -137,7 +245,7 @@ fn is_history_disallowed(fmt: u32) -> bool {
 fn clipboard_unicode_bytes() -> Option<usize> {
     unsafe {
         IsClipboardFormatAvailable(CF_UNICODETEXT).ok()?;
-        if !open_clipboard() {
+        if !open_clipboard(None) {
             return None;
         }
         let size = GetClipboardData(CF_UNICODETEXT)
@@ -247,7 +355,7 @@ fn downscale_rgba(w: usize, h: usize, rgba: &[u8], tw: usize, th: usize) -> Vec<
     }
     let x_taps = build_taps(w, tw);
     let y_taps = build_taps(h, th);
-    let opaque = rgba.chunks_exact(4).all(|p| p[3] == 255);
+    let opaque = rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
 
     // Pass 1: horizontal (w x h -> tw x h) in premultiplied float space.
     let mut tmp = vec![[0.0f32; 4]; tw * h];
@@ -334,37 +442,103 @@ fn md5_image_hex(w: usize, h: usize, rgba: &[u8]) -> String {
     format!("i{:x}", ctx.compute())
 }
 
-fn capture() -> Result<bool, String> {
-    let source = input::foreground_process_name();
-    if let Some(files) = read_file_list() {
+fn clipboard_owner_process() -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    unsafe {
+        let owner = GetClipboardOwner().ok()?;
+        let mut pid = 0;
+        GetWindowThreadProcessId(owner, Some(&mut pid));
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let result = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(process);
+        result.ok()?;
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned())
+    }
+}
+
+fn attributed_owner(expected_seq: u32, own_seq: u32, owner: Option<String>, own_process: impl FnOnce() -> Option<String>) -> Option<String> {
+    if same_clipboard_sequence(own_seq, expected_seq) {
+        own_process()
+    } else {
+        owner
+    }
+}
+
+fn capture_source(settings: &ClipboardControls, owner: Option<String>, foreground: impl FnOnce() -> Option<String>) -> Option<Option<String>> {
+    // An unknown owner cannot safely be attributed to a foreground application
+    // when exclusions are enabled.
+    if owner.is_none() && !settings.excluded_apps.is_empty() {
+        None
+    } else {
+        Some(owner.or_else(foreground))
+    }
+}
+
+fn capture(expected_seq: u32) -> Result<Option<bool>, String> {
+    let settings = CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+    let own_seq = *OWN_FILE_SEQUENCE.lock().unwrap_or_else(|e| e.into_inner());
+    let owner = attributed_owner(expected_seq, own_seq, clipboard_owner_process(), || {
+        std::env::current_exe().ok()?.file_stem().map(|s| s.to_string_lossy().into_owned())
+    });
+    let Some(source) = capture_source(&settings, owner, input::foreground_process_name) else {
+        return Ok(Some(false));
+    };
+    if !capture_allowed(&settings, source.as_deref(), paths::now_ms()) {
+        return Ok(Some(false));
+    }
+    let files = match read_file_list() { Ok(files) => files, Err(()) => return Ok(None) };
+    if let Some(files) = files {
         if !files.is_empty() {
+            if unsafe { GetClipboardSequenceNumber() } != expected_seq {
+                return Ok(Some(false));
+            }
             let content = files.join("\n");
             let hash = md5_hex("f", &content);
-            return store("files", &content, &hash, source, None, None);
+            return store("files", &content, &hash, source, None, None).map(Some);
         }
     }
-    if let Some(utf16_bytes) = clipboard_unicode_bytes() {
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok() {
+        let Some(utf16_bytes) = clipboard_unicode_bytes() else { return Ok(None) };
         if utf16_bytes > MAX_TEXT_BYTES.saturating_mul(2) {
-            return Ok(false);
+            return Ok(Some(false));
         }
     }
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    if let Ok(text) = cb.get_text() {
+    let text = match cb.get_text() {
+        Ok(text) => Some(text),
+        Err(arboard::Error::ClipboardOccupied) => return Ok(None),
+        Err(_) => None,
+    };
+    if let Some(text) = text {
         if !text.trim().is_empty() {
             if text.len() > MAX_TEXT_BYTES {
-                return Ok(false);
+                return Ok(Some(false));
+            }
+            if unsafe { GetClipboardSequenceNumber() } != expected_seq {
+                return Ok(Some(false));
             }
             let hash = md5_hex("t", &text);
-            return store("text", &text, &hash, source, None, None);
+            return store("text", &text, &hash, source, None, None).map(Some);
         }
     }
-    if let Ok(img) = cb.get_image() {
+    let image = match cb.get_image() {
+        Ok(image) => Some(image),
+        Err(arboard::Error::ClipboardOccupied) => return Ok(None),
+        Err(_) => None,
+    };
+    if let Some(img) = image {
         let expected = img
             .width
             .checked_mul(img.height)
             .and_then(|n| n.checked_mul(4));
         let Some(rgba_len) = expected else {
-            return Ok(false);
+            return Ok(Some(false));
         };
         if img.width == 0
             || img.height == 0
@@ -373,10 +547,14 @@ fn capture() -> Result<bool, String> {
             || rgba_len > MAX_IMAGE_RGBA_BYTES
             || img.bytes.len() < rgba_len
         {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let rgba = &img.bytes[..rgba_len];
         let hash = md5_image_hex(img.width, img.height, rgba);
+        let _storage = lock_image_storage();
+        if unsafe { GetClipboardSequenceNumber() } != expected_seq {
+            return Ok(Some(false));
+        }
         let path = paths::sub("clips").join(format!("{hash}.png"));
         if !path.exists() {
             let png = icons::encode_png(img.width as u32, img.height as u32, rgba)
@@ -392,19 +570,32 @@ fn capture() -> Result<bool, String> {
                 }
             }
         }
-        return store(
+        return store_locked(
             "image",
             &path.to_string_lossy(),
             &hash,
             source,
             Some(img.width as i64),
             Some(img.height as i64),
-        );
+        ).map(Some);
     }
-    Ok(false)
+    Ok(Some(false))
 }
 
 fn store(
+    kind: &str,
+    content: &str,
+    hash: &str,
+    source: Option<String>,
+    width: Option<i64>,
+    height: Option<i64>,
+) -> Result<bool, String> {
+    let _storage = lock_image_storage();
+    store_locked(kind, content, hash, source, width, height)
+}
+
+// Caller holds IMAGE_STORAGE through both the database update and file deletion.
+fn store_locked(
     kind: &str,
     content: &str,
     hash: &str,
@@ -481,6 +672,7 @@ fn trim(c: &Connection, max: u32, retention_days: u32) -> rusqlite::Result<(usiz
 
 /// Enforces both retention days and max count, and removes orphan PNG files in clips/.
 pub fn cleanup_now() -> Result<usize, String> {
+    let _storage = lock_image_storage();
     let cfg = config::get();
     let max = cfg.clipboard_max.clamp(10, 10_000);
     let days = cfg.clipboard_retention_days;
@@ -551,10 +743,11 @@ fn row_to_clip(r: &rusqlite::Row) -> rusqlite::Result<Clip> {
         pinned: r.get::<_, i64>(5)? != 0,
         width: r.get(6)?,
         height: r.get(7)?,
+        text_chars: r.get(8)?,
     })
 }
 
-const COLS: &str = "id, kind, content, source, created_at, pinned, width, height";
+const COLS: &str = "source, created_at, pinned, width, height, CASE WHEN kind = 'text' THEN length(content) END";
 
 fn escape_like(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -567,32 +760,26 @@ fn escape_like(s: &str) -> String {
     out
 }
 
-pub fn list(query: &str, limit: u32) -> Result<Vec<Clip>, String> {
+pub fn list(query: &str, limit: Option<u32>) -> Result<Vec<Clip>, String> {
+    db::with(|c| list_rows(c, query, limit))
+}
+
+fn list_rows(c: &Connection, query: &str, limit: Option<u32>) -> rusqlite::Result<Vec<Clip>> {
     let q = escape_like(query.trim());
-    db::with(|c| {
-        let mut st = c.prepare(&format!(
-            "SELECT {COLS} FROM clips
+    let mut st = c.prepare(&format!(
+            "SELECT id, kind, CASE WHEN kind = 'text' THEN substr(content, 1, {PREVIEW_CHARS}) ELSE content END, {COLS} FROM clips
              WHERE (?1 = '' OR (kind != 'image' AND content LIKE '%' || ?1 || '%' ESCAPE '\\')
                     OR source LIKE '%' || ?1 || '%' ESCAPE '\\')
-             ORDER BY created_at DESC LIMIT ?2"
-        ))?;
-        let rows = st.query_map(params![q, limit], row_to_clip)?;
-        Ok(rows
-            .flatten()
-            .map(|mut clip| {
-                if clip.kind == "text" && clip.content.chars().count() > PREVIEW_CHARS {
-                    clip.content = clip.content.chars().take(PREVIEW_CHARS).collect();
-                }
-                clip
-            })
-            .collect())
-    })
+             ORDER BY created_at DESC, id DESC LIMIT ?2"
+    ))?;
+    let rows = st.query_map(params![q, limit.map(i64::from).unwrap_or(-1)], row_to_clip)?;
+    rows.collect()
 }
 
 pub fn get(id: i64) -> Result<Clip, String> {
     db::with(|c| {
         c.query_row(
-            &format!("SELECT {COLS} FROM clips WHERE id = ?1"),
+            &format!("SELECT id, kind, content, {COLS} FROM clips WHERE id = ?1"),
             [id],
             row_to_clip,
         )
@@ -601,6 +788,7 @@ pub fn get(id: i64) -> Result<Clip, String> {
 
 /// Returns a clipboard image as a PNG data URL so previews never depend on assetProtocol scope.
 pub fn image_data_url(id: i64) -> Result<String, String> {
+    let _storage = lock_image_storage();
     let clip = get(id)?;
     if clip.kind != "image" {
         return Err("不是图片条目".into());
@@ -612,6 +800,7 @@ pub fn image_data_url(id: i64) -> Result<String, String> {
 /// Returns a crisp HiDPI thumbnail PNG data URL for list/grid views; lazily generates and caches it.
 /// Uses the original PNG directly when the image is already small enough not to need downscaling.
 pub fn thumb_data_url(id: i64) -> Result<String, String> {
+    let _storage = lock_image_storage();
     let clip = get(id)?;
     if clip.kind != "image" {
         return Err("不是图片条目".into());
@@ -638,6 +827,7 @@ pub fn thumb_data_url(id: i64) -> Result<String, String> {
 }
 
 pub fn delete(id: i64) -> Result<(), String> {
+    let _storage = lock_image_storage();
     let clip = get(id)?;
     db::with(|c| c.execute("DELETE FROM clips WHERE id = ?1", [id]).map(|_| ()))?;
     if clip.kind == "image" {
@@ -658,6 +848,7 @@ pub fn set_pinned(id: i64, pinned: bool) -> Result<(), String> {
 
 /// Removes all unpinned items.
 pub fn clear() -> Result<(), String> {
+    let _storage = lock_image_storage();
     let images: Vec<String> = db::with(|c| {
         let mut st = c.prepare("SELECT content FROM clips WHERE pinned = 0 AND kind = 'image'")?;
         let rows = st.query_map([], |r| r.get(0))?;
@@ -671,42 +862,267 @@ pub fn clear() -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+pub fn clipboard_remove_items(app: AppHandle, ids: Vec<i64>, include_pinned: bool) -> Result<usize, String> {
+    if ids.len() > 10_000 { return Err("选择的条目过多".into()); }
+    let _storage = lock_image_storage();
+    let (count, images) = db::with(|c| {
+        let tx = c.unchecked_transaction()?;
+        let mut count = 0;
+        let mut images = Vec::new();
+        for id in ids {
+            let clip = tx.query_row("SELECT kind, content, pinned FROM clips WHERE id = ?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)));
+            match clip {
+                Ok((kind, content, pinned)) if include_pinned || pinned == 0 => {
+                    count += tx.execute("DELETE FROM clips WHERE id = ?1", [id])?;
+                    if kind == "image" { images.push(content); }
+                }
+                Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => {},
+                Err(e) => return Err(e),
+            }
+        }
+        tx.commit()?;
+        Ok((count, images))
+    })?;
+    for path in images { remove_image_files(&path); }
+    if count > 0 { let _ = app.emit("clipboard-changed", ()); }
+    Ok(count)
+}
+
+#[tauri::command]
+pub fn clipboard_clear_scope(app: AppHandle, include_pinned: bool) -> Result<usize, String> {
+    let _storage = lock_image_storage();
+    let (count, images) = db::with(|c| {
+        let tx = c.unchecked_transaction()?;
+        let images = {
+            let mut st = tx.prepare("SELECT content FROM clips WHERE kind = 'image' AND (?1 OR pinned = 0)")?;
+            let rows = st.query_map([include_pinned], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let count = tx.execute("DELETE FROM clips WHERE ?1 OR pinned = 0", [include_pinned])?;
+        tx.commit()?;
+        Ok((count, images))
+    })?;
+    for path in images { remove_image_files(&path); }
+    if count > 0 { let _ = app.emit("clipboard-changed", ()); }
+    Ok(count)
+}
+
+#[tauri::command]
+pub fn clipboard_edit_text(app: AppHandle, id: i64, text: String) -> Result<(), String> {
+    if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES || text.contains('\0') {
+        return Err("文本为空或过大".into());
+    }
+    let hash = md5_hex("t", &text);
+    db::with(|c| {
+        let n = c.execute("UPDATE clips SET content = ?1, hash = ?2, created_at = MAX(created_at + 1, ?3) WHERE id = ?4 AND kind = 'text'", params![text, hash, paths::now_ms(), id])?;
+        if n == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+        Ok(())
+    })?;
+    let _ = app.emit("clipboard-changed", ());
+    Ok(())
+}
+
+/// Writes sensitive text together with Windows clipboard privacy markers in one transaction.
+#[tauri::command]
+pub async fn write_sensitive_text(
+    text: String,
+    paste: bool,
+    app: AppHandle,
+    win: tauri::WebviewWindow,
+) -> Result<(), String> {
+    let label = win.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let write = || {
+            let sequence = set_sensitive_text(&text)?;
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(60));
+                clear_if_sequence(sequence);
+            });
+            Ok(sequence)
+        };
+        if paste { crate::window::paste_from_window(&app, &label, write) }
+        else { write().map(|_| ()) }
+    }).await.map_err(|e| e.to_string())?
+}
+
+fn set_sensitive_text(text: &str) -> Result<u32, String> {
+    if text.contains('\0') || text.len() > MAX_TEXT_BYTES {
+        return Err("剪贴板文本无效或过大".into());
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+        let cloud = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
+        if exclude == 0 || history == 0 || cloud == 0 {
+            return Err("无法注册剪贴板隐私格式".into());
+        }
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0),
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None,
+        ).map_err(|e| e.to_string())?;
+        if !open_clipboard(Some(hwnd)) {
+            let _ = DestroyWindow(hwnd);
+            return Err("无法打开剪贴板".into());
+        }
+        let result = (|| -> Result<u32, String> {
+            EmptyClipboard().map_err(|e| e.to_string())?;
+            // Install the privacy markers before the text while the clipboard is locked.
+            for (format, bytes) in [
+                (exclude, 0u32.to_ne_bytes().to_vec()),
+                (history, 0u32.to_ne_bytes().to_vec()),
+                (cloud, 0u32.to_ne_bytes().to_vec()),
+                (CF_UNICODETEXT, wide.iter().flat_map(|v| v.to_ne_bytes()).collect()),
+            ] {
+                let mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()).map_err(|e| e.to_string())?;
+                let ptr = GlobalLock(mem) as *mut u8;
+                if ptr.is_null() {
+                    let _ = GlobalFree(Some(mem));
+                    return Err("内存分配失败".into());
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                let _ = GlobalUnlock(mem);
+                if let Err(e) = SetClipboardData(format, Some(HANDLE(mem.0))) {
+                    let _ = GlobalFree(Some(mem));
+                    return Err(e.to_string());
+                }
+            }
+            Ok(GetClipboardSequenceNumber())
+        })();
+        if result.is_err() { let _ = EmptyClipboard(); }
+        let _ = CloseClipboard();
+        let _ = DestroyWindow(hwnd);
+        result
+    }
+}
+
+fn same_clipboard_sequence(expected: u32, current: u32) -> bool {
+    expected != 0 && current == expected
+}
+
+fn clear_if_sequence(sequence: u32) {
+    if sequence == 0 { return; }
+    unsafe {
+        for _ in 0..25 {
+            if !same_clipboard_sequence(sequence, GetClipboardSequenceNumber()) { return; }
+            if open_clipboard(None) {
+                if same_clipboard_sequence(sequence, GetClipboardSequenceNumber()) {
+                    let _ = EmptyClipboard();
+                }
+                let _ = CloseClipboard();
+                return;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
 pub fn set_text(text: &str) -> Result<(), String> {
-    arboard::Clipboard::new()
-        .and_then(|mut c| c.set_text(text.to_string()))
+    arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string()))
         .map_err(|e| format!("写入剪贴板失败: {e}"))
 }
 
-/// Puts a history item back on the system clipboard.
-pub fn write(clip: &Clip) -> Result<(), String> {
-    match clip.kind.as_str() {
-        "image" => {
-            let (w, h, bytes) = decode_png(&clip.content)?;
-            arboard::Clipboard::new()
-                .and_then(|mut c| {
-                    c.set_image(arboard::ImageData {
-                        width: w,
-                        height: h,
-                        bytes: Cow::Owned(bytes),
-                    })
-                })
-                .map_err(|e| format!("写入剪贴板失败: {e}"))
-        }
-        "files" => {
-            let paths: Vec<&str> = clip.content.lines().filter(|l| !l.is_empty()).collect();
-            set_file_list(&paths)
-        }
-        _ => set_text(&clip.content),
+pub fn set_text_sequence(text: &str) -> Result<u32, String> {
+    if text.contains('\0') || text.len() > MAX_TEXT_BYTES { return Err("剪贴板文本无效或过大".into()); }
+    let bytes: Vec<u8> = text.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_ne_bytes).collect();
+    write_format_sequence(CF_UNICODETEXT, &bytes)
+}
+
+fn write_format_sequence(format: u32, bytes: &[u8]) -> Result<u32, String> {
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()).map_err(|e| e.to_string())?;
+        let ptr = GlobalLock(mem) as *mut u8;
+        if ptr.is_null() { let _ = GlobalFree(Some(mem)); return Err("内存分配失败".into()); }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        let _ = GlobalUnlock(mem);
+        let hwnd = match CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) {
+            Ok(hwnd) => hwnd,
+            Err(e) => { let _ = GlobalFree(Some(mem)); return Err(e.to_string()); }
+        };
+        let mut own_seq = OWN_FILE_SEQUENCE.lock().unwrap_or_else(|e| e.into_inner());
+        if !open_clipboard(Some(hwnd)) { let _ = DestroyWindow(hwnd); let _ = GlobalFree(Some(mem)); return Err("无法打开剪贴板".into()); }
+        let result = EmptyClipboard().and_then(|_| SetClipboardData(format, Some(HANDLE(mem.0))));
+        let sequence = if result.is_ok() { GetClipboardSequenceNumber() } else { 0 };
+        *own_seq = sequence;
+        let _ = CloseClipboard();
+        let _ = DestroyWindow(hwnd);
+        if result.is_err() { let _ = GlobalFree(Some(mem)); }
+        result.map_err(|e| e.to_string())?;
+        Ok(sequence)
     }
+}
+
+enum ClipboardSnapshot {
+    Image(usize, usize, Vec<u8>),
+    Files(String),
+    Text(String),
+}
+
+fn snapshot_with<T>(lock: &Mutex<()>, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _storage = lock.lock().unwrap_or_else(|e| e.into_inner());
+    read()
+}
+
+/// Reads the row and image together before releasing storage for clipboard I/O.
+pub fn write_id(id: i64) -> Result<(), String> { write_id_inner(id, false).map(|_| ()) }
+
+pub fn write_id_sequence(id: i64) -> Result<u32, String> { write_id_inner(id, true) }
+
+fn write_id_inner(id: i64, for_paste: bool) -> Result<u32, String> {
+    let snapshot = snapshot_with(&IMAGE_STORAGE, || {
+        let clip = get(id)?;
+        match clip.kind.as_str() {
+            "image" => {
+                let (w, h, bytes) = decode_png(&clip.content)?;
+                Ok(ClipboardSnapshot::Image(w, h, bytes))
+            }
+            "files" => Ok(ClipboardSnapshot::Files(clip.content)),
+            _ => Ok(ClipboardSnapshot::Text(clip.content)),
+        }
+    })?;
+    match snapshot {
+        ClipboardSnapshot::Image(w, h, bytes) if !for_paste => {
+            arboard::Clipboard::new().and_then(|mut c| c.set_image(arboard::ImageData {
+                width: w, height: h, bytes: std::borrow::Cow::Owned(bytes),
+            })).map(|_| 0).map_err(|e| format!("写入剪贴板失败: {e}"))
+        }
+        ClipboardSnapshot::Image(w, h, bytes) => write_format_sequence(17, &image_dib(w, h, &bytes)),
+        ClipboardSnapshot::Text(content) if !for_paste => set_text(&content).map(|_| 0),
+        ClipboardSnapshot::Files(content) => {
+            let paths: Vec<&str> = content.lines().filter(|l| !l.is_empty()).collect();
+            set_file_list_sequence(&paths)
+        }
+        ClipboardSnapshot::Text(content) => set_text_sequence(&content),
+    }
+}
+
+fn image_dib(w: usize, h: usize, bytes: &[u8]) -> Vec<u8> {
+    let mut dib = vec![0u8; 124 + bytes.len()];
+    for (offset, value) in [(0, 124u32), (4, w as u32), (8, h as u32), (16, 3), (20, bytes.len() as u32), (40, 0x00ff0000), (44, 0x0000ff00), (48, 0x000000ff), (52, 0xff000000), (56, 0x73524742)] {
+        dib[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+    for y in 0..h {
+        for x in 0..w {
+            let src = ((h - 1 - y) * w + x) * 4;
+            let dst = 124 + (y * w + x) * 4;
+            dib[dst..dst + 4].copy_from_slice(&[bytes[src + 2], bytes[src + 1], bytes[src], bytes[src + 3]]);
+        }
+    }
+    dib
 }
 
 fn decode_png(path: &str) -> Result<(usize, usize, Vec<u8>), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("图片不存在: {e}"))?;
-    let mut decoder = png::Decoder::new(file);
-    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-    let out_size = reader.output_buffer_size();
-    if out_size > MAX_IMAGE_RGBA_BYTES {
+    let out_size = reader.output_buffer_size().ok_or("图片尺寸过大，拒绝解码")?;
+    let info = reader.info();
+    if u64::from(info.width) * u64::from(info.height) > (MAX_IMAGE_RGBA_BYTES / 4) as u64 {
         return Err("图片尺寸过大，拒绝解码".into());
     }
     let mut buf = vec![0; out_size];
@@ -715,17 +1131,18 @@ fn decode_png(path: &str) -> Result<(usize, usize, Vec<u8>), String> {
     let rgba = match info.color_type {
         png::ColorType::Rgba => buf,
         png::ColorType::Rgb => buf
-            .chunks_exact(3)
-            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .as_chunks::<3>().0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, 255])
             .collect(),
         _ => return Err("不支持的图片格式".into()),
     };
     Ok((info.width as usize, info.height as usize, rgba))
 }
 
-fn open_clipboard() -> bool {
+fn open_clipboard(owner: Option<HWND>) -> bool {
     for _ in 0..10 {
-        if unsafe { OpenClipboard(None) }.is_ok() {
+        if unsafe { OpenClipboard(owner) }.is_ok() {
             return true;
         }
         thread::sleep(Duration::from_millis(20));
@@ -733,11 +1150,13 @@ fn open_clipboard() -> bool {
     false
 }
 
-fn read_file_list() -> Option<Vec<String>> {
+fn read_file_list() -> Result<Option<Vec<String>>, ()> {
     unsafe {
-        IsClipboardFormatAvailable(CF_HDROP).ok()?;
-        if !open_clipboard() {
-            return None;
+        if IsClipboardFormatAvailable(CF_HDROP).is_err() {
+            return Ok(None);
+        }
+        if !open_clipboard(None) {
+            return Err(());
         }
         let mut out = vec![];
         if let Ok(h) = GetClipboardData(CF_HDROP) {
@@ -751,7 +1170,7 @@ fn read_file_list() -> Option<Vec<String>> {
             }
         }
         let _ = CloseClipboard();
-        Some(out)
+        Ok(Some(out))
     }
 }
 
@@ -759,7 +1178,9 @@ pub fn copy_files(paths: &[&str]) -> Result<(), String> {
     set_file_list(paths)
 }
 
-fn set_file_list(paths: &[&str]) -> Result<(), String> {
+fn set_file_list(paths: &[&str]) -> Result<(), String> { set_file_list_sequence(paths).map(|_| ()) }
+
+fn set_file_list_sequence(paths: &[&str]) -> Result<u32, String> {
     let mut wide: Vec<u16> = vec![];
     for p in paths {
         wide.extend(p.encode_utf16());
@@ -780,24 +1201,188 @@ fn set_file_list(paths: &[&str]) -> Result<(), String> {
         (ptr.add(16) as *mut u32).write_unaligned(1);
         std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr.add(header), wide.len() * 2);
         let _ = GlobalUnlock(hmem);
-        if !open_clipboard() {
+        let hwnd = match CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0),
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None,
+        ) {
+            Ok(hwnd) => hwnd,
+            Err(e) => {
+                let _ = GlobalFree(Some(hmem));
+                return Err(format!("无法创建剪贴板窗口: {e}"));
+            }
+        };
+        let mut own_seq = OWN_FILE_SEQUENCE.lock().unwrap_or_else(|e| e.into_inner());
+        if !open_clipboard(Some(hwnd)) {
+            let _ = DestroyWindow(hwnd);
             let _ = GlobalFree(Some(hmem));
             return Err("无法打开剪贴板".into());
         }
-        let _ = EmptyClipboard();
-        let res = SetClipboardData(CF_HDROP, Some(HANDLE(hmem.0 as *mut c_void)));
+        let res = EmptyClipboard()
+            .and_then(|_| SetClipboardData(CF_HDROP, Some(HANDLE(hmem.0))));
+        *own_seq = if res.is_ok() { GetClipboardSequenceNumber() } else { 0 };
         let _ = CloseClipboard();
+        let _ = DestroyWindow(hwnd);
         if res.is_err() {
             // Ownership transfers to Windows only when SetClipboardData succeeds.
             let _ = GlobalFree(Some(hmem));
         }
-        res.map(|_| ()).map_err(|e| e.to_string())
+        res.map(|_| *own_seq).map_err(|e| e.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dib_preserves_alpha_and_flips_rows() {
+        let dib = image_dib(1, 2, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 124);
+        assert_eq!(u32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(&dib[124..], &[7, 6, 5, 8, 3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn partial_control_changes_preserve_other_field_in_either_order() {
+        let initial = ClipboardControls { paused_until: 0, excluded_apps: vec!["old.exe".into()] };
+        let pause = merge_controls(&initial, Some(-1), None).unwrap();
+        let both = merge_controls(&pause, None, Some(vec![" secret.exe ".into()])).unwrap();
+        assert_eq!(both.paused_until, -1);
+        assert_eq!(both.excluded_apps, ["secret.exe"]);
+        let exclusions = merge_controls(&initial, None, Some(vec!["secret.exe".into()])).unwrap();
+        let both = merge_controls(&exclusions, Some(-1), None).unwrap();
+        assert_eq!(both.paused_until, -1);
+        assert_eq!(both.excluded_apps, ["secret.exe"]);
+        assert!(merge_controls(&both, Some(-2), None).is_err());
+    }
+
+    #[test]
+    fn own_file_sequence_attribution_respects_exclusions_and_unknown_owners() {
+        let own = || Some("pipe".to_string());
+        let settings = ClipboardControls { paused_until: 0, excluded_apps: vec!["secret.exe".into()] };
+        let source = attributed_owner(42, 42, None, own);
+        assert_eq!(source.as_deref(), Some("pipe"));
+        assert!(capture_allowed(&settings, source.as_deref(), 0));
+        let excluded = ClipboardControls { paused_until: 0, excluded_apps: vec!["PIPE.EXE".into()] };
+        assert!(!capture_allowed(&excluded, source.as_deref(), 0));
+        assert_eq!(attributed_owner(43, 42, None, own), None);
+        assert_eq!(capture_source(&settings, None, || Some("editor".into())), None);
+        assert_eq!(capture_source(&ClipboardControls::default(), None, || Some("editor".into())), Some(Some("editor".into())));
+        assert_eq!(attributed_owner(0, 0, None, own), None);
+        assert_eq!(attributed_owner(43, 42, Some("secret".into()), own).as_deref(), Some("secret"));
+        assert!(!capture_allowed(&settings, Some("secret"), 0));
+    }
+
+    #[test]
+    fn snapshot_blocks_deletion_until_image_is_decoded_and_releases_before_write() {
+        use std::sync::{Arc, mpsc};
+        let lock = Arc::new(Mutex::new(()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let worker_lock = Arc::clone(&lock);
+        let worker = thread::spawn(move || {
+            snapshot_with(&worker_lock, || {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+                Ok(vec![1, 2, 3])
+            }).unwrap()
+        });
+        entered_rx.recv().unwrap();
+        assert!(lock.try_lock().is_err());
+        resume_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), vec![1, 2, 3]);
+        assert!(lock.try_lock().is_ok());
+    }
+
+    #[test]
+    fn sensitive_clear_preserves_replaced_clipboard() {
+        assert!(same_clipboard_sequence(123, 123));
+        assert!(!same_clipboard_sequence(123, 124));
+        assert!(!same_clipboard_sequence(0, 0));
+    }
+
+    #[test]
+    fn invalid_control_files_pause_recording() {
+        for data in [b"{".as_slice(), b"{}", br#"{"paused_until":-2,"excluded_apps":[]}"#] {
+            assert_eq!(parse_controls(data).paused_until, -1);
+        }
+        let loaded = parse_controls(br#"{"paused_until":0,"excluded_apps":["secret.exe"]}"#);
+        assert_eq!(loaded.paused_until, 0);
+        assert_eq!(loaded.excluded_apps, ["secret.exe"]);
+    }
+
+    #[test]
+    fn pause_and_exclusions_apply_at_capture_time() {
+        let mut settings = ClipboardControls::default();
+        assert!(capture_allowed(&settings, Some("Editor"), 1000));
+        settings.paused_until = 2000;
+        assert!(!capture_allowed(&settings, Some("Editor"), 1000));
+        assert!(capture_allowed(&settings, Some("Editor"), 2000));
+        settings.paused_until = -1;
+        assert!(!capture_allowed(&settings, None, i64::MAX));
+        settings.paused_until = 0;
+        settings.excluded_apps = vec!["C:\\Tools\\PASSWORD.EXE".into()];
+        assert!(!capture_allowed(&settings, Some("password"), 1000));
+        assert!(capture_allowed(&settings, Some("Editor"), 1000));
+    }
+
+    #[test]
+    fn retries_locked_clipboard_and_rechecks_privacy() {
+        use std::cell::Cell;
+        let captures = Cell::new(0);
+        let capture = |_| { captures.set(captures.get() + 1); Ok(Some(true)) };
+        assert_eq!(capture_checked(7, || None, || 7, capture).unwrap(), None);
+        assert_eq!(capture_checked(7, || Some(false), || 7, capture).unwrap(), Some(false));
+        assert_eq!(captures.get(), 0);
+        assert_eq!(capture_checked(7, || Some(true), || 8, capture).unwrap(), Some(false));
+        assert_eq!(captures.get(), 0);
+        assert_eq!(capture_checked(7, || Some(true), || 7, |_| Ok(None)).unwrap(), None);
+        assert_eq!(capture_checked(7, || Some(false), || 7, capture).unwrap(), Some(false));
+        assert_eq!(captures.get(), 0);
+        assert_eq!(capture_checked(7, || Some(true), || 7, capture).unwrap(), Some(true));
+        assert_eq!(captures.get(), 1);
+    }
+
+    #[test]
+    fn clipboard_latency_sample() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE clips(id INTEGER PRIMARY KEY, kind, content, source, created_at, pinned, width, height);
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 500)
+             INSERT INTO clips SELECT i, 'text', '测试文本 ' || i, 'Editor', i, 0, NULL, NULL FROM ids;",
+        )?;
+        let mut elapsed = Vec::new();
+        for _ in 0..50 {
+            let start = std::time::Instant::now();
+            let matches = list_rows(&db, "测试", None)?;
+            elapsed.push(start.elapsed());
+            assert_eq!(matches.len(), 500);
+        }
+        elapsed.sort();
+        println!("500 clipboard rows P95 = {:?}", elapsed[47]);
+        Ok(())
+    }
+
+    #[test]
+    fn history_includes_old_pins_and_searches_beyond_preview() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE clips(id INTEGER PRIMARY KEY, kind, content, source, created_at, pinned, width, height);
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 501)
+             INSERT INTO clips SELECT i, 'text', 'short', NULL, i, i = 1, NULL, NULL FROM ids;",
+        )?;
+        let text = "文".repeat(6000) + "tail";
+        db.execute("UPDATE clips SET content = ?1 WHERE id = 1", [&text])?;
+        let all = list_rows(&db, "", None)?;
+        assert_eq!(all.len(), 501);
+        assert!(all[500].pinned);
+        assert_eq!(list_rows(&db, "", Some(8))?.len(), 8);
+        let found = list_rows(&db, "tail", None)?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text_chars, Some(6004));
+        assert_eq!(found[0].content.chars().count(), PREVIEW_CHARS);
+        Ok(())
+    }
 
     #[test]
     fn escape_like_escapes_sql_wildcards() {
@@ -836,7 +1421,7 @@ mod tests {
             }
         }
         let edge = downscale_rgba(64, 16, &split, 16, 4);
-        for px in edge.chunks_exact(4) {
+        for px in edge.as_chunks::<4>().0 {
             if px[3] > 0 {
                 assert!(px[0] >= 250 && px[1] >= 250 && px[2] >= 250, "got {px:?}");
             }

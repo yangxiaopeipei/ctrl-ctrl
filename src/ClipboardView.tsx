@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { clipboardEmptyMessage, clipThumbShouldContain, useClipboardHistory, useClipboardSelection } from "./clipboardHistory";
+import "./ClipboardManagement.css";
+import { cacheClipImage, imageCache, thumbCache, clipboardActions, clipboardEmptyMessage, clipboardTranslationText, clipIsTruncated, clipIsUrl, clipThumbShouldContain, keepClipboardFocus, useClipboardControls, useClipboardHistory, useClipboardSelection, useClipPreview, useHistoryRows } from "./clipboardHistory";
 import { api, detectColor, errText, timeAgo } from "./api";
 import type { Clip } from "./api";
 import FileImagePreview from "./FileImagePreview";
@@ -29,20 +30,6 @@ import {
   XIcon,
 } from "./ui";
 
-const thumbCache = new Map<number, string>();
-const imageCache = new Map<number, string>();
-const MAX_THUMB_CACHE = 80;
-const MAX_IMAGE_CACHE = 16;
-
-function setBounded<K, V>(map: Map<K, V>, key: K, val: V, max: number) {
-  if (map.has(key)) map.delete(key);
-  map.set(key, val);
-  while (map.size > max) {
-    const first = map.keys().next().value;
-    if (first === undefined) break;
-    map.delete(first);
-  }
-}
 
 function ClipImage({
   id,
@@ -56,7 +43,6 @@ function ClipImage({
   thumb?: boolean;
 }) {
   const cache = thumb ? thumbCache : imageCache;
-  const maxSize = thumb ? MAX_THUMB_CACHE : MAX_IMAGE_CACHE;
   const [src, setSrc] = useState<string | null>(() => cache.get(id) ?? null);
   const [failed, setFailed] = useState(false);
   const [visible, setVisible] = useState(!thumb);
@@ -96,8 +82,9 @@ function ClipImage({
     const req = thumb ? api.clipThumb(id) : api.clipImage(id);
     req
       .then((url) => {
-        setBounded(cache, id, url, maxSize);
-        if (alive) setSrc(url);
+        if (!alive) return;
+        cacheClipImage(cache, id, url);
+        setSrc(url);
       })
       .catch(() => {
         if (alive) setFailed(true);
@@ -105,7 +92,7 @@ function ClipImage({
     return () => {
       alive = false;
     };
-  }, [id, thumb, visible, cache, maxSize]);
+  }, [id, thumb, visible, cache]);
 
   if (src) return <img className={className} src={src} alt="" draggable={false} />;
   if (fallback === "icon") {
@@ -151,13 +138,13 @@ const PATH_RE = /^([a-zA-Z]:\\|\\\\|\/(usr|etc|var|home|opt|Users|tmp|bin)\/)/;
 const CODE_HINT_RE =
   /(^|\s)(const|let|var|function|import|export|interface|type|class|fn|pub|struct|enum|impl|def|async|await|return|SELECT|INSERT|UPDATE|DELETE|CREATE TABLE)\b|=>|::|<\/[a-zA-Z]+>|\$\{/;
 
-function classifyClip(c: Clip): { cls: ClipClass; color: string | null } {
+function classifyClip(c: Clip, fullUrl?: boolean): { cls: ClipClass; color: string | null } {
   if (c.kind === "image") return { cls: "image", color: null };
   if (c.kind === "files") return { cls: "files", color: null };
   const color = detectColor(c.content);
   if (color) return { cls: "color", color };
   const s = c.content.trim();
-  if (URL_SINGLE_RE.test(s)) return { cls: "url", color: null };
+  if (clipIsTruncated(c) ? fullUrl : clipIsUrl(c)) return { cls: "url", color: null };
   if (
     CLI_CMD_RE.test(s) ||
     PATH_RE.test(s) ||
@@ -287,20 +274,44 @@ function TypeBadge({ cls, color }: { cls: ClipClass; color: string | null }) {
   );
 }
 
-export default function ClipboardView({ query, keyRef, showSeq, notify, enterMode }: ViewProps) {
+export default function ClipboardView({ query, keyRef, showSeq, notify, enterMode, focusSearch }: ViewProps) {
   const { clips: rawClips, status } = useClipboardHistory(query, showSeq, notify);
+  const controls = useClipboardControls(notify);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  const [batchMode, setBatchMode] = useState(false);
+  const [managementOpen, setManagementOpen] = useState(false);
+  const [excludedDraft, setExcludedDraft] = useState("");
+  const managementRef = useRef<HTMLDivElement>(null);
+  const [editingClip, setEditingClip] = useState<{ id: number; text: string } | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   const [layout, setLayout] = useState<Layout>("list");
   const [pinnedExpanded, setPinnedExpanded] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
+  const [urlMatches, setUrlMatches] = useState<Record<number, boolean>>({});
+
+  useEffect(() => {
+    if (managementOpen) managementRef.current?.focus();
+  }, [managementOpen]);
+
+  useEffect(() => {
+    let active = true;
+    setUrlMatches({});
+    const candidates = rawClips.filter((clip) => clipIsTruncated(clip) && URL_SINGLE_RE.test(clip.content.trim()));
+    for (const clip of candidates) {
+      api.clipText(clip.id).then((text) => {
+        if (active) setUrlMatches((prev) => ({ ...prev, [clip.id]: clipIsUrl(clip, text) }));
+      }).catch(() => {});
+    }
+    return () => { active = false; };
+  }, [rawClips]);
 
   const enriched = useMemo<EnrichedClip[]>(
     () =>
       rawClips.map((clip) => {
-        const { cls, color } = classifyClip(clip);
+        const { cls, color } = classifyClip(clip, urlMatches[clip.id]);
         return { clip, cls, color, src: sourceMeta(clip.source) };
       }),
-    [rawClips],
+    [rawClips, urlMatches],
   );
 
   const counts = useMemo(() => {
@@ -374,17 +385,30 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
   );
 
   const { sel, setSel } = useClipboardSelection(visibleItems, query, filter, showSeq);
+  const rows = useHistoryRows(sel, visibleItems.length, query, filter, showSeq);
   const onHover = useHoverSelect(setSel);
   const emptyMessage = clipboardEmptyMessage(status, query.trim(), filter !== "all");
   useScrollIntoView(listRef, sel);
 
   const curItem = visibleItems[sel];
   const cur = curItem?.clip;
+  const preview = useClipPreview(layout === "list" ? cur : undefined);
   const curColor = curItem?.color ?? null;
   const curCls = curItem?.cls ?? "text";
   const fail = (e: unknown) => notify(errText(e));
+  const toggleBatch = (id: number) => setSelectedIds((previous) => {
+    const next = new Set(previous);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+  const editText = async (c: Clip) => {
+    try {
+      const text = clipIsTruncated(c) ? await api.clipText(c.id) : c.content;
+      setEditingClip({ id: c.id, text });
+    } catch (e) { fail(e); }
+  };
 
-  const paste = (c?: Clip) => c && api.clipPaste(c.id).catch(fail);
+  const paste = (c?: Clip) => !batchMode && !editingClip && !managementOpen && c && api.clipPaste(c.id).catch(fail);
   const copy = (c?: Clip) => c && api.clipCopy(c.id).then(() => notify("已复制到剪贴板"), fail);
   const remove = (c?: Clip) =>
     c &&
@@ -400,10 +424,15 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
     }, fail);
   const translateClip = (c?: Clip) => {
     if (!c || c.kind !== "text") return;
-    enterMode("translate", c.content.trim().slice(0, 2000));
+    clipboardTranslationText(c).then((text) => enterMode("translate", text)).catch(fail);
   };
 
   keyRef.current = (e) => {
+    if (managementOpen || editingClip) {
+      if (e.key === "Escape") { setManagementOpen(false); setEditingClip(null); }
+      return true;
+    }
+    if (batchMode && (e.key === "Enter" || (e.altKey && /^[1-9]$/.test(e.key)) || (e.ctrlKey && (e.key.toLowerCase() === "d" || e.key === "Delete")))) return true;
     const cols = layout === "grid" ? 3 : 1;
     if (e.key === "ArrowDown") {
       setSel(sel + cols);
@@ -475,7 +504,6 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
   const renderListRow = (item: EnrichedClip, idx: number) => {
     const { clip: c, cls, color, src } = item;
     const isSel = idx === sel;
-    const tag = CLASS_TAG[cls];
     return (
       <div
         key={c.id}
@@ -485,6 +513,7 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
         onClick={() => setSel(idx)}
         onDoubleClick={() => paste(c)}
       >
+        {batchMode && <input type="checkbox" aria-label="选择此条记录" checked={selectedIds.has(c.id)} onMouseDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()} onChange={() => toggleBatch(c.id)} />}
         <TypeBadge cls={cls} color={color} />
 
         <div className="cb-item-body">
@@ -532,15 +561,9 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
                   </span>
                 </>
               )}
-              {tag && cls !== "image" && (
-                <span className="cb-tag-pill">
-                  <span className="cb-tag-dot" style={{ background: tag.dot }} />
-                  {tag.label}
-                </span>
-              )}
             </div>
 
-            <div className="cb-row-actions">
+            <div className="cb-row-actions" inert={batchMode || managementOpen}>
               {idx < 9 && <kbd className="cb-alt-kbd row-kbd">Alt+{idx + 1}</kbd>}
               <button
                 type="button"
@@ -586,8 +609,8 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
   const curTag = CLASS_TAG[curCls];
 
   return (
-    <div className="view cb-view">
-      <div className="cb-subbar">
+    <div className="view cb-view" onMouseDown={keepClipboardFocus}>
+      <div className="cb-subbar" inert={editingClip !== null}>
         <div className="cb-tabs">
           {CORE_FILTERS.map((f) => (
             <button
@@ -598,8 +621,7 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => setFilter(f.id)}
             >
-              <span>{f.label}</span>
-              {counts[f.id] > 0 && <span className="cb-tab-count">{counts[f.id]}</span>}
+              <span title={`${counts[f.id]} 条`}>{f.label}</span>
             </button>
           ))}
           {activeSmartFilters.length > 0 && <span className="cb-tab-sep" />}
@@ -619,6 +641,10 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
         </div>
 
         <div className="cb-subbar-right">
+          <button type="button" className="cb-detach-btn" disabled={!controls.value} aria-expanded={managementOpen} onClick={() => {
+            if (!managementOpen) setExcludedDraft(controls.value?.excluded_apps.join("\n") ?? "");
+            setManagementOpen(!managementOpen);
+          }}>{batchMode ? `管理 · 已选 ${selectedIds.size}` : "管理"}</button>
           <button
             type="button"
             className="cb-detach-btn"
@@ -631,6 +657,7 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
           <div className="cb-view-switch">
             <button
               type="button"
+              aria-pressed={layout === "list"}
               className={layout === "list" ? "active" : ""}
               title="列表与预览视图"
               onClick={() => setLayout("list")}
@@ -639,6 +666,7 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
             </button>
             <button
               type="button"
+              aria-pressed={layout === "grid"}
               className={layout === "grid" ? "active" : ""}
               title="卡片网格视图"
               onClick={() => setLayout("grid")}
@@ -649,9 +677,54 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
         </div>
       </div>
 
+      {managementOpen && <div className="clip-management" ref={managementRef} tabIndex={-1} role="region" aria-label="剪贴板管理" onMouseDown={(e) => e.stopPropagation()} onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Escape" && !e.nativeEvent.isComposing) { e.preventDefault(); setManagementOpen(false); focusSearch(); }
+      }}>
+        <div className="clip-management-head"><strong>剪贴板管理</strong><button type="button" onClick={() => { setManagementOpen(false); focusSearch(); }}>关闭</button></div>
+        <div className="clip-management-grid">
+          <div className="clip-management-section">
+            <label htmlFor="clip-pause">记录状态</label>
+            {controls.value && <select id="clip-pause" value={controls.value.paused_until === -1 ? "manual" : controls.value.paused_until > Date.now() ? "paused" : "0"} onChange={(e) => {
+              const v = e.target.value;
+              const paused_until = v === "manual" ? -1 : v === "0" ? 0 : Date.now() + Number(v) * 60_000;
+              void controls.update({ paused_until });
+            }}>
+              <option value="0">记录中</option>
+              {controls.value.paused_until > Date.now() && <option value="paused" disabled>暂时暂停</option>}
+              <option value="5">暂停 5 分钟</option><option value="15">暂停 15 分钟</option><option value="60">暂停 60 分钟</option><option value="manual">暂停直到恢复</option>
+            </select>}
+            <label htmlFor="clip-exclusions">排除的应用进程名，每行一个</label>
+            <textarea id="clip-exclusions" value={excludedDraft} onChange={(e) => setExcludedDraft(e.target.value)} placeholder={'例如 password.exe\nother-app.exe'} rows={3} />
+            <span className="clip-management-hint">设置排除项后，无法识别来源的内容也不会记录。</span>
+            <button type="button" disabled={!controls.value} onClick={() => {
+              if (!controls.value) return;
+              void controls.update({ excluded_apps: excludedDraft.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) }).then((ok) => { if (ok) notify("排除应用已保存"); });
+            }}>保存排除项</button>
+          </div>
+          <div className="clip-management-section">
+            <strong>批量操作</strong>
+            <button type="button" onClick={() => { setBatchMode(!batchMode); setSelectedIds(new Set()); }}>{batchMode ? "退出批量选择" : "开始批量选择"}</button>
+            {batchMode && <><button type="button" onClick={() => setSelectedIds(new Set(filtered.map(({ clip }) => clip.id)))}>选择当前分类全部 ({filtered.length})</button>
+              <button type="button" disabled={!selectedIds.size} onClick={() => {
+                if (!window.confirm(`删除选中的 ${selectedIds.size} 条记录？已固定的条目也会删除。`)) return;
+                clipboardActions.remove([...selectedIds], true).then((count) => { for (const id of selectedIds) { thumbCache.delete(id); imageCache.delete(id); } setSelectedIds(new Set()); notify(`已删除 ${count} 条记录`); }, fail);
+              }}>删除所选 ({selectedIds.size})</button></>}
+            <strong>清理历史</strong>
+            <button type="button" onClick={() => {
+              if (!window.confirm("确认清理未固定的剪贴板记录？固定项会保留。")) return;
+              clipboardActions.clear(false).then((count) => { thumbCache.clear(); imageCache.clear(); setSelectedIds(new Set()); notify(`已删除 ${count} 条记录`); }, fail);
+            }}>清理未固定记录</button>
+            <button type="button" onClick={() => {
+              if (!window.confirm("确认删除全部剪贴板记录，包括已固定的记录？")) return;
+              clipboardActions.clear(true).then((count) => { thumbCache.clear(); imageCache.clear(); setSelectedIds(new Set()); notify(`已删除 ${count} 条记录`); }, fail);
+            }}>清理全部（含固定项）</button>
+          </div>
+        </div>
+      </div>}
       {layout === "list" ? (
         <div className="cb-split">
-          <div className="cb-list-pane" ref={listRef}>
+          <div className="cb-list-pane" ref={listRef} onScroll={rows.onScroll} inert={editingClip !== null}>
             {visibleItems.length === 0 && (
               <div className="empty-list" role="status">{emptyMessage}</div>
             )}
@@ -659,7 +732,7 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
             {usePinnedGroup && pinnedAll.length > 0 && (
               <div className="cb-section">
                 <div className="cb-sec-title">已固定</div>
-                {pinnedShown.map((item, i) => renderListRow(item, i))}
+                {pinnedShown.slice(0, rows.count).map((item, i) => renderListRow(item, i))}
                 {pinnedAll.length > PINNED_FOLD_LIMIT && (
                   <button
                     type="button"
@@ -675,7 +748,7 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
               </div>
             )}
 
-            {unpinned.map((item, rawIdx) => {
+            {unpinned.slice(0, Math.max(0, rows.count - pinnedShown.length)).map((item, rawIdx) => {
               const idx = pinnedShown.length + rawIdx;
               const label = dayLabel(item.clip.created_at);
               const header = label !== lastDay ? label : null;
@@ -718,7 +791,7 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
                     <span className="cb-pv-time">{timeAgo(cur.created_at)}</span>
                   </div>
 
-                  <div className="cb-pv-tools">
+                  <div className="cb-pv-tools" inert={editingClip !== null || batchMode || managementOpen}>
                     <button
                       type="button"
                       className="cb-tool-btn"
@@ -736,6 +809,7 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
                       <CopyIcon size={14} />
                     </button>
                     {cur.kind === "image" && <ClipImageActions id={cur.id} fail={fail} />}
+                    {cur.kind === "text" && <button type="button" className="cb-tool-btn" title="编辑文本" onClick={() => void editText(cur)}>编辑</button>}
                     {cur.kind === "text" && (
                       <button
                         type="button"
@@ -765,13 +839,21 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
                   </div>
                 </div>
 
-                <div className="cb-pv-body">
+                <div className="cb-pv-body" key={cur.id}>
                   {curColor && (
                     <div className="cb-color-banner" style={{ background: curColor }}>
                       <span>{curColor}</span>
                     </div>
                   )}
-                  {cur.kind === "image" ? (
+                  {editingClip?.id === cur.id ? (
+                    <div className="snip-form clip-text-editor" onMouseDown={(e) => e.stopPropagation()} onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === "Escape" && !e.nativeEvent.isComposing) { e.preventDefault(); setEditingClip(null); focusSearch(); }
+                    }}>
+                      <textarea aria-label="编辑剪贴板文本" autoFocus value={editingClip.text} onChange={(e) => setEditingClip({ ...editingClip, text: e.target.value })} />
+                      <div><button type="button" onClick={() => clipboardActions.edit(editingClip.id, editingClip.text).then(() => { setEditingClip(null); notify("已保存文本"); focusSearch(); }, fail)}>保存</button>{" "}<button type="button" onClick={() => { setEditingClip(null); focusSearch(); }}>取消</button></div>
+                    </div>
+                  ) : cur.kind === "image" ? (
                     <div className="cb-pv-img-frame">
                       <ClipImage id={cur.id} />
                     </div>
@@ -801,7 +883,7 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
                     })()
                   ) : (
                     <pre className={`cb-pv-text${curCls === "code" || curCls === "url" ? " mono" : ""}`}>
-                      {cur.content}
+                      {preview?.text}
                     </pre>
                   )}
                 </div>
@@ -809,7 +891,7 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
                 <div className="cb-pv-foot">
                   <span className="cb-pv-stat tabular">
                     {cur.kind === "text"
-                      ? `${cur.content.length} 字符 · ${cur.content.split("\n").length} 行`
+                      ? preview?.stats
                       : cur.kind === "image"
                         ? `${cur.width ?? "?"} × ${cur.height ?? "?"} px`
                         : summary(cur)}
@@ -834,11 +916,11 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
           </div>
         </div>
       ) : (
-        <div className="cb-grid" ref={listRef}>
+        <div className="cb-grid" ref={listRef} onScroll={rows.onScroll}>
           {visibleItems.length === 0 && (
             <div className="empty-list" role="status">{emptyMessage}</div>
           )}
-          {visibleItems.map((item, i) => {
+          {visibleItems.slice(0, rows.count).map((item, i) => {
             const { clip: c, cls, color, src } = item;
             const tag = CLASS_TAG[cls];
             return (
@@ -851,6 +933,7 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
                 onDoubleClick={() => paste(c)}
               >
                 <div className="cb-card-head">
+                  {batchMode && <input type="checkbox" aria-label="选择此条记录" checked={selectedIds.has(c.id)} onMouseDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()} onChange={() => toggleBatch(c.id)} />}
                   <div className="cb-card-head-left">
                     {src ? (
                       <span className="cb-src-chip">
@@ -899,12 +982,12 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
                 <div className="cb-card-foot">
                   <span className="cb-card-stat tabular">
                     {c.kind === "text"
-                      ? `${c.content.length} 字`
+                      ? `${c.text_chars} 字符`
                       : c.kind === "image"
                         ? `${c.width}×${c.height}`
                         : "文件"}
                   </span>
-                  <div className="cb-card-actions">
+                  <div className="cb-card-actions" inert={batchMode || managementOpen}>
                     {i < 9 && <kbd className="cb-alt-kbd row-kbd">Alt+{i + 1}</kbd>}
                     <button
                       type="button"
@@ -949,16 +1032,13 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
 
       <ActionDock
         left={
-          <span className="status-pill">
-            共 {filtered.length} 条记录
-            {filter !== "all" && <span className="status-sep">· Tab 切换分类</span>}
-          </span>
+          <span className="status-pill">共 {filtered.length} 条</span>
         }
         actions={[
           { keycap: "Ctrl+T", label: "翻译", onClick: cur?.kind === "text" ? () => translateClip(cur) : undefined },
           { keycap: "Ctrl+C", label: "复制", onClick: cur ? () => copy(cur) : undefined },
           { keycap: "Ctrl+P", label: cur?.pinned ? "取消固定" : "固定", onClick: cur ? () => pin(cur) : undefined },
-          { keycap: "Ctrl+D", label: "删除", onClick: cur ? () => remove(cur) : undefined },
+          { keycap: "Ctrl+D", label: "删除", danger: true, onClick: cur ? () => remove(cur) : undefined },
           { keycap: "↵", label: "粘贴", primary: true, onClick: cur ? () => paste(cur) : undefined },
           {
             keycap: "Esc",

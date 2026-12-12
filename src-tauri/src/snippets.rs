@@ -83,8 +83,12 @@ pub fn list(query: &str, limit: usize) -> Vec<Snippet> {
             best.map(|s| (s + db::usage_boost(&format!("snip:{}", c.item.id)), &c.item))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     scored.into_iter().take(limit).map(|(_, s)| s.clone()).collect()
+}
+
+fn valid_expansion_keyword(keyword: &str) -> bool {
+    keyword.is_empty() || ((2..=32).contains(&keyword.len()) && keyword.bytes().all(|b| (0x21..=0x7e).contains(&b)))
 }
 
 pub fn save(id: Option<i64>, name: String, keyword: String, content: String) -> Result<Snippet, String> {
@@ -96,10 +100,13 @@ pub fn save(id: Option<i64>, name: String, keyword: String, content: String) -> 
     if content.is_empty() {
         return Err("片段内容不能为空".into());
     }
+    if name.len() > 512 || content.len() > 256 * 1024 {
+        return Err("片段名称或内容过长".into());
+    }
+    if !valid_expansion_keyword(&keyword) {
+        return Err("自动展开缩写必须为 2–32 个可打印 ASCII 字符".into());
+    }
     if !keyword.is_empty() {
-        if keyword.chars().any(char::is_whitespace) {
-            return Err("自动展开缩写不能包含空格".into());
-        }
         let kw_lower = keyword.to_lowercase();
         let dup = CACHE.read().iter().any(|c| {
             c.kw_lower == kw_lower && Some(c.item.id) != id
@@ -149,10 +156,8 @@ pub fn match_suffix(typed: &str) -> Option<(usize, String)> {
         if kw.len() < 2 || !kw.is_ascii() {
             continue;
         }
-        if typed.ends_with(kw) {
-            if matched.map_or(true, |(len, _)| kw.len() > len) {
-                matched = Some((kw.len(), c.item.content.as_str()));
-            }
+        if typed.ends_with(kw) && matched.is_none_or(|(len, _)| kw.len() > len) {
+            matched = Some((kw.len(), c.item.content.as_str()));
         }
     }
     matched.map(|(len, content)| (len, content.to_string()))
@@ -226,8 +231,21 @@ pub fn paste(app: &AppHandle, id: i64) -> Result<(), String> {
         .ok_or("找不到该文本片段")?;
     db::record_usage(&format!("snip:{id}"));
     let expanded = expand(&content);
-    clipboard::set_text(&expanded)?;
-    let app = app.clone();
-    std::thread::spawn(move || window::paste_to_prev(&app));
-    Ok(())
+    window::paste_to_prev(app, || clipboard::set_text_sequence(&expanded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_expansion_keyword;
+
+    #[test]
+    fn expansion_keywords_fit_keyboard_buffer() {
+        assert!(valid_expansion_keyword(""));
+        assert!(valid_expansion_keyword(";mail"));
+        assert!(valid_expansion_keyword(&"a".repeat(32)));
+        assert!(!valid_expansion_keyword("x"));
+        assert!(!valid_expansion_keyword(&"a".repeat(33)));
+        assert!(!valid_expansion_keyword("a b"));
+        assert!(!valid_expansion_keyword(";中文"));
+    }
 }
