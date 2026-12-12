@@ -12,6 +12,15 @@ import { build } from 'vite';
 const browser = [process.env.CHROME_BIN, 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
   '/usr/bin/chromium', '/usr/bin/google-chrome'].find(path => path && existsSync(path));
 
+async function waitForPreview(previousUrl) {
+  for (let i = 0; i < 200; i++) {
+    const url = document.querySelector('.sp-img-wrap img')?.src;
+    if (url && url !== previousUrl && document.querySelector('.sp-meta-pill')) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  throw new Error('Scroll preview did not finish decoding the image');
+}
+
 function exercise({ createElement, createRoot, ScrollPreview }) {
   let id = 1, callbackId = 0, finishOld;
   const callbacks = new Map(), listeners = new Map(), calls = [];
@@ -20,7 +29,7 @@ function exercise({ createElement, createRoot, ScrollPreview }) {
     invoke: async (name, args = {}) => {
       if (name === 'plugin:event|listen') { listeners.set(args.event, callbacks.get(args.handler)); return callbackId; }
       if (name === 'scroll_preview_get_meta') return { id, width: 100, height: 1000, stitched_frames: 2 };
-      if (name === 'scroll_preview_get_png') return Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a9sAAAAASUVORK5CYII='), c => c.charCodeAt(0)).buffer;
+      if (name === 'scroll_preview_get_png') return Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII='), c => c.charCodeAt(0)).buffer;
       if (name === 'scroll_preview_export') {
         calls.push(args);
         if (args.action === 'pin') return new Promise(resolve => { finishOld = resolve; });
@@ -39,7 +48,7 @@ function exercise({ createElement, createRoot, ScrollPreview }) {
   };
   (async () => {
     createRoot(document.querySelector('main')).render(createElement(ScrollPreview));
-    await wait(100);
+    await waitForPreview();
     setNumber('顶裁', '10.8'); setNumber('底裁', '20.7');
     await wait(50);
     button('分段保存').click();
@@ -47,9 +56,10 @@ function exercise({ createElement, createRoot, ScrollPreview }) {
     const segment = calls[0];
     button('贴图').click();
     await wait(50);
+    const previousUrl = document.querySelector('.sp-img-wrap img').src;
     id = 2;
     listeners.get('scroll-preview-ready')({ payload: null });
-    await wait(100);
+    await waitForPreview(previousUrl);
     button('本机 Windows OCR').click();
     await wait(20);
     finishOld({ width: 100, height: 970 });
@@ -63,7 +73,7 @@ function failures({ createElement, createRoot, ScrollPreview }) {
   const callbacks = new Map(), listeners = new Map(), calls = [], revoked = [];
   const revoke = URL.revokeObjectURL.bind(URL);
   URL.revokeObjectURL = url => { revoked.push(url); revoke(url); };
-  const png = () => Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a9sAAAAASUVORK5CYII='), c => c.charCodeAt(0)).buffer;
+  const png = () => Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII='), c => c.charCodeAt(0)).buffer;
   window.__TAURI_INTERNALS__ = {
     transformCallback: cb => { callbacks.set(++callbackId, cb); return callbackId; },
     invoke: async (name, args = {}) => {
@@ -88,7 +98,7 @@ function failures({ createElement, createRoot, ScrollPreview }) {
   const snapshot = () => ({ meta: document.querySelector('.sp-meta-pill')?.textContent ?? null, img: !!document.querySelector('.sp-img-wrap'), error: document.querySelector('.sp-state-card')?.textContent ?? null, loading: !!document.querySelector('.sp-loading') });
   (async () => {
     createRoot(document.querySelector('main')).render(createElement(ScrollPreview));
-    await wait(150);
+    await waitForPreview();
     const initial = snapshot();
     const save = button('另存为');
     const buttonEnter = key(save, 'Enter'), buttonSpace = key(save, ' ');
@@ -104,7 +114,7 @@ function failures({ createElement, createRoot, ScrollPreview }) {
     const stale = snapshot();
     mode = 'invalid'; button('重新加载').click(); await wait(100);
     const invalid = snapshot();
-    mode = 'ok'; button('重新加载').click(); await wait(150);
+    mode = 'ok'; button('重新加载').click(); await waitForPreview();
     const retried = snapshot();
     mode = 'meta'; id = 4; ready(); await wait(80);
     button('关闭窗口').click(); await wait(20);
@@ -124,7 +134,7 @@ test('scroll preview exports integer segment bounds and ignores old completion',
       build: { write: false, lib: { entry, name: 'Preview', formats: ['iife'] } } });
     await writeFile(join(dir, 'bundle.js'), [result].flat()[0].output.find(item => item.type === 'chunk').code);
     const page = join(dir, 'test.html');
-    await writeFile(page, `<meta charset="utf-8"><main></main><script src="bundle.js"></script><script>(${exercise})(Preview)</script>`);
+    await writeFile(page, `<meta charset="utf-8"><main></main><script src="bundle.js"></script><script>${waitForPreview}; (${exercise})(Preview)</script>`);
     const { stdout } = await promisify(execFile)(browser, ['--headless', '--disable-gpu', '--no-first-run',
       `--user-data-dir=${join(dir, 'profile')}`, '--virtual-time-budget=5000', '--dump-dom', pathToFileURL(page).href], { timeout: 30000 });
     const body = stdout.match(/<body>(.*?)<\/body>/s)?.[1];
@@ -136,7 +146,7 @@ test('scroll preview exports integer segment bounds and ignores old completion',
     assert.equal(resultData.pin.id, 1);
     assert.match(resultData.meta, /100×1000/);
     assert.equal(resultData.busy, true);
-    await writeFile(page, `<meta charset="utf-8"><main></main><script src="bundle.js"></script><script>(${failures})(Preview)</script>`);
+    await writeFile(page, `<meta charset="utf-8"><main></main><script src="bundle.js"></script><script>${waitForPreview}; (${failures})(Preview)</script>`);
     const regression = await promisify(execFile)(browser, ['--headless', '--disable-gpu', '--no-first-run',
       `--user-data-dir=${join(dir, 'profile')}`, '--virtual-time-budget=5000', '--dump-dom', pathToFileURL(page).href], { timeout: 30000 });
     const raw = regression.stdout.match(/<body>(.*?)<\/body>/s)?.[1];
