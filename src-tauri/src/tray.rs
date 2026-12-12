@@ -18,75 +18,213 @@ fn sdf_rounded_rect(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
-/// Renders a crisp minimalist keycap tray glyph with the signature signal-vermilion pixel dot.
-fn build_icon(dark_taskbar: bool) -> Image<'static> {
-    let size = tray_icon_size();
+fn blend_pixel(rgba: &mut [u8], size: u32, x: i32, y: i32, src: [u8; 4]) {
+    if x < 0 || y < 0 || x >= size as i32 || y >= size as i32 || src[3] == 0 {
+        return;
+    }
+    let idx = ((y as u32 * size + x as u32) * 4) as usize;
+    let sa = src[3] as f32 / 255.0;
+    let da = rgba[idx + 3] as f32 / 255.0;
+    let oa = sa + da * (1.0 - sa);
+    if oa <= 1e-6 {
+        return;
+    }
+    for c in 0..3 {
+        let out = (src[c] as f32 * sa + rgba[idx + c] as f32 * da * (1.0 - sa)) / oa;
+        rgba[idx + c] = out.round().clamp(0.0, 255.0) as u8;
+    }
+    rgba[idx + 3] = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+fn draw_rounded_rect_stroke(
+    rgba: &mut [u8],
+    size: u32,
+    pad: f32,
+    radius: f32,
+    stroke: f32,
+    color: [u8; 4],
+) {
     let s = size as f32;
     let cx = s * 0.5;
     let cy = s * 0.5;
+    let hx = (s * 0.5 - pad).max(0.0);
+    let hy = hx;
+    let ihx = (hx - stroke).max(0.0);
+    let ihy = (hy - stroke).max(0.0);
+    let ir = (radius - stroke).max(0.0);
 
-    let outer_h = s * 0.42;
-    let outer_r = (s * 0.14).max(2.0);
-    let inner_hx = s * 0.29;
-    let inner_hy = s * 0.235;
-    let inner_cy = cy - s * 0.055;
-    let inner_r = (s * 0.075).max(1.0);
-
-    let dot_half = (s * 0.092).max(1.5);
-    let dot_cx = cx + s * 0.10;
-    let dot_cy = inner_cy + s * 0.045;
-
-    let bar_hx = (s * 0.105).max(1.6);
-    let bar_hy = (s * 0.06).max(1.1);
-    let bar_cx = cx - s * 0.095;
-    let bar_cy = dot_cy;
-
-    let fg: [f32; 3] = if dark_taskbar {
-        [244.0, 241.0, 236.0]
-    } else {
-        [28.0, 26.0, 23.0]
-    };
-    let vermilion: [f32; 3] = [207.0, 82.0, 41.0];
-
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
     const SS: usize = 4;
     let inv = 1.0_f32 / ((SS * SS) as f32);
 
     for y in 0..size {
         for x in 0..size {
-            let mut fg_cov = 0.0_f32;
-            let mut red_cov = 0.0_f32;
+            let mut cov = 0.0_f32;
             for sy in 0..SS {
                 let py = (y as f32) + (sy as f32 + 0.5) / (SS as f32);
                 for sx in 0..SS {
                     let px = (x as f32) + (sx as f32 + 0.5) / (SS as f32);
-                    let d_dot = sdf_rounded_rect(px, py, dot_cx, dot_cy, dot_half, dot_half, 0.0);
-                    if d_dot <= 0.0 {
-                        red_cov += inv;
-                        continue;
-                    }
-                    let d_outer = sdf_rounded_rect(px, py, cx, cy, outer_h, outer_h, outer_r);
-                    let d_inner = sdf_rounded_rect(px, py, cx, inner_cy, inner_hx, inner_hy, inner_r);
-                    let d_bar = sdf_rounded_rect(px, py, bar_cx, bar_cy, bar_hx, bar_hy, 0.0);
-                    if (d_outer <= 0.0 && d_inner > 0.0) || d_bar <= 0.0 {
-                        fg_cov += inv;
+                    let d_out = sdf_rounded_rect(px, py, cx, cy, hx, hy, radius);
+                    let d_in = sdf_rounded_rect(px, py, cx, cy, ihx, ihy, ir);
+                    if d_out <= 0.0 && d_in > 0.0 {
+                        cov += inv;
                     }
                 }
             }
-            let total = (fg_cov + red_cov).min(1.0);
-            if total > 0.0 {
-                let idx = ((y * size + x) * 4) as usize;
-                let r = (fg[0] * fg_cov + vermilion[0] * red_cov) / total;
-                let g = (fg[1] * fg_cov + vermilion[1] * red_cov) / total;
-                let b = (fg[2] * fg_cov + vermilion[2] * red_cov) / total;
-                rgba[idx] = r.round().clamp(0.0, 255.0) as u8;
-                rgba[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
-                rgba[idx + 2] = b.round().clamp(0.0, 255.0) as u8;
-                rgba[idx + 3] = (total * 255.0).round().clamp(0.0, 255.0) as u8;
+            if cov > 0.0 {
+                let a = (color[3] as f32 * cov).round().clamp(0.0, 255.0) as u8;
+                blend_pixel(rgba, size, x as i32, y as i32, [color[0], color[1], color[2], a]);
             }
         }
     }
-    Image::new_owned(rgba, size, size)
+}
+
+const GLYPH_C_16: &[&str] = &[
+    ".XXX....",
+    "XX..X...",
+    "XX......",
+    "XX..X.RR",
+    ".XXX..RR",
+];
+
+const GLYPH_C_20: &[&str] = &[
+    ".XXXX....",
+    "XX..XX...",
+    "XX.......",
+    "XX.......",
+    "XX.......",
+    "XX..XX.RR",
+    ".XXXX..RR",
+];
+
+const GLYPH_C_24: &[&str] = &[
+    "..XXXX......",
+    ".XX..XX.....",
+    "XX....XX....",
+    "XX..........",
+    "XX..........",
+    "XX....XX.RRR",
+    ".XX..XX..RRR",
+    "..XXXX...RRR",
+];
+
+const GLYPH_C_28: &[&str] = &[
+    "..XXXXXX.......",
+    ".XXXXXXXX......",
+    "XX......XX.....",
+    "XX.............",
+    "XX.............",
+    "XX.............",
+    "XX.............",
+    "XX......XX..RRR",
+    ".XXXXXXXX...RRR",
+    "..XXXXXX....RRR",
+];
+
+const GLYPH_C_32: &[&str] = &[
+    "..XXXXXXX........",
+    ".XXXXXXXXX.......",
+    "XXX.....XXX......",
+    "XXX.....XXX......",
+    "XXX..............",
+    "XXX..............",
+    "XXX..............",
+    "XXX..............",
+    "XXX.....XXX..RRRR",
+    "XXX.....XXX..RRRR",
+    ".XXXXXXXXX...RRRR",
+    "..XXXXXXX....RRRR",
+];
+
+fn select_glyph(size: u32) -> (&'static [&'static str], u32) {
+    match size {
+        0..=17 => (GLYPH_C_16, 1),
+        18..=21 => (GLYPH_C_20, 1),
+        22..=26 => (GLYPH_C_24, 1),
+        27..=30 => (GLYPH_C_28, 1),
+        31..=38 => (GLYPH_C_32, 1),
+        39..=47 => (GLYPH_C_20, 2),
+        48..=59 => (GLYPH_C_24, 2),
+        _ => (GLYPH_C_32, (size / 32).max(2)),
+    }
+}
+
+/// Renders a crisp Windows 11 native-style outline keycap tray icon (`C.`) with
+/// a subtle bottom skirt seam and the signature signal-vermilion pixel dot.
+fn render_icon_rgba(size: u32, dark_taskbar: bool) -> Vec<u8> {
+    let s = size as f32;
+    let fg: [u8; 4] = if dark_taskbar {
+        [244, 241, 236, 255]
+    } else {
+        [28, 26, 23, 255]
+    };
+    let fg_skirt: [u8; 4] = [fg[0], fg[1], fg[2], 115];
+    let vermilion: [u8; 4] = if dark_taskbar {
+        [232, 90, 44, 255]
+    } else {
+        [210, 74, 34, 255]
+    };
+
+    let (pad, stroke, r_out, ledge_y, ledge_h, inset_x) = match size {
+        0..=17 => (1.0_f32, 1.0_f32, 3.0_f32, size.saturating_sub(3), 1_u32, 3_u32),
+        18..=21 => (1.0, 1.0, 4.0, size.saturating_sub(4), 1, 3),
+        22..=26 => (1.0, 1.5, 4.5, size.saturating_sub(5), 1, 3),
+        27..=30 => (1.0, 2.0, 5.5, size.saturating_sub(6), 1, 4),
+        31..=38 => (1.0, 2.0, 6.0, size.saturating_sub(7), 1, 4),
+        _ => {
+            let pad = (s * 0.035).round().max(1.0);
+            let stroke = (s * 0.0625).round().max(2.0);
+            let r_out = (s * 0.19).round();
+            let ledge_y = size.saturating_sub((s * 0.22).round() as u32);
+            let ledge_h = (size / 32).max(1);
+            let inset_x = (pad + stroke + 1.0).ceil() as u32;
+            (pad, stroke, r_out, ledge_y, ledge_h, inset_x)
+        }
+    };
+
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    draw_rounded_rect_stroke(&mut rgba, size, pad, r_out, stroke, fg);
+
+    // Subtle horizontal seam inside the bottom rim so the silhouette reads as a sculpted keycap.
+    let x_end = size.saturating_sub(inset_x);
+    for dy in 0..ledge_h {
+        let y = (ledge_y + dy) as i32;
+        for x in inset_x..x_end {
+            blend_pixel(&mut rgba, size, x as i32, y, fg_skirt);
+        }
+    }
+
+    // Center the pixel-aligned `C.` glyph inside the upper keycap face.
+    let (bitmap, scale) = select_glyph(size);
+    let gw = bitmap[0].len() as u32 * scale;
+    let gh = bitmap.len() as u32 * scale;
+    let face_center_x = s * 0.5;
+    let face_center_y = (pad + stroke + ledge_y as f32) * 0.5;
+    let ox = (face_center_x - gw as f32 * 0.5).round() as i32;
+    let oy = (face_center_y - gh as f32 * 0.5).round() as i32;
+
+    for (row_idx, row) in bitmap.iter().enumerate() {
+        for (col_idx, ch) in row.bytes().enumerate() {
+            let color = match ch {
+                b'X' => fg,
+                b'R' => vermilion,
+                _ => continue,
+            };
+            for sy in 0..scale {
+                for sx in 0..scale {
+                    let px = ox + (col_idx as u32 * scale + sx) as i32;
+                    let py = oy + (row_idx as u32 * scale + sy) as i32;
+                    blend_pixel(&mut rgba, size, px, py, color);
+                }
+            }
+        }
+    }
+
+    rgba
+}
+
+fn build_icon(dark_taskbar: bool) -> Image<'static> {
+    let size = tray_icon_size();
+    Image::new_owned(render_icon_rgba(size, dark_taskbar), size, size)
 }
 
 pub fn update_icon(app: &AppHandle, dark_taskbar: bool) {
@@ -116,11 +254,13 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let color_pick = MenuItem::with_id(app, "capture-color", "屏幕取色器", true, None::<&str>)?;
     let pin = MenuItem::with_id(app, "pin-clipboard", "剪贴板贴图", true, None::<&str>)?;
     let restore = MenuItem::with_id(app, "pin-restore", "恢复上次关闭的贴图", true, None::<&str>)?;
+    let show_pins = MenuItem::with_id(app, "pin-show", "显示全部贴图", true, None::<&str>)?;
+    let hide_pins = MenuItem::with_id(app, "pin-hide", "隐藏全部贴图", true, None::<&str>)?;
     let unpass = MenuItem::with_id(app, "pin-unpass", "关闭全部贴图的鼠标穿透", true, None::<&str>)?;
     let capture_sep = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[
         &show, &clip, &tr, &capture_sep, &capture, &ocr, &image_tr, &scroll, &gif, &color_pick,
-        &pin, &restore, &unpass, &sep, &settings, &quit,
+        &pin, &restore, &hide_pins, &show_pins, &unpass, &sep, &settings, &quit,
     ])?;
 
     let img = build_icon(window::system_taskbar_is_dark());
@@ -145,6 +285,11 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             ) => {
                 crate::hotkeys::dispatch(app, action);
             }
+            action @ ("pin-hide" | "pin-show") => {
+                if let Err(error) = crate::pin::pin_set_all_hidden(app.clone(), action == "pin-hide") {
+                    std::thread::spawn(move || show_capture_error(&error));
+                }
+            }
             "pin-unpass" => {
                 if let Err(error) = crate::pin::disable_all_click_through(app) {
                     std::thread::spawn(move || show_capture_error(&error));
@@ -166,4 +311,41 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         })
         .build(app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyph_bitmaps_are_rectangular_and_separate_c_from_dot() {
+        for glyph in [GLYPH_C_16, GLYPH_C_20, GLYPH_C_24, GLYPH_C_28, GLYPH_C_32] {
+            let width = glyph[0].len();
+            assert!(width > 0);
+            for row in glyph {
+                assert_eq!(row.len(), width);
+                assert!(!row.contains("XR") && !row.contains("RX"));
+            }
+        }
+    }
+
+    #[test]
+    fn render_icon_handles_all_standard_dpi_sizes_and_themes() {
+        for size in [16_u32, 20, 24, 28, 32, 40, 48, 64] {
+            for dark in [true, false] {
+                let rgba = render_icon_rgba(size, dark);
+                assert_eq!(rgba.len(), (size * size * 4) as usize);
+                // Top-left corner stays transparent outside the rounded keycap outline.
+                assert_eq!(rgba[3], 0);
+                let expected_fg = if dark { [244, 241, 236, 255] } else { [28, 26, 23, 255] };
+                let expected_red = if dark { [232, 90, 44, 255] } else { [210, 74, 34, 255] };
+                let (pixels, remainder) = rgba.as_chunks::<4>();
+                assert!(remainder.is_empty());
+                let has_fg = pixels.contains(&expected_fg);
+                let has_red = pixels.contains(&expected_red);
+                assert!(has_fg, "missing fg pixels for size={size}, dark={dark}");
+                assert!(has_red, "missing vermilion dot pixels for size={size}, dark={dark}");
+            }
+        }
+    }
 }

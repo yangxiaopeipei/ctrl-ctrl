@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
 mod apps;
 mod bookmarks;
 mod capture_live;
@@ -31,7 +32,7 @@ mod tray;
 mod window;
 
 use std::time::Duration;
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 
 fn main() {
     tauri::Builder::default()
@@ -47,12 +48,22 @@ fn main() {
         .setup(|app| {
             let handle = app.handle().clone();
             paths::init(app.path().app_data_dir()?);
-            config::load();
+            if config::load().is_err() {
+                // A fallback configuration could silently re-enable clipboard monitoring.
+                use windows::{core::{w, HSTRING}, Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK}};
+                let message = HSTRING::from(format!(
+                    "无法读取或迁移配置，已保留原文件并停止启动。\n\n请检查文件权限和格式。若更换了 Windows 账户或设备，请备份后将配置文件移出该目录，重新启动并填写密钥。\n\n{}",
+                    paths::data_dir().join("config.json").display()
+                ));
+                unsafe { MessageBoxW(None, &message, w!("Ctrl Ctrl 配置加载失败"), MB_OK | MB_ICONERROR) };
+                handle.exit(1);
+                return Ok(());
+            }
             db::init()?;
             let _ = snippets::reload();
             window::init_appearance(&handle);
-            screenshot::prepare_overlay(&handle);
             tray::create(&handle)?;
+            window::start_foreground_tracking();
             hook::start(handle.clone());
             for e in hotkeys::apply(&handle) {
                 eprintln!("hotkey error: {e}");
@@ -100,14 +111,16 @@ fn main() {
                 return;
             }
             if label == "gif-preview" {
-                if let WindowEvent::Destroyed = event {
-                    capture_live::clear_preview();
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = w.emit("gif-preview-close-requested", ());
                 }
                 return;
             }
             if label == "scroll-preview" {
-                if let WindowEvent::Destroyed = event {
-                    capture_live::clear_scroll_preview();
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = w.emit("scroll-preview-close-requested", ());
                 }
                 return;
             }
@@ -128,15 +141,18 @@ fn main() {
                 }
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
-                    let _ = w.hide();
+                    window::hide_label(w.app_handle(), label);
                 }
                 _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
-            commands::save_config,
+            commands::get_hotkey_status,
+            commands::get_hotkey_defaults,
+            commands::update_config,
             commands::search_apps,
+            files::file_index_status,
             commands::search_files,
             commands::preview_file,
             commands::everything_status,
@@ -165,6 +181,7 @@ fn main() {
             commands::reindex,
             commands::quit,
             commands::clip_list,
+            commands::clip_text,
             commands::clip_image,
             commands::clip_thumb,
             commands::clip_paste,
@@ -174,9 +191,22 @@ fn main() {
             commands::clip_clear,
             commands::clip_cleanup,
             commands::clip_stats,
+            clipboard::write_sensitive_text,
+            clipboard::clipboard_controls_get,
+            clipboard::clipboard_controls_set,
+            clipboard::clipboard_remove_items,
+            clipboard::clipboard_clear_scope,
+            clipboard::clipboard_edit_text,
             commands::copy_text,
             commands::paste_text,
             commands::translate,
+            commands::cancel_translation,
+            ai::ai_translate,
+            ai::ai_translate_blocks,
+            ai::ai_cancel,
+            commands::magpie_base_url,
+            ai::ai_models,
+            ai::ai_test,
             commands::start_screenshot,
             commands::ocr_image,
             commands::ocr_languages,
@@ -191,6 +221,7 @@ fn main() {
             screenshot::screenshot_ack_escape,
             screenshot::screenshot_nudge_cursor,
             screenshot::screenshot_last_rect,
+            screenshot::screenshot_refresh_color,
             screenshot::screenshot_copy_color,
             screenshot::screenshot_finish,
             screenshot::screenshot_stage,
@@ -199,6 +230,7 @@ fn main() {
             capture_live::live_get_state,
             capture_live::live_toggle_auto_scroll,
             capture_live::live_set_scroll_dir,
+            capture_live::live_scroll_undo,
             capture_live::live_toggle_pause,
             capture_live::live_set_fps,
             capture_live::live_gif_set_options,
@@ -208,6 +240,7 @@ fn main() {
             capture_live::live_scroll_stop_to_preview,
             capture_live::live_finish,
             capture_live::live_cancel,
+            capture_live::preview_session_id,
             capture_live::gif_preview_get_meta,
             capture_live::gif_preview_get_frame,
             capture_live::gif_preview_cancel_encode,
@@ -216,6 +249,7 @@ fn main() {
             capture_live::gif_preview_close,
             capture_live::scroll_preview_get_meta,
             capture_live::scroll_preview_get_png,
+            capture_live::scroll_preview_ocr,
             capture_live::scroll_preview_export,
             capture_live::scroll_preview_close,
             capture_toast::toast_get_state,
@@ -237,6 +271,9 @@ fn main() {
             pin::pin_set_options,
             pin::pin_set_view,
             pin::pin_snap,
+            pin::pin_set_all_hidden,
+            pin::pin_capacity,
+            pin::pin_close_all,
             pin::pin_close,
             pin::pin_abort_init,
             pin::pin_copy,

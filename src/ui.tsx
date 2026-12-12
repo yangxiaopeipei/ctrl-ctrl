@@ -469,6 +469,7 @@ export interface DockAction {
   keycap: string;
   label: string;
   primary?: boolean;
+  danger?: boolean;
   onClick?: () => void;
 }
 
@@ -477,12 +478,12 @@ export function ActionDock({ actions, left }: { actions: DockAction[]; left?: Re
   return (
     <div className="dock">
       <div className="dock-left">{left}</div>
-      <div className="dock-actions">
+      <div className="dock-actions" role="group" aria-label="当前操作">
         {actions.map((a) => (
           <button
             key={a.keycap}
             type="button"
-            className={`dock-btn${a.primary ? " primary" : ""}`}
+            className={`dock-btn${a.primary ? " primary" : ""}${a.danger ? " danger" : ""}`}
             onClick={a.onClick}
             disabled={!a.onClick}
           >

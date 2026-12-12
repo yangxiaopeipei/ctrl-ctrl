@@ -25,6 +25,57 @@ pub fn get_config() -> Config {
     config::get()
 }
 
+// Registration holds the status lock while dispatching work to the UI thread.
+#[tauri::command(async)]
+pub fn get_hotkey_status() -> Vec<hotkeys::HotkeyStatus> {
+    hotkeys::status()
+}
+
+#[tauri::command]
+pub fn get_hotkey_defaults() -> Config {
+    Config::default()
+}
+
+// Magpie publishes its active listen address separately from its credentials.
+fn magpie_loopback(addr: &str, tls: bool) -> Result<String, String> {
+    let mut socket: std::net::SocketAddr = addr.parse().map_err(|_| "Magpie 网关地址无效")?;
+    if socket.ip().is_unspecified() {
+        socket.set_ip(if socket.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    if !socket.ip().is_loopback() || socket.port() == 0 {
+        return Err("请手动填写 Magpie 网关地址".into());
+    }
+    let scheme = if tls { "https" } else { "http" };
+    Ok(format!("{scheme}://{socket}/v1"))
+}
+
+#[test]
+fn magpie_discovery_only_uses_local_addresses() {
+    assert_eq!(magpie_loopback("0.0.0.0:3425", false).unwrap(), "http://127.0.0.1:3425/v1");
+    assert_eq!(magpie_loopback("[::1]:4567", true).unwrap(), "https://[::1]:4567/v1");
+    assert!(magpie_loopback("192.168.1.5:3425", false).is_err());
+    assert!(magpie_loopback("127.0.0.1:0", false).is_err());
+}
+
+#[tauri::command]
+pub async fn magpie_base_url() -> Result<String, String> {
+    let home = std::env::var_os("USERPROFILE").ok_or("无法定位用户目录")?;
+    let path = std::path::PathBuf::from(home).join(".config/magpie/gateway.json");
+    let bytes = std::fs::read(path).map_err(|_| "未检测到 Magpie，请先启动网关或手动填写地址")?;
+    let info: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "无法读取 Magpie 网关地址")?;
+    let base = magpie_loopback(info["addr"].as_str().ok_or("未找到 Magpie 地址")?, info["tls"] == true)?;
+    let response = crate::http::ai_client(3, true)?
+        .get(format!("{base}/models")).send().await.map_err(|_| "无法连接本机 Magpie，请检查网关是否已启动")?;
+    if !matches!(response.status().as_u16(), 200 | 401 | 403) {
+        return Err("Magpie 模型接口不可用，请检查网关地址".into());
+    }
+    Ok(base)
+}
+
 /// Syncs Windows startup registry (`HKCU\...\Run\Ctrl Ctrl`) with config.
 /// Always re-applies `enable()` when true so moved/renamed binaries self-heal their path,
 /// and removes any orphaned legacy `WinGo` / `Pipe` startup entries pointing to older exe names.
@@ -90,13 +141,56 @@ fn cleanup_legacy_autostart() {
     }
 }
 
+static CONFIG_UPDATE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[tauri::command]
-pub async fn save_config(app: AppHandle, config: Config) -> Result<Vec<String>, String> {
-    let old = config::get();
-    config::save(config.clone())?;
-    let mut errors = hotkeys::apply(&app);
-    if let Err(e) = sync_autostart(&app, config.launch_at_startup) {
-        errors.push(e);
+pub async fn update_config(app: AppHandle, patch: serde_json::Value) -> Result<Config, String> {
+    let (old, updated, mut errors) = {
+        let _guard = CONFIG_UPDATE_LOCK.lock();
+        let old = config::get();
+        let mut patch = patch;
+        let fields = patch.as_object_mut().ok_or("配置更新必须是对象")?;
+        let mut candidate = serde_json::to_value(&old).map_err(|e| e.to_string())?;
+        let mut errors = Vec::new();
+        let mut bindings_changed = false;
+        for (key, value) in fields.iter() {
+            if (key == "hotkey" || key.ends_with("_hotkey")) && candidate.get(key).is_some() && candidate[key] != *value {
+                candidate[key] = value.clone();
+                bindings_changed = true;
+            }
+        }
+        if bindings_changed {
+            let candidate = serde_json::from_value(candidate).map_err(|_| "快捷键格式无效")?;
+            hotkeys::apply_config(&app, &candidate);
+            // The previous binding remains active on failure. Never write the rejected value to disk.
+            for status in hotkeys::status() {
+                if let Some(error) = status.error {
+                    if fields.remove(&status.key).is_some() { errors.push(error); }
+                }
+            }
+        }
+        let updated = match config::update(patch) {
+            Ok(saved) => saved,
+            Err(error) => {
+                if bindings_changed { hotkeys::apply_config(&app, &old); }
+                return Err(error);
+            }
+        };
+        (old, updated, errors)
+    };
+    errors.extend(apply_config(app, &old, &updated).await);
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(updated)
+}
+
+async fn apply_config(app: AppHandle, old: &Config, config: &Config) -> Vec<String> {
+    let mut errors = Vec::new();
+    if old.launch_at_startup != config.launch_at_startup {
+        if let Err(e) = sync_autostart(&app, config.launch_at_startup) {
+            errors.push(e);
+        }
     }
     if old.file_dirs != config.file_dirs || old.use_everything != config.use_everything {
         std::thread::spawn(files::rebuild_index_if_needed);
@@ -111,7 +205,7 @@ pub async fn save_config(app: AppHandle, config: Config) -> Result<Vec<String>, 
     }
     tray::update_icon(&app, window::tray_is_dark());
     let _ = app.emit("config-changed", ());
-    Ok(errors)
+    errors
 }
 
 #[tauri::command]
@@ -169,11 +263,15 @@ pub fn set_main_height(app: AppHandle, height: f64) {
 }
 
 #[tauri::command]
-pub async fn launch_app(app: AppHandle, id: String) -> Result<(), String> {
+pub async fn launch_app(app: AppHandle, id: String, query: Option<String>) -> Result<(), String> {
     window::hide(&app);
     tauri::async_runtime::spawn_blocking(move || {
+        apps::launch(&id)?;
         db::record_usage(&format!("app:{id}"));
-        apps::launch(&id)
+        if let Some(query) = query.as_deref() {
+            apps::record_query_selection(query, &id);
+        }
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -242,8 +340,8 @@ pub async fn trash_file(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn close_window_handle(hwnd: isize) {
-    sysops::close_window(hwnd);
+pub fn close_window_handle(hwnd: isize) -> Result<(), String> {
+    sysops::close_window(hwnd)
 }
 
 #[tauri::command]
@@ -320,10 +418,23 @@ pub fn quit(app: AppHandle) {
 }
 
 #[tauri::command]
-pub async fn clip_list(query: String, limit: u32) -> Result<Vec<Clip>, String> {
+pub async fn clip_list(query: String, limit: Option<u32>) -> Result<Vec<Clip>, String> {
     tauri::async_runtime::spawn_blocking(move || clipboard::list(&query, limit))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn clip_text(id: i64) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let clip = clipboard::get(id)?;
+        if clip.kind != "text" {
+            return Err("不是文本条目".to_string());
+        }
+        Ok(clip.content)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -344,10 +455,7 @@ pub async fn clip_thumb(id: i64) -> Result<String, String> {
 pub async fn clip_paste(app: AppHandle, win: tauri::WebviewWindow, id: i64) -> Result<(), String> {
     let label = win.label().to_string();
     tauri::async_runtime::spawn_blocking(move || {
-        let clip = clipboard::get(id)?;
-        clipboard::write(&clip)?;
-        window::paste_from_window(&app, &label);
-        Ok(())
+        window::paste_from_window(&app, &label, || clipboard::write_id_sequence(id))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -355,7 +463,7 @@ pub async fn clip_paste(app: AppHandle, win: tauri::WebviewWindow, id: i64) -> R
 
 #[tauri::command]
 pub async fn clip_copy(id: i64) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || clipboard::write(&clipboard::get(id)?))
+    tauri::async_runtime::spawn_blocking(move || clipboard::write_id(id))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -416,17 +524,21 @@ pub async fn copy_text(text: String) -> Result<(), String> {
 pub async fn paste_text(app: AppHandle, win: tauri::WebviewWindow, text: String) -> Result<(), String> {
     let label = win.label().to_string();
     tauri::async_runtime::spawn_blocking(move || {
-        clipboard::set_text(&text)?;
-        window::paste_from_window(&app, &label);
-        Ok(())
+        window::paste_from_window(&app, &label, || clipboard::set_text_sequence(&text))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn translate(text: String, provider: String, to: String) -> Result<TranslateResult, String> {
-    translate::translate(config::get(), text, provider, to).await
+pub async fn translate(win: tauri::WebviewWindow, text: String, provider: String, to: String, request_id: String) -> Result<TranslateResult, String> {
+    let scope = format!("{}:{provider}", win.label());
+    translate::translate_single(config::get(), text, provider, to, scope, request_id).await
+}
+
+#[tauri::command]
+pub fn cancel_translation(win: tauri::WebviewWindow, provider: String, request_id: String) {
+    translate::cancel_blocks(&format!("{}:{provider}", win.label()), &request_id);
 }
 
 #[tauri::command]

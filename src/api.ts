@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { ThemeId } from "./themes";
 
 export type ClipKind = "text" | "image" | "files";
@@ -34,6 +35,7 @@ export interface FilePreview {
 export interface Clip {
   id: number;
   kind: ClipKind;
+  text_chars: number | null;
   content: string;
   source: string | null;
   created_at: number;
@@ -156,6 +158,55 @@ export interface WebSearch {
   url: string;
 }
 
+export interface AiProvider {
+  id: string;
+  name: string;
+  base_url: string;
+  api_key: string;
+  model: string;
+}
+
+export const AI_MODES: Record<string, string> = {
+  smart: "智能翻译", literal: "精准直译", technical: "专业技术",
+  business: "商务办公", polish: "润色改写", custom: "自定义",
+};
+
+export const magpieBaseUrl = () => invoke<string>("magpie_base_url");
+export const aiModels = (provider: AiProvider) => invoke<string[]>("ai_models", { provider });
+export const aiTest = (provider: AiProvider) => invoke<string>("ai_test", { provider });
+
+export function startAiTranslation(text: string, target: string, mode: string, onDelta: (delta: string) => void) {
+  const requestId = crypto.randomUUID();
+  let cancelled = false;
+  let running = false;
+  const result = (async () => {
+    const unlisten = await getCurrentWebviewWindow().listen<{ id: string; delta: string }>(
+      "ai-translation", ({ payload }) => {
+        if (!cancelled && payload.id === requestId) onDelta(payload.delta);
+      },
+    );
+    try {
+      if (cancelled) throw new Error("翻译已取消");
+      running = true;
+      return await invoke<string>("ai_translate", { requestId, text, target, mode });
+    } finally {
+      running = false;
+      unlisten();
+    }
+  })();
+  return { result, cancel() {
+    if (!cancelled && running) void invoke("ai_cancel", { requestId }).catch(() => {});
+    cancelled = true;
+  } };
+}
+
+export interface HotkeyStatus {
+  key: string;
+  value: string;
+  state: "registered" | "disabled" | "error";
+  error: string | null;
+}
+
 export interface Config {
   hotkey: string;
   clipboard_hotkey: string;
@@ -164,11 +215,41 @@ export interface Config {
   screenshot_ocr_hotkey: string;
   screenshot_translate_hotkey: string;
   screenshot_gif_hotkey: string;
+  screenshot_scroll_hotkey: string;
   color_picker_hotkey: string;
   pin_hotkey: string;
   screenshot_save_dir: string;
   screenshot_format: "png" | "jpg";
   screenshot_jpg_quality: number;
+  screenshot_snap_enabled: boolean;
+  screenshot_snap_distance: number;
+  screenshot_smart_select: boolean;
+  screenshot_mask_color: string;
+  screenshot_mask_opacity: number;
+  screenshot_guides: boolean;
+  screenshot_guide_color: string;
+  screenshot_guide_mode: "thirds" | "center" | "both";
+  screenshot_loupe_enabled: boolean;
+  screenshot_loupe_scale: number;
+  screenshot_loupe_zoom: 6 | 12 | 22;
+  screenshot_default_action: "copy" | "save" | "pin" | "review";
+  screenshot_delay_secs: number;
+  screenshot_filename_template: string;
+  screenshot_color_format: "hex" | "rgb" | "hsl";
+  screenshot_color_continuous: boolean;
+  screenshot_ocr_review: boolean;
+  screenshot_ocr_keep_lines: boolean;
+  pin_default_opacity: number;
+  pin_default_locked: boolean;
+  pin_default_dock: boolean;
+  translate_granularity: "line" | "block";
+  translate_compare: boolean;
+  translate_font_size: number;
+  gif_default_fps: number;
+  gif_countdown_secs: number;
+  gif_output_width: number;
+  gif_loop_count: number;
+  scroll_interval_ms: number;
   ocr_engine: "windows" | "vision_api";
   ocr_lang: string;
   ocr_silent: boolean;
@@ -178,6 +259,8 @@ export interface Config {
   vision_api_key: string;
   vision_api_model: string;
   launch_at_startup: boolean;
+  show_home_dropdown: boolean;
+  ip_auto_public: boolean;
   theme: ThemeId;
   ui_font: string;
   clipboard_enabled: boolean;
@@ -188,9 +271,16 @@ export interface Config {
   bookmarks_enabled: boolean;
   snippet_expand_enabled: boolean;
   pinned_ids: string[];
+  app_aliases: Record<string, string[]>;
   default_shell: string;
   shell_cwd: string;
   web_searches: WebSearch[];
+  ai_providers: AiProvider[];
+  ai_translate_provider: string;
+  ai_mode: string;
+  ai_trigger: string;
+  ai_custom_prompt: string;
+  ocr_ai_provider: string;
   translate_providers: string[];
   translate_target: string;
   google_base: string;
@@ -219,7 +309,9 @@ export const api = {
   ocrLanguages: () => invoke<{ tag: string; name: string }[]>("ocr_languages"),
   testVision: (base: string, key: string, model: string) => invoke<void>("vision_test", { base, key, model }),
   getConfig: () => invoke<Config>("get_config"),
-  saveConfig: (config: Config) => invoke<string[]>("save_config", { config }),
+  getHotkeyStatus: () => invoke<HotkeyStatus[]>("get_hotkey_status"),
+  getHotkeyDefaults: () => invoke<Config>("get_hotkey_defaults"),
+  updateConfig: (patch: Partial<Config>) => invoke<Config>("update_config", { patch }),
   searchApps: (query: string) => invoke<AppItem[]>("search_apps", { query }),
   searchFiles: (query: string, limit: number) => invoke<FileHit[]>("search_files", { query, limit }),
   previewFile: (path: string) => invoke<FilePreview>("preview_file", { path }),
@@ -228,7 +320,7 @@ export const api = {
   setWindowTheme: (dark: boolean, skin?: string) => invoke<void>("set_window_theme", { dark, skin: skin ?? null }),
   setWindowMode: (mode: string) => invoke<void>("set_window_mode", { mode }),
   setMainHeight: (height: number) => invoke<void>("set_main_height", { height }),
-  launchApp: (id: string) => invoke<void>("launch_app", { id }),
+  launchApp: (id: string, query = "") => invoke<void>("launch_app", { id, query }),
   openPath: (path: string) => invoke<void>("open_path", { path }),
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
   runAsAdmin: (path: string) => invoke<void>("run_as_admin", { path }),
@@ -250,7 +342,8 @@ export const api = {
   openDataDir: () => invoke<void>("open_data_dir"),
   reindex: () => invoke<void>("reindex"),
   quit: () => invoke<void>("quit"),
-  clipList: (query: string, limit = 300) => invoke<Clip[]>("clip_list", { query, limit }),
+  clipText: (id: number) => invoke<string>("clip_text", { id }),
+  clipList: (query: string, limit: number | null = null) => invoke<Clip[]>("clip_list", { query, limit }),
   clipImage: (id: number) => invoke<string>("clip_image", { id }),
   clipThumb: (id: number) => invoke<string>("clip_thumb", { id }),
   clipPaste: (id: number) => invoke<void>("clip_paste", { id }),
@@ -262,8 +355,17 @@ export const api = {
   clipStats: () => invoke<ClipStats>("clip_stats"),
   copyText: (text: string) => invoke<void>("copy_text", { text }),
   pasteText: (text: string) => invoke<void>("paste_text", { text }),
-  translate: (text: string, provider: string, to: string) =>
-    invoke<TranslateResult>("translate", { text, provider, to }),
+  translate: async (text: string, provider: string, to: string, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    const requestId = crypto.randomUUID();
+    const cancel = () => { void invoke("cancel_translation", { provider, requestId }).catch(() => {}); };
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      return await invoke<TranslateResult>("translate", { text, provider, to, requestId });
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
+  },
   snippetList: (query: string) => invoke<Snippet[]>("snippet_list", { query }),
   snippetSave: (id: number | null, name: string, keyword: string, content: string) =>
     invoke<Snippet>("snippet_save", { id, name, keyword, content }),
@@ -304,10 +406,27 @@ export const PROVIDER_META: Record<string, ProviderMeta> = {
   baidu: { name: "百度翻译", short: "百", color: "#2932e1" },
   youdao: { name: "有道翻译", short: "有", color: "#e11d48" },
   deepl: { name: "DeepL", short: "DL", color: "#0f2b46" },
+  ai: { name: "AI 翻译", short: "AI", color: "#087f73" },
 };
+
+export function visionReady(c: Config): boolean {
+  const shared = c.ai_providers.find((p) => p.id === c.ocr_ai_provider);
+  if (c.ocr_ai_provider && !shared) return false;
+  const base = shared?.base_url ?? c.vision_api_base;
+  try {
+    const url = new URL(base.trim());
+    const local = /^(localhost|127(?:\.\d+){3}|\[::1\])$/i.test(url.hostname);
+    return !!c.vision_api_model.trim() && (url.protocol === "https:" || (url.protocol === "http:" && local)) &&
+      !url.username && !url.password && !url.search && !url.hash;
+  } catch {
+    return false;
+  }
+}
 
 export function providerReady(p: string, c: Config): boolean {
   switch (p) {
+    case "ai":
+      return c.ai_providers.some((v) => v.id === c.ai_translate_provider && v.base_url.trim() && v.model.trim());
     case "google":
       return true;
     case "deepl":

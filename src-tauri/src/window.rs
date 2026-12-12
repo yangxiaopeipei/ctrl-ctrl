@@ -4,34 +4,52 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::{
     ffi::c_void,
-    sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering},
+    sync::{atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering}, mpsc, OnceLock},
     time::Duration,
 };
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder,
 };
 use windows::core::w;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    PostThreadMessageW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG, WM_APP, WINEVENT_OUTOFCONTEXT,
+};
 
-const MAIN_W: f64 = 840.0;
-const MAIN_H: f64 = 540.0;
-const MAIN_MIN_H: f64 = 260.0;
+const MAIN_W: f64 = 680.0;
+const MAIN_H: f64 = 520.0;
+const MAIN_MIN_H: f64 = 54.0;
+const MAIN_COMPACT_LIGHT_H: f64 = 54.0;
+const MAIN_COMPACT_HARDWARE_H: f64 = 58.0;
 const CLIP_W: f64 = 388.0;
 const CLIP_H: f64 = 560.0;
 const TR_W: f64 = 440.0;
 const TR_INIT_H: f64 = 192.0;
 const BLUR_GRACE_MS: i64 = 550;
 
-static PREV: AtomicIsize = AtomicIsize::new(0);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Destination {
+    hwnd: isize,
+    process_id: u32,
+}
+
+static PREV: Mutex<Option<Destination>> = Mutex::new(None);
+static FOREGROUND_TRACKING: AtomicBool = AtomicBool::new(false);
+static TRACKER_THREAD: AtomicU32 = AtomicU32::new(0);
+static TRACKER_REQUESTS: OnceLock<mpsc::Sender<mpsc::SyncSender<Option<Destination>>>> = OnceLock::new();
+const TRACKER_SNAPSHOT: u32 = WM_APP + 1;
 static DARK: AtomicBool = AtomicBool::new(false);
 static THEME_SKIN: Mutex<String> = Mutex::new(String::new());
 static MODE: Mutex<String> = Mutex::new(String::new());
-static LAST_MAIN_H: AtomicI64 = AtomicI64::new(540);
+static LAST_MAIN_H: AtomicI64 = AtomicI64::new(520);
 
 static PINNED_MAIN: AtomicBool = AtomicBool::new(false);
 static PINNED_CLIP: AtomicBool = AtomicBool::new(false);
@@ -64,33 +82,100 @@ pub fn is_own_hwnd(app: &AppHandle, hwnd: isize) -> bool {
     })
 }
 
-fn capture_prev_window(app: &AppHandle) {
+fn observe_destination(previous: Option<Destination>, hwnd: isize, process_id: u32, own_process: u32) -> Option<Destination> {
+    if hwnd == 0 || process_id == 0 {
+        None
+    } else if process_id == own_process {
+        previous
+    } else {
+        Some(Destination { hwnd, process_id })
+    }
+}
+
+fn observe_foreground(hwnd: isize) {
+    let mut process_id = 0;
+    if hwnd != 0 {
+        unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut c_void), Some(&mut process_id)); }
+    }
+    let mut prev = PREV.lock();
+    *prev = observe_destination(*prev, hwnd, process_id, std::process::id());
+}
+
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32,
+) {
+    observe_foreground(hwnd.0 as isize);
+}
+
+/// Listen out of process: this does not inject code into other applications.
+pub fn start_foreground_tracking() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (requests, request_rx) = mpsc::channel::<mpsc::SyncSender<Option<Destination>>>();
+    let _ = TRACKER_REQUESTS.set(requests);
+    std::thread::spawn(move || unsafe {
+        let hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None,
+            Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT);
+        if hook.0.is_null() {
+            let _ = tx.send(false);
+            return;
+        }
+        TRACKER_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+        FOREGROUND_TRACKING.store(true, Ordering::SeqCst);
+        observe_foreground(input::foreground_hwnd());
+        let _ = tx.send(true);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if msg.message == TRACKER_SNAPSHOT {
+                // A failed post or timeout can leave a disconnected request in front.
+                while let Ok(reply) = request_rx.try_recv() {
+                    if reply.send(*PREV.lock()).is_ok() { break; }
+                }
+            } else {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        FOREGROUND_TRACKING.store(false, Ordering::SeqCst);
+    });
+    if !rx.recv().unwrap_or(false) {
+        eprintln!("无法跟踪前台窗口，粘贴将不可用");
+    }
+}
+
+fn recent_destination() -> Option<Destination> {
+    if !FOREGROUND_TRACKING.load(Ordering::SeqCst) {
+        return None;
+    }
+    let (reply, response) = mpsc::sync_channel(1);
+    TRACKER_REQUESTS.get()?.send(reply).ok()?;
+    unsafe {
+        PostThreadMessageW(TRACKER_THREAD.load(Ordering::SeqCst), TRACKER_SNAPSHOT, WPARAM(0), LPARAM(0)).ok()?;
+    }
+    response.recv_timeout(Duration::from_millis(250)).ok().flatten()
+}
+
+fn capture_prev_window(_app: &AppHandle) {
     let fg = input::foreground_hwnd();
-    if fg != 0 && !is_own_hwnd(app, fg) {
-        PREV.store(fg, Ordering::SeqCst);
+    if fg != 0 {
+        observe_foreground(fg);
     }
 }
 
 fn theme_is_dark(theme: &str) -> bool {
     match theme {
         "dark" | "nord" | "espresso" | "pixel-dark" => true,
-        "light" | "hardware" | "paper" | "mint" | "pixel-light" => false,
-        _ => system_apps_is_dark(),
+        "system" => system_apps_is_dark(),
+        _ => false,
     }
 }
 
 fn resolved_skin(theme: &str, dark: bool) -> &'static str {
     match theme {
-        "hardware" | "paper" => "hardware",
         "light" | "mint" | "pixel-light" => "light",
         "dark" | "nord" | "espresso" | "pixel-dark" => "dark",
-        _ => {
-            if dark {
-                "dark"
-            } else {
-                "light"
-            }
-        }
+        "system" if dark => "dark",
+        "system" => "light",
+        _ => "hardware",
     }
 }
 
@@ -100,7 +185,7 @@ pub fn style_window_skin(win: &tauri::WebviewWindow, dark: bool, skin: &str) {
     let Ok(raw) = win.hwnd() else {
         return;
     };
-    let hwnd = HWND(raw.0 as *mut c_void);
+    let hwnd = HWND(raw.0);
     let is_hardware = skin == "hardware" || skin == "dark";
     // 0x00BBGGRR
     let border_color: u32 = match skin {
@@ -181,16 +266,27 @@ pub fn tray_is_dark() -> bool {
     system_taskbar_is_dark()
 }
 
+fn compact_main_height(skin: &str) -> f64 {
+    if skin == "hardware" || skin == "dark" {
+        MAIN_COMPACT_HARDWARE_H
+    } else {
+        MAIN_COMPACT_LIGHT_H
+    }
+}
+
 pub fn init_appearance(app: &AppHandle) {
-    let theme = config::get().theme;
-    let dark = theme_is_dark(&theme);
-    let skin = resolved_skin(&theme, dark);
+    let cfg = config::get();
+    let dark = theme_is_dark(&cfg.theme);
+    let skin = resolved_skin(&cfg.theme, dark);
     DARK.store(dark, Ordering::SeqCst);
     *THEME_SKIN.lock() = skin.to_string();
     for label in ["main", "clipboard", "translate", "settings"] {
         if let Some(win) = app.get_webview_window(label) {
             style_window_skin(&win, dark, skin);
         }
+    }
+    if !cfg.show_home_dropdown {
+        resize_main_height(app, compact_main_height(skin));
     }
 }
 
@@ -215,14 +311,57 @@ pub fn set_mode(mode: &str) {
     *MODE.lock() = mode.to_string();
 }
 
-/// Adjusts the main launcher window height while keeping its top-left anchor fixed.
+fn clamped_vertical_origin(
+    pos_y: i32,
+    old_h_px: i32,
+    new_h_px: i32,
+    mon_y: i32,
+    mon_h: i32,
+) -> i32 {
+    let max_y = mon_y + (mon_h - new_h_px).max(0);
+    if new_h_px > old_h_px {
+        pos_y.clamp(mon_y, max_y)
+    } else {
+        pos_y
+    }
+}
+
+/// Adjusts only the main launcher window height via Tauri's `set_size` so
+/// `tao`'s undecorated-shadow frame offsets and DPI scaling stay 100% consistent
+/// (width stays locked at `MAIN_W` with zero horizontal drift).
 pub fn resize_main_height(app: &AppHandle, height: f64) {
-    let clamped = height.clamp(MAIN_MIN_H, MAIN_H).round() as i64;
-    if LAST_MAIN_H.swap(clamped, Ordering::SeqCst) == clamped {
+    let clamped_h = height.clamp(MAIN_MIN_H, MAIN_H).round() as i64;
+    let prev_h = LAST_MAIN_H.swap(clamped_h, Ordering::SeqCst);
+    if prev_h == clamped_h {
         return;
     }
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_size(LogicalSize::new(MAIN_W, clamped as f64));
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = win.set_size(LogicalSize::new(MAIN_W, clamped_h as f64));
+    if clamped_h <= prev_h || !win.is_visible().unwrap_or(false) {
+        return;
+    }
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+        if let Some(mon) = win.current_monitor().ok().flatten().or_else(|| {
+            app.cursor_position()
+                .ok()
+                .and_then(|c| app.monitor_from_point(c.x, c.y).ok().flatten())
+        }) {
+            let work = mon.work_area();
+            let (mp, ms, scale) = (work.position, work.size, mon.scale_factor());
+            let old_h_px = (prev_h as f64 * scale).round() as i32;
+            let ny = clamped_vertical_origin(
+                pos.y,
+                old_h_px,
+                size.height as i32,
+                mp.y,
+                ms.height as i32,
+            );
+            if ny != pos.y {
+                let _ = win.set_position(PhysicalPosition::new(pos.x, ny));
+            }
+        }
     }
 }
 
@@ -301,6 +440,13 @@ pub fn show_main(app: &AppHandle, mode: &str, text: Option<String>) {
         return;
     };
     if !win.is_visible().unwrap_or(false) {
+        let is_search_family = matches!(
+            mode,
+            "search" | "files" | "windows" | "kill" | "bookmarks" | "catalog"
+        );
+        if !is_search_family {
+            resize_main_height(app, MAIN_H);
+        }
         position_main(app, &win);
     }
     *MODE.lock() = mode.to_string();
@@ -335,7 +481,7 @@ pub fn toggle(app: &AppHandle, mode: &str) {
         "clipboard" => {
             if let Some(win) = app.get_webview_window("clipboard") {
                 if win.is_visible().unwrap_or(false) {
-                    let _ = win.hide();
+                    hide_label(app, "clipboard");
                     return;
                 }
             }
@@ -344,7 +490,7 @@ pub fn toggle(app: &AppHandle, mode: &str) {
         "translate" => {
             if let Some(win) = app.get_webview_window("translate") {
                 if win.is_visible().unwrap_or(false) {
-                    let _ = win.hide();
+                    hide_label(app, "translate");
                     return;
                 }
             }
@@ -354,7 +500,7 @@ pub fn toggle(app: &AppHandle, mode: &str) {
             if let Some(win) = app.get_webview_window("main") {
                 let visible = win.is_visible().unwrap_or(false);
                 if visible && *MODE.lock() == mode {
-                    let _ = win.hide();
+                    hide_label(app, "main");
                     return;
                 }
             }
@@ -366,6 +512,13 @@ pub fn toggle(app: &AppHandle, mode: &str) {
 pub fn hide_label(app: &AppHandle, label: &str) {
     if let Some(win) = app.get_webview_window(label) {
         let _ = win.hide();
+        if label == "main" {
+            let _ = app.emit_to("main", "launcher-hide", ());
+        } else if label == "clipboard" {
+            let _ = app.emit_to("clipboard", "clipboard-hide", ());
+        } else if label == "translate" {
+            let _ = app.emit_to("translate", "translate-hide", ());
+        }
     }
 }
 
@@ -405,13 +558,13 @@ pub fn resize_popup(app: &AppHandle, label: &str, width: f64, height: f64) {
     }) else {
         return;
     };
-    let (mp, ms, scale) = (mon.position(), mon.size(), mon.scale_factor());
+    let work = mon.work_area();
+    let (mp, ms, scale) = (work.position, work.size, mon.scale_factor());
     let margin = (10.0 * scale) as i32;
-    let taskbar_margin = (52.0 * scale) as i32;
     let w_px = (w * scale).round() as i32;
     let h_px = (h * scale).round() as i32;
     let max_x = mp.x + (ms.width as i32 - w_px - margin).max(margin);
-    let max_y = mp.y + (ms.height as i32 - h_px - taskbar_margin).max(margin);
+    let max_y = mp.y + (ms.height as i32 - h_px - margin).max(margin);
     let nx = pos.x.clamp(mp.x + margin, max_x);
     let ny = pos.y.clamp(mp.y + margin, max_y);
     if nx != pos.x || ny != pos.y {
@@ -426,15 +579,17 @@ fn position_main(app: &AppHandle, win: &tauri::WebviewWindow) {
     let Ok(Some(mon)) = app.monitor_from_point(cursor.x, cursor.y) else {
         return;
     };
-    let (mp, ms, scale) = (mon.position(), mon.size(), mon.scale_factor());
-    let w = (MAIN_W * scale) as i32;
-    let h = (MAIN_H * scale) as i32;
-    let taskbar_margin = (52.0 * scale) as i32;
+    let work = mon.work_area();
+    let (mp, ms, scale) = (work.position, work.size, mon.scale_factor());
+    let w = (MAIN_W * scale).round() as i32;
+    let h = (MAIN_H * scale).round() as i32;
     let max_x = mp.x + (ms.width as i32 - w).max(0);
-    let max_y = mp.y + (ms.height as i32 - h - taskbar_margin).max(0);
+    let max_y = mp.y + (ms.height as i32 - h).max(0);
     let x = (mp.x + (ms.width as i32 - w) / 2).clamp(mp.x, max_x);
     let y = (mp.y + (ms.height as f64 * 0.18) as i32).clamp(mp.y, max_y);
     let _ = win.set_position(PhysicalPosition::new(x, y));
+    let cur_h = LAST_MAIN_H.load(Ordering::SeqCst) as f64;
+    let _ = win.set_size(LogicalSize::new(MAIN_W, cur_h));
 }
 
 /// Positions compact popups near the cursor, automatically clamping inside monitor work area.
@@ -452,22 +607,22 @@ fn position_near_cursor(
     let Ok(Some(mon)) = app.monitor_from_point(cursor.x, cursor.y) else {
         return;
     };
-    let (mp, ms, scale) = (mon.position(), mon.size(), mon.scale_factor());
+    let work = mon.work_area();
+    let (mp, ms, scale) = (work.position, work.size, mon.scale_factor());
     let w = (w_log * scale).round() as i32;
     let h = (h_log * scale).round() as i32;
     let margin = (12.0 * scale) as i32;
-    let taskbar_margin = (52.0 * scale) as i32;
     let min_x = mp.x + margin;
     let min_y = mp.y + margin;
     let max_x = (mp.x + ms.width as i32 - w - margin).max(min_x);
-    let max_y = (mp.y + ms.height as i32 - h - taskbar_margin).max(min_y);
+    let max_y = (mp.y + ms.height as i32 - h - margin).max(min_y);
 
     let (cx, cy) = (cursor.x.round() as i32, cursor.y.round() as i32);
     let (raw_x, raw_y) = if below_cursor {
         let gap = (18.0 * scale) as i32;
         let x = cx - w / 3;
         let below_y = cy + gap;
-        let y = if below_y + h <= mp.y + ms.height as i32 - taskbar_margin {
+        let y = if below_y + h <= mp.y + ms.height as i32 - margin {
             below_y
         } else {
             cy - h - gap
@@ -490,24 +645,70 @@ fn position_near_cursor(
     let _ = win.set_position(PhysicalPosition::new(x, y));
 }
 
+static PASTE_LOCK: Mutex<()> = Mutex::new(());
+
+fn paste_matches(target: isize, foreground: isize, sequence: u32, current: u32) -> bool {
+    target != 0 && target == foreground && sequence != 0 && sequence == current
+}
+
 /// Re-activates the previous external window and sends Ctrl+V.
 /// Keeps the calling popup open if that popup is pinned.
 /// Must be called off the main thread.
-pub fn paste_from_window(app: &AppHandle, source_label: &str) {
+pub fn paste_from_window(app: &AppHandle, source_label: &str, write: impl FnOnce() -> Result<u32, String>) -> Result<(), String> {
+    const ERROR: &str = "无法安全粘贴，请切换到目标窗口并重试";
+    let _paste_guard = PASTE_LOCK.try_lock().ok_or("已有粘贴操作正在进行")?;
+    if !FOREGROUND_TRACKING.load(Ordering::SeqCst) {
+        return Err(ERROR.into());
+    }
+    let source = app.get_webview_window(source_label)
+        .and_then(|win| win.hwnd().ok())
+        .map(|hwnd| hwnd.0 as isize)
+        .ok_or(ERROR)?;
+    if source == 0 || input::foreground_hwnd() != source {
+        return Err(ERROR.into());
+    }
+    // The snapshot request runs on the event thread after queued foreground events.
+    let target = recent_destination().ok_or(ERROR)?;
+    if input::foreground_hwnd() != source {
+        return Err(ERROR.into());
+    }
+    let hwnd = HWND(target.hwnd as *mut c_void);
+    let mut process_id = 0;
+    let valid = unsafe {
+        IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool()
+            && GetWindowThreadProcessId(hwnd, Some(&mut process_id)) != 0
+    };
+    if !valid || process_id != target.process_id || process_id == std::process::id() {
+        return Err(ERROR.into());
+    }
+    if input::foreground_hwnd() != source { return Err(ERROR.into()); }
+    let sequence = write()?;
     let keep_open = matches!(source_label, "clipboard" | "translate")
         && pin_flag(source_label).load(Ordering::SeqCst);
     if !keep_open {
         hide_label(app, source_label);
         std::thread::sleep(Duration::from_millis(55));
     }
-    input::activate_window(PREV.load(Ordering::SeqCst));
+    let foreground = input::foreground_hwnd();
+    if foreground != source && foreground != target.hwnd {
+        return Err(ERROR.into());
+    }
+    input::activate_window(target.hwnd);
     std::thread::sleep(Duration::from_millis(115));
+    let mut current_process = 0;
+    if unsafe { !IsWindow(Some(hwnd)).as_bool() || GetWindowThreadProcessId(hwnd, Some(&mut current_process)) == 0 } || current_process != target.process_id {
+        return Err(ERROR.into());
+    }
+    if !paste_matches(target.hwnd, input::foreground_hwnd(), sequence, unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }) {
+        return Err(ERROR.into());
+    }
     input::send_ctrl_combo(0x56);
+    Ok(())
 }
 
 /// Hides the main launcher, re-activates the previous window and sends Ctrl+V.
-pub fn paste_to_prev(app: &AppHandle) {
-    paste_from_window(app, "main");
+pub fn paste_to_prev(app: &AppHandle, write: impl FnOnce() -> Result<u32, String>) -> Result<(), String> {
+    paste_from_window(app, "main", write)
 }
 
 fn valid_settings_tab(tab: Option<&str>) -> Option<&'static str> {
@@ -517,6 +718,7 @@ fn valid_settings_tab(tab: Option<&str>) -> Option<&'static str> {
         "search" | "files" | "websearch" | "bookmarks" | "terminal" => Some("search"),
         "clipboard" | "snippets" | "extensions" => Some("clipboard"),
         "translate" | "ocr" => Some("translate"),
+        "ai" => Some("ai"),
         "capture" | "screenshot" | "gif" => Some("capture"),
         "about" => Some("about"),
         _ => None,
@@ -570,7 +772,52 @@ pub fn spawn_settings(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_settings_tab;
+    use super::{clamped_vertical_origin, observe_destination, paste_matches, resolved_skin, theme_is_dark, valid_settings_tab, Destination};
+
+    #[test]
+    fn pinned_popup_tracks_latest_external_window() {
+        let a = Some(Destination { hwnd: 10, process_id: 100 });
+        let b = Some(Destination { hwnd: 20, process_id: 200 });
+        let after_popup = observe_destination(a, 30, 1, 1);
+        assert_eq!(after_popup, a);
+        let after_switch = observe_destination(after_popup, 20, 200, 1);
+        assert_eq!(after_switch, b);
+        assert_eq!(observe_destination(after_switch, 30, 1, 1), b);
+        assert_eq!(observe_destination(b, 0, 0, 1), None);
+        assert_eq!(observe_destination(b, 40, 0, 1), None);
+    }
+
+    #[test]
+    fn paste_rejects_foreground_or_clipboard_changes() {
+        assert!(paste_matches(20, 20, 7, 7));
+        assert!(!paste_matches(20, 30, 7, 7));
+        assert!(!paste_matches(20, 20, 7, 8));
+        assert!(!paste_matches(20, 20, 0, 0));
+        assert!(!paste_matches(0, 0, 7, 7));
+    }
+
+    #[test]
+    fn native_skin_matches_frontend_fallbacks() {
+        for id in ["hardware", "keycap", "paper", "unknown"] {
+            assert!(!theme_is_dark(id));
+            assert_eq!(resolved_skin(id, true), "hardware");
+        }
+        assert_eq!(resolved_skin("system", true), "dark");
+        assert_eq!(resolved_skin("system", false), "light");
+    }
+
+    #[test]
+    fn vertical_resize_pins_top_and_clamps_bottom_work_area() {
+        // Normal top-anchored expand and collapse preserve exact top edge.
+        assert_eq!(clamped_vertical_origin(194, 58, 304, 0, 1028), 194);
+        assert_eq!(clamped_vertical_origin(194, 480, 58, 0, 1028), 194);
+
+        // Expanding near the bottom of the screen nudges upward above the taskbar.
+        assert_eq!(clamped_vertical_origin(900, 58, 480, 0, 1028), 1028 - 480);
+        assert_eq!(clamped_vertical_origin(-300, 58, 720, -1440, 1400), -760);
+        assert_eq!(clamped_vertical_origin(-40, 58, 720, 48, 1000), 48);
+        assert_eq!(clamped_vertical_origin(10, 58, 720, 0, 600), 0);
+    }
 
     #[test]
     fn settings_tab_routing_accepts_categorized_and_legacy_ids() {

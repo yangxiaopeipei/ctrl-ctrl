@@ -3,10 +3,11 @@ import type { KeyboardEvent, ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { version } from "../package.json";
-import { api, errText, formatBytes, PROVIDER_META, providerReady } from "./api";
-import type { ClipStats, Config, EverythingStatus, FontInfo, ShellInfo, WebSearch } from "./api";
+import { aiModels, aiTest, AI_MODES, api, errText, formatBytes, magpieBaseUrl, PROVIDER_META, providerReady, visionReady } from "./api";
+import type { AiProvider, ClipStats, Config, EverythingStatus, FontInfo, HotkeyStatus, ShellInfo, WebSearch } from "./api";
 import { normalizeThemeId, THEMES } from "./themes";
-import appIcon from "./assets/app-icon.png";
+import appIcon from "../src-tauri/icons/128x128.png";
+import { ToolbarSettings } from "./screenshot/ToolbarSettings";
 import {
   CaptureIcon,
   ClipboardIcon,
@@ -25,7 +26,7 @@ const REPO_URL = "https://github.com/yangxiaopeipei/ctrl-ctrl";
 const RELEASES_URL = `${REPO_URL}/releases`;
 const ISSUES_URL = `${REPO_URL}/issues`;
 
-type Tab = "general" | "hotkeys" | "search" | "clipboard" | "translate" | "capture" | "about";
+type Tab = "general" | "hotkeys" | "search" | "clipboard" | "translate" | "ai" | "capture" | "about";
 
 interface TabItem {
   id: Tab;
@@ -39,6 +40,7 @@ const NAV_TABS: TabItem[] = [
   { id: "search", name: "搜索与终端", icon: <FolderIcon size={15} /> },
   { id: "clipboard", name: "剪贴板与片段", icon: <ClipboardIcon size={15} /> },
   { id: "translate", name: "翻译与 OCR", icon: <TranslateIcon size={15} /> },
+  { id: "ai", name: "AI 服务", icon: <SettingsIcon size={15} /> },
   { id: "capture", name: "截图与录屏", icon: <CaptureIcon size={15} /> },
 ];
 
@@ -70,6 +72,7 @@ interface SettingIndexEntry {
 
 const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "startup", tab: "general", anchor: "sec-general", title: "开机自启与网络代理", group: "通用与外观", keywords: "开机 启动 代理 proxy http 索引 数据目录" },
+  { id: "home-dropdown", tab: "general", anchor: "sec-general", title: "空搜索时展示下拉框", group: "通用与外观", keywords: "下拉 下拉框 单行 搜索框 极简 收起 展开 compact dropdown 首页" },
   { id: "theme", tab: "general", anchor: "sec-appearance", title: "外观主题皮肤", group: "通用与外观", keywords: "外观 主题 皮肤 深色 浅色 复古 键帽 炭黑 暗黑 theme dark light" },
   { id: "fonts", tab: "general", anchor: "sec-fonts", title: "应用字体", group: "通用与外观", keywords: "字体 font ui 微软雅黑 cascadia jetbrains 霞鹜 鸿蒙 键帽" },
   { id: "hotkeys-core", tab: "hotkeys", anchor: "sec-hotkeys", title: "全局唤起热键", group: "快捷键与指令", keywords: "快捷键 热键 双击 ctrl alt shift 划词 剪贴板 截图 取色 取色器 hotkey" },
@@ -82,9 +85,22 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "snippets", tab: "clipboard", anchor: "sec-snippets", title: "文本片段自动展开与变量", group: "剪贴板与片段", keywords: "片段 短语 模板 缩写 展开 变量 date uuid snippet" },
   { id: "translate", tab: "translate", anchor: "sec-translate", title: "聚合翻译引擎与 API 密钥", group: "翻译与 OCR", keywords: "翻译 google 百度 有道 deepl 目标语言 密钥 api translate" },
   { id: "ocr", tab: "translate", anchor: "sec-ocr", title: "截图 OCR 与视觉大模型 API", group: "翻译与 OCR", keywords: "ocr 识字 视觉 大模型 openai gemini qwen ollama 静默 语言 vision" },
+  { id: "ai-services", tab: "ai", anchor: "sec-ai-services", title: "AI 服务商与模型", group: "AI 服务", keywords: "ai 服务商 模型 magpie openai gemini deepseek qwen ollama api key provider model" },
+  { id: "ai-translate", tab: "translate", anchor: "sec-ai-translate", title: "AI 翻译设置", group: "翻译与 OCR", keywords: "ai 翻译 模式 提示词 自动 手动 隐私" },
+  { id: "capture-toolbar", tab: "capture", anchor: "sec-capture-toolbar", title: "截图工具栏布局", group: "截图与录屏", keywords: "截图 标注 分组 固定 预设 排序 toolbar" },
   { id: "screenshot", tab: "capture", anchor: "sec-screenshot", title: "区域截图保存目录与格式", group: "截图与录屏", keywords: "截图 保存 目录 png jpg jpeg 质量 screenshot" },
   { id: "gif", tab: "capture", anchor: "sec-gif", title: "GIF 录屏光标与倒计时", group: "截图与录屏", keywords: "gif 录屏 动图 光标 倒计时 3秒" },
   { id: "about", tab: "about", anchor: "sec-about", title: "关于与开源项目信息", group: "关于", keywords: "关于 版本 本地 存储 about github 开源 协议 gpl 反馈 issues releases 更新" },
+];
+
+const AI_PRESETS: { name: string; base_url: string; model: string }[] = [
+  { name: "Magpie 网关", base_url: "http://127.0.0.1:3425/v1", model: "" },
+  { name: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  { name: "DeepSeek", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  { name: "通义千问", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+  { name: "Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash" },
+  { name: "Ollama（本地）", base_url: "http://localhost:11434/v1", model: "" },
+  { name: "自定义", base_url: "", model: "" },
 ];
 
 const DOUBLE_TAPS: [string, string][] = [
@@ -174,13 +190,16 @@ function Switch({ checked, onChange }: { checked: boolean; onChange: (v: boolean
 function HotkeyInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const [recording, setRecording] = useState(false);
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Tab") return;
+    if (e.nativeEvent.isComposing) return;
+    const hasCommandModifier = e.ctrlKey || e.altKey || e.metaKey;
+    if (e.key === "Tab" && !hasCommandModifier) return;
     e.preventDefault();
+    if (e.repeat) return;
     if (e.key === "Escape") {
       e.currentTarget.blur();
       return;
     }
-    if (e.key === "Backspace" || e.key === "Delete") {
+    if ((e.key === "Backspace" || e.key === "Delete") && !hasCommandModifier && !e.shiftKey) {
       onChange("");
       return;
     }
@@ -201,7 +220,7 @@ function HotkeyInput({ value, onChange }: { value: string; onChange: (v: string)
       className={`hotkey-input${recording ? " recording" : ""}`}
       readOnly
       value={value}
-      title="按下组合键录入；Backspace / Delete 清空；Esc 取消"
+      title="按下组合键录入，单按 Backspace 或 Delete 清空，Esc 退出录入"
       placeholder={recording ? "请按下组合键… (Esc 取消)" : "点击录入快捷键"}
       onFocus={() => setRecording(true)}
       onBlur={() => setRecording(false)}
@@ -296,11 +315,16 @@ function resolveTabRoute(raw: string | null | undefined): { tab: Tab; anchor?: s
 
 export default function Settings() {
   const [cfg, setCfg] = useState<Config | null>(null);
+  const [hotkeyStatuses, setHotkeyStatuses] = useState<HotkeyStatus[]>([]);
+  const [hotkeyDefaults, setHotkeyDefaults] = useState<Config | null>(null);
   const [tab, setTab] = useState<Tab>("general");
   const [searchQuery, setSearchQuery] = useState("");
   const [notice, setNotice] = useState<{ kind: "saving" | "ok" | "err"; text: string } | null>(null);
   const [newDir, setNewDir] = useState("");
   const [clipMaxDraft, setClipMaxDraft] = useState("");
+  const clipMaxEditing = useRef(false);
+  const [clipMaxSaving, setClipMaxSaving] = useState(false);
+  const clipMaxSavingRef = useRef(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [clipStats, setClipStats] = useState<ClipStats | null>(null);
   const [evStatus, setEvStatus] = useState<EverythingStatus | null>(null);
@@ -312,17 +336,22 @@ export default function Settings() {
   const [ocrLanguages, setOcrLanguages] = useState<Awaited<ReturnType<typeof api.ocrLanguages>> | null>(null);
   const [ocrLanguageError, setOcrLanguageError] = useState("");
   const [testingVision, setTestingVision] = useState(false);
+  const [aiPreset, setAiPreset] = useState("0");
+  const [aiModelLists, setAiModelLists] = useState<Record<string, string[]>>({});
+  const [aiBusy, setAiBusy] = useState<Record<string, string>>({});
 
   const mainRef = useRef<HTMLElement>(null);
   const cfgRef = useRef<Config | null>(null);
   cfgRef.current = cfg;
   const noticeTimer = useRef<number>(0);
   const debounceTimer = useRef<number>(0);
-  const pendingCfgRef = useRef<Config | null>(null);
+  const pendingPatchRef = useRef<Partial<Config> | null>(null);
+  const queuedPatches = useRef(new Map<number, Partial<Config>>());
   const clearTimer = useRef<number>(0);
   const reindexTimer = useRef<number>(0);
   const inFlightSaves = useRef(0);
   const saveSeq = useRef(0);
+  const saveQueue = useRef<Promise<void>>(Promise.resolve());
 
   useTheme(cfg?.theme);
   useFonts(cfg?.ui_font);
@@ -336,35 +365,56 @@ export default function Settings() {
   }, []);
 
   const persistConfig = useCallback(
-    async (next: Config) => {
+    async (patch: Partial<Config>, clipboardRollback?: number) => {
       clearTimeout(debounceTimer.current);
-      pendingCfgRef.current = null;
+      const combined = { ...pendingPatchRef.current, ...patch };
+      pendingPatchRef.current = null;
+      if (!Object.keys(combined).length) return;
       const seq = ++saveSeq.current;
+      queuedPatches.current.set(seq, combined);
       inFlightSaves.current++;
       showNotice("saving", "保存中…", 0);
+      const save = saveQueue.current.then(() => api.updateConfig(combined));
+      saveQueue.current = save.then(() => undefined, () => undefined);
       try {
-        const errors = await api.saveConfig(next);
-        if (saveSeq.current === seq) {
-          if (errors.length) {
-            showNotice("err", errors.join("；"), 5500);
-          } else {
-            showNotice("ok", "已自动保存", 1800);
-          }
+        const latest = await save;
+        queuedPatches.current.delete(seq);
+        const next = Object.assign({}, latest, ...queuedPatches.current.values(), pendingPatchRef.current ?? {});
+        cfgRef.current = next;
+        setCfg(next);
+        if (saveSeq.current === seq && !pendingPatchRef.current) {
+          showNotice("ok", "已自动保存", 1800);
         }
       } catch (e) {
+        queuedPatches.current.delete(seq);
+        const current = cfgRef.current;
+        if (clipboardRollback !== undefined && current && current.clipboard_max === combined.clipboard_max) {
+          const restored = { ...current, clipboard_max: clipboardRollback };
+          cfgRef.current = restored;
+          setCfg(restored);
+          if (!clipMaxEditing.current) setClipMaxDraft(String(clipboardRollback));
+        }
         if (saveSeq.current === seq) {
           showNotice("err", errText(e), 5500);
         }
       } finally {
         inFlightSaves.current = Math.max(0, inFlightSaves.current - 1);
+        void api.getHotkeyStatus().then(setHotkeyStatuses).catch(() => {});
+        if (saveSeq.current === seq && !pendingPatchRef.current) {
+          void api.getConfig().then((latest) => {
+            if (saveSeq.current !== seq || inFlightSaves.current || pendingPatchRef.current) return;
+            cfgRef.current = latest;
+            setCfg(latest);
+          }).catch(() => {});
+        }
       }
     },
     [showNotice],
   );
 
   const flushPending = useCallback(() => {
-    if (pendingCfgRef.current) {
-      void persistConfig(pendingCfgRef.current);
+    if (pendingPatchRef.current) {
+      void persistConfig(pendingPatchRef.current);
     }
   }, [persistConfig]);
 
@@ -382,11 +432,14 @@ export default function Settings() {
     });
   }, []);
 
-  const refreshStatus = useCallback(() => {
+  const refreshClipboardStatus = useCallback(() => {
     api.clipStats().then(setClipStats).catch(() => {});
+    api.snippetList("").then((list) => setSnippetCount(list.length)).catch(() => {});
+  }, []);
+
+  const refreshSearchStatus = useCallback(() => {
     api.everythingStatus().then(setEvStatus).catch(() => {});
     api.bookmarkCount().then(setBmCount).catch(() => {});
-    api.snippetList("").then((list) => setSnippetCount(list.length)).catch(() => {});
     api.listShells().then(setShells).catch(() => {});
   }, []);
 
@@ -403,16 +456,21 @@ export default function Settings() {
       })
       .catch(() => {});
     api.listSystemFonts().then(setFonts).catch(() => {});
-    refreshStatus();
+    api.getHotkeyStatus().then(setHotkeyStatuses).catch((e) => showNotice("err", errText(e), 5500));
+    api.getHotkeyDefaults().then(setHotkeyDefaults).catch((e) => showNotice("err", errText(e), 5500));
 
     const unCfg = listen("config-changed", () => {
+      void api.getHotkeyStatus().then(setHotkeyStatuses).catch(() => {});
       // Ignore echo from our own in-flight auto-save or while user has a pending debounced keystroke
-      if (inFlightSaves.current > 0 || pendingCfgRef.current) return;
+      if (inFlightSaves.current > 0 || pendingPatchRef.current) return;
+      const seq = saveSeq.current;
       api
         .getConfig()
         .then((latest) => {
+          if (saveSeq.current !== seq || inFlightSaves.current > 0 || pendingPatchRef.current) return;
+          cfgRef.current = latest;
           setCfg(latest);
-          setClipMaxDraft(String(latest.clipboard_max));
+          if (!clipMaxEditing.current) setClipMaxDraft(String(latest.clipboard_max));
         })
         .catch(() => {});
     });
@@ -423,9 +481,8 @@ export default function Settings() {
     });
 
     const onBeforeUnload = () => {
-      if (pendingCfgRef.current) {
-        void api.saveConfig(pendingCfgRef.current);
-        pendingCfgRef.current = null;
+      if (pendingPatchRef.current) {
+        void persistConfig(pendingPatchRef.current);
       }
     };
     window.addEventListener("beforeunload", onBeforeUnload);
@@ -439,7 +496,7 @@ export default function Settings() {
       clearTimeout(clearTimer.current);
       clearTimeout(reindexTimer.current);
     };
-  }, [refreshStatus, navigateTo]);
+  }, [navigateTo, persistConfig, showNotice]);
 
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
@@ -451,10 +508,8 @@ export default function Settings() {
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        if (pendingCfgRef.current) {
-          void persistConfig(pendingCfgRef.current);
-        } else if (cfgRef.current) {
-          void persistConfig(cfgRef.current);
+        if (pendingPatchRef.current) {
+          void persistConfig(pendingPatchRef.current);
         }
       }
     };
@@ -491,10 +546,13 @@ export default function Settings() {
   }, [fonts]);
 
   useEffect(() => {
-    if (tab === "clipboard" || tab === "search") {
-      refreshStatus();
-    }
-  }, [tab, refreshStatus]);
+    if (cfg && !clipMaxEditing.current) setClipMaxDraft(String(cfg.clipboard_max));
+  }, [cfg?.clipboard_max]);
+
+  useEffect(() => {
+    if (tab === "clipboard") refreshClipboardStatus();
+    if (tab === "search") refreshSearchStatus();
+  }, [tab, refreshClipboardStatus, refreshSearchStatus]);
 
   useEffect(() => {
     if (tab !== "translate") return;
@@ -533,21 +591,71 @@ export default function Settings() {
   if (!cfg) return null;
 
   const setNow = <K extends keyof Config>(k: K, v: Config[K]) => {
-    const next: Config = { ...cfg, [k]: v };
+    const next: Config = { ...(cfgRef.current ?? cfg), [k]: v };
+    cfgRef.current = next;
     setCfg(next);
-    void persistConfig(next);
+    void persistConfig({ [k]: v });
   };
 
   const setDebounced = <K extends keyof Config>(k: K, v: Config[K]) => {
-    const next: Config = { ...cfg, [k]: v };
+    const next: Config = { ...(cfgRef.current ?? cfg), [k]: v };
+    cfgRef.current = next;
     setCfg(next);
-    pendingCfgRef.current = next;
+    pendingPatchRef.current = { ...pendingPatchRef.current, [k]: v };
     clearTimeout(debounceTimer.current);
     debounceTimer.current = window.setTimeout(() => {
-      if (pendingCfgRef.current) {
-        void persistConfig(pendingCfgRef.current);
+      if (pendingPatchRef.current) {
+        void persistConfig(pendingPatchRef.current);
       }
     }, 450);
+  };
+
+  const cancelClipMax = () => {
+    clipMaxEditing.current = false;
+    setClipMaxDraft(String((cfgRef.current ?? cfg).clipboard_max));
+  };
+
+  const applyClipMax = () => {
+    if (clipMaxSavingRef.current) return;
+    const current = (cfgRef.current ?? cfg).clipboard_max;
+    const raw = clipMaxDraft.trim();
+    const value = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < 10 || value > 10000) {
+      showNotice("err", "请输入 10–10000 的整数", 4500);
+      return;
+    }
+    if (value < current) {
+      const estimate = clipStats
+        ? `按当前数量估计，上限清理将删除 ${Math.max(0, clipStats.total - clipStats.pinned - value)} 条未固定记录；实际数量可能变化，其他清理规则也可能删除记录。`
+        : "当前无法估计受影响的记录数。";
+      if (!window.confirm(`将最多保留条数从 ${current} 降至 ${value}？${estimate}删除后无法恢复。`)) {
+        cancelClipMax();
+        return;
+      }
+    }
+    clipMaxEditing.current = false;
+    setClipMaxDraft(String(value));
+    if (value !== current) {
+      clipMaxSavingRef.current = true;
+      setClipMaxSaving(true);
+      const next = { ...(cfgRef.current ?? cfg), clipboard_max: value };
+      cfgRef.current = next;
+      setCfg(next);
+      void persistConfig({ clipboard_max: value }, current).finally(() => {
+        clipMaxSavingRef.current = false;
+        setClipMaxSaving(false);
+      });
+    }
+  };
+
+  const hotkeyControl = (key: "hotkey" | "clipboard_hotkey" | "translate_hotkey" | "screenshot_hotkey" | "screenshot_ocr_hotkey" | "screenshot_translate_hotkey" | "screenshot_gif_hotkey" | "screenshot_scroll_hotkey" | "color_picker_hotkey" | "pin_hotkey") => {
+    const status = hotkeyStatuses.find((item) => item.key === key);
+    return <>
+      <span className={`ready-tag${status?.state === "registered" ? " ok" : status?.state === "error" ? " warn" : ""}`} title={status?.error ?? undefined} role="status">
+        {status?.state === "registered" ? "已生效" : status?.state === "disabled" ? "已关闭" : status?.state === "error" ? status.error : "状态未知"}
+      </span>
+      <button type="button" className="btn ghost" disabled={!hotkeyDefaults} onClick={() => hotkeyDefaults && setNow(key, hotkeyDefaults[key])}>恢复默认</button>
+    </>;
   };
 
   const isDoubleTap = DOUBLE_TAPS.some(([v]) => v === cfg.hotkey);
@@ -580,6 +688,20 @@ export default function Settings() {
     ...Object.keys(PROVIDER_META).filter((p) => !cfg.translate_providers.includes(p)),
   ];
 
+  const aiProviders = cfg.ai_providers ?? [];
+  const updateAiProvider = (id: string, patch: Partial<AiProvider>) => {
+    setDebounced("ai_providers", (cfgRef.current?.ai_providers ?? []).map((p) => p.id === id ? { ...p, ...patch } : p));
+  };
+  const sharedVisionProvider = aiProviders.find((p) => p.id === cfg.ocr_ai_provider);
+  const addAiProvider = (preset: typeof AI_PRESETS[number]) => {
+    const current = cfgRef.current;
+    if (!current) return;
+    const provider: AiProvider = { ...preset, id: crypto.randomUUID(), api_key: "" };
+    const next = { ...current, ai_providers: [...(current.ai_providers ?? []), provider] };
+    cfgRef.current = next;
+    setCfg(next);
+    void persistConfig({ ai_providers: next.ai_providers });
+  };
   const proxySummary = cfg.proxy.trim() || "跟随系统";
 
   return (
@@ -690,6 +812,12 @@ export default function Settings() {
                 <Row label="开机自动启动" desc="随 Windows 登录静默启动至系统托盘">
                   <Switch checked={cfg.launch_at_startup} onChange={(v) => setNow("launch_at_startup", v)} />
                 </Row>
+                <Row
+                  label="空搜索时展示下拉框"
+                  desc="关闭时仅保留极简单行搜索框，输入内容、按 ↓ 键或进入工具模式时自动展开；也可随时点击搜索栏右侧按钮切换"
+                >
+                  <Switch checked={cfg.show_home_dropdown} onChange={(v) => setNow("show_home_dropdown", v)} />
+                </Row>
               </div>
 
               <h3 id="sec-appearance">外观主题</h3>
@@ -746,7 +874,7 @@ export default function Settings() {
                             <div className="theme-title-row">
                               <span className="theme-name">{t.name}</span>
                               <span className={`theme-tag${t.hardware ? " hardware" : ""}`}>
-                                {t.group === "hardware"
+                                {active ? "使用中" : t.group === "hardware"
                                   ? "默认"
                                   : t.group === "light"
                                     ? "白天"
@@ -825,6 +953,9 @@ export default function Settings() {
 
               <h3>网络代理</h3>
               <div className="s-card">
+                <Row label="自动查询公网 IP" desc="打开 IP 模块时自动联系公网 IP 查询服务">
+                  <Switch checked={cfg.ip_auto_public} onChange={(v) => setNow("ip_auto_public", v)} />
+                </Row>
                 <Row
                   label="HTTP 代理"
                   desc="用于聚合翻译、视觉 OCR API、实时汇率与公网 IP 查询，例如 http://127.0.0.1:7890，留空则跟随系统"
@@ -878,12 +1009,15 @@ export default function Settings() {
                     <option value="custom">自定义组合键</option>
                   </select>
                   {!isDoubleTap && <HotkeyInput value={cfg.hotkey} onChange={(v) => setNow("hotkey", v)} />}
+                  {hotkeyControl("hotkey")}
                 </Row>
                 <Row label="剪贴板浮窗" desc="在鼠标旁全局呼出轻量剪贴板浮窗，留空可关闭">
                   <HotkeyInput value={cfg.clipboard_hotkey} onChange={(v) => setNow("clipboard_hotkey", v)} />
+                  {hotkeyControl("clipboard_hotkey")}
                 </Row>
                 <Row label="划词翻译浮窗" desc="自动复制当前选中的文本并在鼠标旁弹出翻译卡片，留空可关闭">
                   <HotkeyInput value={cfg.translate_hotkey} onChange={(v) => setNow("translate_hotkey", v)} />
+                  {hotkeyControl("translate_hotkey")}
                 </Row>
               </div>
 
@@ -894,11 +1028,13 @@ export default function Settings() {
                   ["screenshot_ocr_hotkey", "截图 OCR", "框选屏幕区域直接提取文字"],
                   ["screenshot_translate_hotkey", "截图翻译", "框选区域识别并在原位覆盖译文"],
                   ["screenshot_gif_hotkey", "录制 GIF", "框选区域开始录制，再次按下停止并预览"],
+                  ["screenshot_scroll_hotkey", "长截图", "框选滚动区域并拼接长截图"],
                   ["color_picker_hotkey", "屏幕取色器", "唤起放大镜吸管，左键逐像素取色并复制 HEX / RGB / HSL"],
                   ["pin_hotkey", "剪贴板贴图", "将当前剪贴板图片或纯文本置顶贴在屏幕"],
                 ] as const).map(([key, label, desc]) => (
                   <Row key={key} label={label} desc={`${desc}（留空可关闭）`}>
                     <HotkeyInput value={cfg[key]} onChange={(value) => setNow(key, value)} />
+                    {hotkeyControl(key)}
                   </Row>
                 ))}
               </div>
@@ -1037,7 +1173,7 @@ export default function Settings() {
                         api
                           .launchEverything()
                           .then((ok) => {
-                            refreshStatus();
+                            api.everythingStatus().then(setEvStatus).catch(() => {});
                             showNotice(ok ? "ok" : "err", ok ? "Everything 已启动" : "已触发启动，请稍候检查托盘", 3000);
                           })
                           .catch((e) => showNotice("err", errText(e), 4500))
@@ -1267,25 +1403,25 @@ export default function Settings() {
                     className="num-input"
                     min={10}
                     max={10000}
+                    aria-label="最多保留条数"
                     value={clipMaxDraft}
                     onChange={(e) => {
-                      const raw = e.target.value;
-                      setClipMaxDraft(raw);
-                      const n = Number(raw);
-                      if (Number.isFinite(n) && n >= 10 && n <= 10000) {
-                        setDebounced("clipboard_max", Math.round(n));
-                      }
+                      clipMaxEditing.current = true;
+                      setClipMaxDraft(e.target.value);
                     }}
-                    onBlur={() => {
-                      const clamped = Math.max(10, Math.min(10_000, Math.round(Number(clipMaxDraft) || 500)));
-                      setClipMaxDraft(String(clamped));
-                      if (clamped !== cfg.clipboard_max) {
-                        setNow("clipboard_max", clamped);
-                      } else {
-                        flushPending();
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing) return;
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        if (!e.repeat) applyClipMax();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        cancelClipMax();
                       }
                     }}
                   />
+                  <button type="button" className="btn" disabled={clipMaxSaving} onClick={applyClipMax}>应用</button>
+                  <button type="button" className="btn ghost" onClick={cancelClipMax}>取消</button>
                 </Row>
                 <Row
                   label="当前存储占用"
@@ -1302,7 +1438,7 @@ export default function Settings() {
                       api
                         .clipCleanup()
                         .then((n) => {
-                          refreshStatus();
+                          api.clipStats().then(setClipStats).catch(() => {});
                           showNotice("ok", n > 0 ? `已清理 ${n} 条过期/超限记录` : "当前没有需要清理的过期记录", 3000);
                         })
                         .catch((e) => showNotice("err", errText(e), 4500))
@@ -1325,7 +1461,7 @@ export default function Settings() {
                       api
                         .clipClear()
                         .then(() => {
-                          refreshStatus();
+                          api.clipStats().then(setClipStats).catch(() => {});
                           showNotice("ok", "已清空未固定记录", 2600);
                         })
                         .catch((e) => showNotice("err", errText(e), 4500));
@@ -1363,6 +1499,69 @@ export default function Settings() {
             </section>
           )}
 
+          {tab === "ai" && (
+            <section className="s-section">
+              <SectionHead id="sec-ai-services" title="AI 服务" desc="管理 OpenAI 兼容服务商，供翻译和视觉 OCR 使用" />
+              <div className="s-card">
+                <Row label="添加服务商" desc="选择预设或添加自定义服务；每个服务商可独立配置名称、地址、密钥和模型">
+                  <select aria-label="服务商预设" value={aiPreset} onChange={(e) => setAiPreset(e.target.value)}>
+                    {AI_PRESETS.map((p, i) => <option key={p.name} value={i}>{p.name}</option>)}
+                  </select>
+                  <button type="button" className="btn" onClick={() => addAiProvider(AI_PRESETS[Number(aiPreset)])}>添加</button>
+                  <button type="button" className="btn" disabled={!!aiBusy.detect} onClick={() => {
+                    setAiBusy((s) => ({ ...s, detect: "detect" }));
+                    magpieBaseUrl().then((base_url) => {
+                      addAiProvider({ ...AI_PRESETS[0], base_url });
+                      showNotice("ok", "已添加本机 Magpie 网关", 3000);
+                    }, (e) => showNotice("err", errText(e), 5000)).finally(() => setAiBusy((s) => ({ ...s, detect: "" })));
+                  }}>{aiBusy.detect ? "检测中…" : "检测本机 Magpie"}</button>
+                </Row>
+              </div>
+              <p className="s-hint">Magpie 网关密钥取决于网关设置，允许匿名访问时可留空。通过网关发送的内容可能继续发送给所选上游服务商，请查阅其隐私政策。</p>
+              {aiProviders.map((provider) => (
+                <div className="s-card" key={provider.id}>
+                  <Row label="服务商名称" desc="用于在翻译和 OCR 设置中识别此服务商">
+                    <input className="wide" aria-label="服务商名称" value={provider.name} onChange={(e) => updateAiProvider(provider.id, { name: e.target.value })} onBlur={flushPending} />
+                    <button type="button" className="btn ghost danger" onClick={() => {
+                      const current = cfgRef.current ?? cfg;
+                      const sharedOcr = current.ocr_ai_provider === provider.id;
+                      const next: Config = { ...current, ai_providers: (current.ai_providers ?? []).filter((p) => p.id !== provider.id),
+                        ocr_ai_provider: sharedOcr ? "" : current.ocr_ai_provider,
+                        ocr_engine: sharedOcr ? "windows" : current.ocr_engine,
+                        ai_translate_provider: current.ai_translate_provider === provider.id ? "" : current.ai_translate_provider };
+                      cfgRef.current = next;
+                      setCfg(next);
+                      void persistConfig({ ai_providers: next.ai_providers, ...(sharedOcr ? { ocr_ai_provider: "", ocr_engine: "windows" as const } : {}), ...(current.ai_translate_provider === provider.id ? { ai_translate_provider: "" } : {}) });
+                    }}>删除</button>
+                  </Row>
+                  <Row label="Base URL" desc="OpenAI 兼容接口地址，本地服务允许不填写密钥">
+                    <input className="wide mono" aria-label={`${provider.name} Base URL`} placeholder="https://api.openai.com/v1" value={provider.base_url} onChange={(e) => updateAiProvider(provider.id, { base_url: e.target.value })} onBlur={flushPending} />
+                  </Row>
+                  <Row label="API Key" desc="本地服务或允许匿名访问的 Magpie 网关可留空">
+                    <input className="wide" type="password" aria-label={`${provider.name} API Key`} value={provider.api_key} onChange={(e) => updateAiProvider(provider.id, { api_key: e.target.value })} onBlur={flushPending} />
+                  </Row>
+                  <Row label="模型" desc="可手动输入或获取列表。测试连接会向模型发送“你好”，可能产生费用。">
+                    <input className="wide mono" aria-label={`${provider.name} 模型`} list={`ai-models-${provider.id}`} value={provider.model} onChange={(e) => updateAiProvider(provider.id, { model: e.target.value })} onBlur={flushPending} />
+                    <datalist id={`ai-models-${provider.id}`}>{(aiModelLists[provider.id] ?? []).map((model) => <option key={model} value={model} />)}</datalist>
+                    <button type="button" className="btn" disabled={!!aiBusy[provider.id] || !provider.base_url.trim()} onClick={() => {
+                      flushPending();
+                      setAiBusy((s) => ({ ...s, [provider.id]: "models" }));
+                      aiModels(provider).then((models) => {
+                        setAiModelLists((s) => ({ ...s, [provider.id]: models }));
+                        showNotice("ok", models.length ? `已获取 ${models.length} 个模型` : "未返回模型，可手动输入", 3000);
+                      }, (e) => showNotice("err", errText(e), 5000)).finally(() => setAiBusy((s) => ({ ...s, [provider.id]: "" })));
+                    }}>{aiBusy[provider.id] === "models" ? "获取中…" : "获取模型"}</button>
+                    <button type="button" className="btn" disabled={!!aiBusy[provider.id] || !provider.base_url.trim() || !provider.model.trim()} onClick={() => {
+                      flushPending();
+                      setAiBusy((s) => ({ ...s, [provider.id]: "test" }));
+                      aiTest(provider).then((result) => showNotice("ok", result || "连接成功", 4000), (e) => showNotice("err", errText(e), 5000)).finally(() => setAiBusy((s) => ({ ...s, [provider.id]: "" })));
+                    }}>{aiBusy[provider.id] === "test" ? "测试中…" : "测试连接"}</button>
+                  </Row>
+                </div>
+              ))}
+            </section>
+          )}
+
           {tab === "translate" && (
             <section className="s-section">
               <SectionHead
@@ -1392,7 +1591,7 @@ export default function Settings() {
                           {meta.short}
                         </span>
                         <span className="provider-name grow">{meta.name}</span>
-                        <span className={`ready-tag${ready ? " ok" : ""}`}>{ready ? "已就绪" : "待填密钥"}</span>
+                        <span className={`ready-tag${ready ? " ok" : ""}`}>{ready ? "已就绪" : "待配置"}</span>
                         {enabled && (
                           <div className="order-btns">
                             <button
@@ -1429,6 +1628,11 @@ export default function Settings() {
               </div>
 
               <div className="s-card">
+                <Row label="浮窗翻译触发方式" desc="手动模式等待你点击翻译全部，再向已启用的引擎发送文本。截图翻译中的 AI 也需手动触发。">
+                  <select aria-label="浮窗翻译触发方式" value={cfg.ai_trigger} onChange={(e) => setNow("ai_trigger", e.target.value)}>
+                    <option value="auto">自动</option><option value="manual">手动</option>
+                  </select>
+                </Row>
                 <Row label="默认目标语言" desc="“自动”模式：检测到中文译成英文，其余语言译成中文">
                   <select value={cfg.translate_target} onChange={(e) => setNow("translate_target", e.target.value)}>
                     <option value="auto">自动</option>
@@ -1444,9 +1648,30 @@ export default function Settings() {
                 </Row>
               </div>
 
+              <h3 id="sec-ai-translate">AI 翻译</h3>
+              <div className="s-card">
+                <Row label="AI 服务商" desc="在 AI 服务中管理服务商和模型">
+                  <select aria-label="AI 翻译服务商" value={cfg.ai_translate_provider} onChange={(e) => setNow("ai_translate_provider", e.target.value)}>
+                    <option value="">请选择服务商</option>
+                    {cfg.ai_translate_provider && !aiProviders.some((p) => p.id === cfg.ai_translate_provider) && <option value={cfg.ai_translate_provider}>服务商不可用</option>}
+                    {aiProviders.map((p) => <option key={p.id} value={p.id}>{p.name || "未命名服务商"}</option>)}
+                  </select>
+                  <button type="button" className="btn" onClick={() => navigateTo("ai")}>管理服务商</button>
+                </Row>
+                <Row label="翻译模式">
+                  <select aria-label="AI 翻译模式" value={cfg.ai_mode} onChange={(e) => setNow("ai_mode", e.target.value)}>
+                    {Object.entries(AI_MODES).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+                  </select>
+                </Row>
+                {cfg.ai_mode === "custom" && <Row label="自定义提示词" desc="输入翻译时使用的自定义指令">
+                  <textarea className="wide" aria-label="自定义翻译提示词" value={cfg.ai_custom_prompt} onChange={(e) => setDebounced("ai_custom_prompt", e.target.value)} onBlur={flushPending} />
+                </Row>}
+                <Row label="隐私提示" desc="启用 AI 翻译后，待翻译文本会发送给所选服务商；通过 Magpie 网关时也可能发送给其上游服务商。请勿提交不愿共享的敏感内容。"><span /></Row>
+              </div>
+
               <h3>翻译接口与密钥</h3>
               <div className="s-card">
-                <Row label="Google 接口地址" desc="留空默认使用 translate.googleapis.com，支持自定义反代">
+                <Row label="Google 接口地址" desc="留空使用 translate.googleapis.com。远程反代必须使用 HTTPS，不得含凭据、查询参数或片段">
                   <input
                     className="wide"
                     placeholder="https://translate.googleapis.com"
@@ -1576,6 +1801,15 @@ export default function Settings() {
 
               <h3>OpenAI 兼容视觉 API</h3>
               <div className="s-card">
+                <Row label="OCR 服务商" desc="共享服务商的地址和密钥，视觉模型仍单独设置">
+                  <select aria-label="OCR AI 服务商" value={cfg.ocr_ai_provider} onChange={(e) => setNow("ocr_ai_provider", e.target.value)}>
+                    <option value="">使用独立视觉 API 配置</option>
+                    {cfg.ocr_ai_provider && !sharedVisionProvider && <option value={cfg.ocr_ai_provider}>服务商不可用</option>}
+                    {aiProviders.map((p) => <option key={p.id} value={p.id}>{p.name || "未命名服务商"}</option>)}
+                  </select>
+                  <button type="button" className="btn" onClick={() => navigateTo("ai")}>管理服务商</button>
+                </Row>
+                {!cfg.ocr_ai_provider && <>
                 <Row label="Base URL" desc="兼容 OpenAI / Gemini / Qwen-VL / 本地 Ollama 等接口">
                   <input
                     className="wide mono"
@@ -1586,7 +1820,7 @@ export default function Settings() {
                     onBlur={flushPending}
                   />
                 </Row>
-                <Row label="API Key">
+                <Row label="API Key" desc="服务允许匿名访问时可留空">
                   <input
                     className="wide"
                     aria-label="视觉 API Key"
@@ -1597,7 +1831,9 @@ export default function Settings() {
                     onBlur={flushPending}
                   />
                 </Row>
+                </>}
                 <Row label="视觉模型及连通性测试" desc="使用生成的测试图片验证当前配置">
+
                   <input
                     className="wide mono"
                     aria-label="视觉模型"
@@ -1609,12 +1845,12 @@ export default function Settings() {
                   <button
                     type="button"
                     className="btn"
-                    disabled={testingVision || !cfg.vision_api_base.trim() || !cfg.vision_api_model.trim()}
+                    disabled={testingVision || !visionReady(cfg)}
                     onClick={() => {
                       flushPending();
                       setTestingVision(true);
                       api
-                        .testVision(cfg.vision_api_base, cfg.vision_api_key, cfg.vision_api_model)
+                        .testVision(sharedVisionProvider?.base_url ?? cfg.vision_api_base, sharedVisionProvider?.api_key ?? cfg.vision_api_key, cfg.vision_api_model)
                         .then(
                           () => showNotice("ok", "视觉 API 连接成功", 3000),
                           (e) => showNotice("err", errText(e), 5000),
@@ -1685,14 +1921,69 @@ export default function Settings() {
                 )}
               </div>
 
+              <h3 id="sec-capture-toolbar">截图工具栏</h3>
+              <div className="s-card"><ToolbarSettings /></div>
+
+              <h3>选区与外观</h3>
+              <div className="s-card">
+                {([
+                  ["screenshot_snap_enabled", "启用边缘吸附"],
+                  ["screenshot_smart_select", "智能识别窗口"],
+                  ["screenshot_guides", "显示构图参考线"],
+                  ["screenshot_loupe_enabled", "显示放大镜"],
+                ] as const).map(([key, label]) => (
+                  <Row key={key} label={label}><Switch checked={cfg[key]} onChange={(v) => setNow(key, v)} /></Row>
+                ))}
+                {([
+                  ["screenshot_snap_distance", "吸附距离（像素）", 0, 100],
+                  ["screenshot_mask_opacity", "遮罩不透明度（%）", 0, 100],
+                  ["screenshot_loupe_scale", "放大镜尺寸倍率", 1, 5],
+                  ["screenshot_delay_secs", "截图延迟（秒）", 0, 60],
+                ] as const).map(([key, label, min, max]) => (
+                  <Row key={key} label={label}><input aria-label={label} className="num-input" type="number" min={min} max={max} value={cfg[key]} onChange={(e) => { if (Number.isFinite(e.target.valueAsNumber)) setDebounced(key, Math.max(min, Math.min(max, Math.round(e.target.valueAsNumber)))); }} onBlur={flushPending} /></Row>
+                ))}
+                {([ ["screenshot_mask_color", "遮罩颜色"], ["screenshot_guide_color", "参考线颜色"] ] as const).map(([key, label]) => (
+                  <Row key={key} label={label}><input aria-label={label} type="color" value={cfg[key]} onChange={(e) => setNow(key, e.target.value)} /></Row>
+                ))}
+                <Row label="参考线类型"><select value={cfg.screenshot_guide_mode} onChange={(e) => setNow("screenshot_guide_mode", e.target.value as Config["screenshot_guide_mode"])}><option value="thirds">三分线</option><option value="center">中心线</option><option value="both">两者</option></select></Row>
+                <Row label="放大镜像素倍率"><select value={cfg.screenshot_loupe_zoom} onChange={(e) => setNow("screenshot_loupe_zoom", Number(e.target.value) as Config["screenshot_loupe_zoom"])}><option value={6}>6</option><option value={12}>12</option><option value={22}>22</option></select></Row>
+                <Row label="确认时的默认操作" desc="选区完成后仍可编辑，再执行所选操作"><select value={cfg.screenshot_default_action === "review" ? "copy" : cfg.screenshot_default_action} onChange={(e) => setNow("screenshot_default_action", e.target.value as Config["screenshot_default_action"])}><option value="copy">复制</option><option value="save">保存</option><option value="pin">贴图</option></select></Row>
+                <Row label="文件名模板" desc="支持 {timestamp}、{date}、{time}、{year}、{month}、{day}、{hour}、{minute}、{second}"><input className="wide mono" value={cfg.screenshot_filename_template} onChange={(e) => setDebounced("screenshot_filename_template", e.target.value)} onBlur={flushPending} /></Row>
+              </div>
+
+              <h3>取色、OCR 与贴图</h3>
+              <div className="s-card">
+                <Row label="取色格式"><select value={cfg.screenshot_color_format} onChange={(e) => setNow("screenshot_color_format", e.target.value as Config["screenshot_color_format"])}><option value="hex">HEX</option><option value="rgb">RGB</option><option value="hsl">HSL</option></select></Row>
+                {([
+                  ["screenshot_color_continuous", "连续取色"],
+                  ["screenshot_ocr_review", "OCR 和翻译前先确认选区"],
+                  ["screenshot_ocr_keep_lines", "OCR 保留换行"],
+                  ["pin_default_locked", "贴图默认锁定"],
+                  ["pin_default_dock", "贴图默认停靠"],
+                  ["translate_compare", "截图翻译显示原文对照"],
+                ] as const).map(([key, label]) => <Row key={key} label={label}><Switch checked={cfg[key]} onChange={(v) => setNow(key, v)} /></Row>)}
+                {([
+                  ["pin_default_opacity", "贴图默认不透明度（%）", 20, 100],
+                  ["translate_font_size", "截图翻译字体大小（0 为自动）", 0, 100],
+                ] as const).map(([key, label, min, max]) => <Row key={key} label={label}><input aria-label={label} className="num-input" type="number" min={min} max={max} value={cfg[key]} onChange={(e) => { if (Number.isFinite(e.target.valueAsNumber)) setDebounced(key, Math.max(min, Math.min(max, Math.round(e.target.valueAsNumber)))); }} onBlur={flushPending} /></Row>)}
+                <Row label="截图翻译粒度"><select value={cfg.translate_granularity} onChange={(e) => setNow("translate_granularity", e.target.value as Config["translate_granularity"])}><option value="line">逐行</option><option value="block">文本块</option></select></Row>
+              </div>
+
               <h3 id="sec-gif">GIF 录屏</h3>
               <div className="s-card">
                 <Row label="录制时显示鼠标光标" desc="将当前鼠标指针合成进 GIF 画面，适合演示软件操作（也可在控制条实时切换）">
                   <Switch checked={cfg.gif_capture_cursor} onChange={(v) => setNow("gif_capture_cursor", v)} />
                 </Row>
-                <Row label="开始录制前 3 秒倒计时" desc="点击开始录制后倒数 3 秒，方便切换目标窗口，避免开头录进废帧">
+                <Row label="开始录制前倒计时" desc="点击开始录制后倒数，方便切换目标窗口">
                   <Switch checked={cfg.gif_countdown} onChange={(v) => setNow("gif_countdown", v)} />
                 </Row>
+                {([
+                  ["gif_default_fps", "默认帧率（FPS）", 5, 20],
+                  ["gif_countdown_secs", "倒计时（秒）", 0, 60],
+                  ["gif_output_width", "输出宽度（0 为原始宽度）", 0, 7680],
+                  ["gif_loop_count", "循环次数（0 为无限）", 0, 65535],
+                  ["scroll_interval_ms", "自动滚动间隔（毫秒）", 20, 5000],
+                ] as const).map(([key, label, min, max]) => <Row key={key} label={label}><input aria-label={label} className="num-input" type="number" min={min} max={max} value={cfg[key]} onChange={(e) => { if (Number.isFinite(e.target.valueAsNumber)) setDebounced(key, Math.max(min, Math.min(max, Math.round(e.target.valueAsNumber)))); }} onBlur={flushPending} /></Row>)}
               </div>
 
               <h3>长截图与录屏操作说明</h3>
