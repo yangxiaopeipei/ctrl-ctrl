@@ -19,8 +19,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Verify versions
+      - name: Verify versions & changelog
         id: meta
         run: |
           $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
@@ -35,6 +37,36 @@ jobs:
               throw "Tag version ($tagVer) does not match package version ($pkg)"
             }
           }
+
+          if (-not (Test-Path "CHANGELOG.md")) {
+            throw "CHANGELOG.md not found in repository root"
+          }
+          $escapedVer = [regex]::Escape($pkg)
+          $lines = Get-Content "CHANGELOG.md" -Encoding utf8
+          $foundHeading = $false
+          $collecting = $false
+          $buf = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in $lines) {
+            if (-not $foundHeading -and $line -match "^##\s+\[$escapedVer\](\s|$)") {
+              $foundHeading = $true
+              $collecting = $true
+              continue
+            }
+            if ($collecting -and $line -match "^##\s+") {
+              break
+            }
+            if ($collecting) {
+              $buf.Add($line)
+            }
+          }
+          if (-not $foundHeading) {
+            throw "CHANGELOG.md is missing a section heading for version [$pkg] (expected '## [$pkg] ...')"
+          }
+          $changelogSection = ($buf -join "`n").Trim()
+          if ([string]::IsNullOrWhiteSpace($changelogSection)) {
+            throw "CHANGELOG.md section for version [$pkg] is empty"
+          }
+
           "version=$pkg" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Setup Node.js
@@ -92,6 +124,61 @@ jobs:
           $hashes | Out-File -FilePath "$outDir/SHA256SUMS.txt" -Encoding utf8NoBOM
           Get-Content "$outDir/SHA256SUMS.txt"
 
+      - name: Generate release notes
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $escapedVer = [regex]::Escape($ver)
+          $lines = Get-Content "CHANGELOG.md" -Encoding utf8
+          $collecting = $false
+          $buf = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in $lines) {
+            if (-not $collecting -and $line -match "^##\s+\[$escapedVer\](\s|$)") {
+              $collecting = $true
+              continue
+            }
+            if ($collecting -and $line -match "^##\s+") {
+              break
+            }
+            if ($collecting) {
+              $buf.Add($line)
+            }
+          }
+          $notes = ($buf -join "`n").Trim()
+
+          $prevTag = ""
+          $oldEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          $described = & git describe --tags --abbrev=0 --match "v*.*.*" --exclude "v$ver" 2>$null
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($described)) {
+            $prevTag = $described.Trim()
+          }
+          $ErrorActionPreference = $oldEap
+
+          $compareLine = if ($prevTag) {
+            "`n`n**Full Changelog**: https://github.com/${{ github.repository }}/compare/$prevTag...v$ver"
+          } else {
+            "`n`n**Full Changelog**: https://github.com/${{ github.repository }}/commits/v$ver"
+          }
+
+          $body = @"
+          ### 更新内容 / What's Changed
+
+          $notes$compareLine
+
+          ---
+
+          ### 下载说明 / Downloads
+
+          - **安装版（推荐）**：``CtrlCtrl_${ver}_x64-setup.exe``（NSIS 向导，支持当前用户免管理员安装）
+          - **便携版**：``CtrlCtrl_${ver}_x64-portable.zip``（解压即用，内置单文件 ``CtrlCtrl.exe``）
+          - **校验文件**：``SHA256SUMS.txt``
+
+          > **Windows SmartScreen 提示**：本发行版由 GitHub Actions 从公开源码自动编译，暂未购买商业代码签名证书。首次运行若出现 SmartScreen 拦截，可点击「更多信息 → 仍要运行」，或核对 ``SHA256SUMS.txt`` / 自行从源码编译。
+          "@
+
+          $body | Out-File -FilePath "release-assets/RELEASE_NOTES.md" -Encoding utf8NoBOM
+          Get-Content "release-assets/RELEASE_NOTES.md" -Encoding utf8
+
       - name: Upload workflow artifacts (manual dry run)
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
@@ -106,15 +193,8 @@ jobs:
           name: Ctrl Ctrl ${{ github.ref_name }}
           draft: false
           prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
-          body: |
-            ### 下载说明 / Downloads
-
-            - **安装版（推荐）**：`CtrlCtrl_${{ steps.meta.outputs.version }}_x64-setup.exe`（NSIS 向导，支持当前用户免管理员安装）
-            - **便携版**：`CtrlCtrl_${{ steps.meta.outputs.version }}_x64-portable.zip`（解压即用，内置单文件 `CtrlCtrl.exe`）
-            - **校验文件**：`SHA256SUMS.txt`
-
-            > **Windows SmartScreen 提示**：本发行版由 GitHub Actions 从公开源码自动编译，暂未购买商业代码签名证书。首次运行若出现 SmartScreen 拦截，可点击「更多信息 → 仍要运行」，或核对 `SHA256SUMS.txt` / 自行从源码编译。
+          generate_release_notes: false
+          body_path: release-assets/RELEASE_NOTES.md
           files: |
             release-assets/CtrlCtrl_${{ steps.meta.outputs.version }}_x64-setup.exe
             release-assets/CtrlCtrl_${{ steps.meta.outputs.version }}_x64-portable.zip
