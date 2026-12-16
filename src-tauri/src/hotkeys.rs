@@ -107,15 +107,16 @@ pub fn dispatch(app: &AppHandle, action: &str) {
     match action {
         "translate" => {
             let app = app.clone();
-            std::thread::spawn(move || {
-                if let Some(text) = input::copy_selection() {
-                    window::show(&app, "translate", Some(text));
-                } else {
+            std::thread::spawn(move || match input::copy_selection() {
+                Ok(text) => window::show(&app, "translate", Some(text)),
+                Err(input::SelectionCopyError::NoSelection) => window::show(&app, "translate", None),
+                Err(input::SelectionCopyError::Busy) => {}
+                Err(err) => {
                     crate::capture_toast::show(
                         &app,
                         "warn",
                         "无法翻译选中文本",
-                        "无法安全复制选中文本，请检查选区和剪贴板后重试。".to_string(),
+                        err.message(),
                         4200,
                         vec![],
                         crate::capture_toast::ToastContext::default(),

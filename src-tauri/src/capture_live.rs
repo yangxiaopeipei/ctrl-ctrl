@@ -2703,15 +2703,7 @@ pub async fn scroll_preview_export(
         let (cropped, cw, ch) = crop_rgba_region(&rgba, width, height, left, top_px, right, bottom_px)?;
         match act.as_str() {
             "copy" => {
-                arboard::Clipboard::new()
-                    .and_then(|mut c| {
-                        c.set_image(arboard::ImageData {
-                            width: cw as usize,
-                            height: ch as usize,
-                            bytes: Cow::Borrowed(&cropped),
-                        })
-                    })
-                    .map_err(|e| e.to_string())?;
+                clipboard::set_image(cw as usize, ch as usize, &cropped)?;
                 Ok(Some(ScrollExportResult {
                     path: None,
                     size_bytes: None,
@@ -2819,15 +2811,7 @@ pub async fn live_finish(app: AppHandle, action: String) -> Result<Option<String
     let res = tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
         match action.as_str() {
             "copy" => {
-                arboard::Clipboard::new()
-                    .and_then(|mut c| {
-                        c.set_image(arboard::ImageData {
-                            width: width as usize,
-                            height: height as usize,
-                            bytes: Cow::Borrowed(pixels.as_slice()),
-                        })
-                    })
-                    .map_err(|e| e.to_string())?;
+                clipboard::set_image(width as usize, height as usize, pixels.as_slice())?;
                 capture_toast::show(
                     &app_clone,
                     "success",

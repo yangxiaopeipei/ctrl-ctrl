@@ -712,20 +712,13 @@ pub fn pin_snap(window: WebviewWindow) -> Result<(i32, i32), String> {
 pub fn pin_copy(window: WebviewWindow) -> Result<(), String> {
     let id = own(&window)?;
     let content = PINS.lock().get(&id).ok_or("贴图不存在")?.content.clone();
-    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     match content {
         Content::Image {
             rgba,
             width,
             height,
-        } => cb
-            .set_image(arboard::ImageData {
-                width: width as usize,
-                height: height as usize,
-                bytes: std::borrow::Cow::Borrowed(&rgba),
-            })
-            .map_err(|e| e.to_string()),
-        Content::Text(s) => cb.set_text(s).map_err(|e| e.to_string()),
+        } => crate::clipboard::set_image(width as usize, height as usize, &rgba),
+        Content::Text(s) => crate::clipboard::set_text(&s),
     }
 }
 struct PinTopmostGuard(WebviewWindow);

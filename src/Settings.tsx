@@ -444,6 +444,21 @@ export default function Settings() {
   }, []);
 
   useEffect(() => {
+    // Lets the clipboard popup paste back only into a field that was focused when settings lost focus.
+    const report = () => {
+      const el = document.activeElement;
+      const textTypes = ["text", "password", "search", "url", "email", "tel", "number"];
+      const editable =
+        (el instanceof HTMLInputElement && textTypes.includes(el.type) && !el.disabled && !el.readOnly) ||
+        (el instanceof HTMLTextAreaElement && !el.disabled && !el.readOnly) ||
+        (el instanceof HTMLElement && el.isContentEditable);
+      void api.reportSettingsFocus(editable).catch(() => {});
+    };
+    window.addEventListener("blur", report);
+    return () => window.removeEventListener("blur", report);
+  }, []);
+
+  useEffect(() => {
     api.getConfig().then((c) => {
       setCfg(c);
       setClipMaxDraft(String(c.clipboard_max));

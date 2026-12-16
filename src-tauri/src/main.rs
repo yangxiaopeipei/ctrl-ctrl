@@ -171,6 +171,7 @@ fn main() {
             commands::open_url,
             commands::hide_window,
             commands::set_pinned,
+            commands::report_settings_focus,
             commands::open_launcher,
             commands::open_clipboard,
             commands::open_translate,

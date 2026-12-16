@@ -365,6 +365,13 @@ pub fn set_pinned(win: tauri::WebviewWindow, pinned: bool) {
 }
 
 #[tauri::command]
+pub fn report_settings_focus(win: tauri::WebviewWindow, editable: bool) {
+    if win.label() == "settings" {
+        window::set_settings_editable(editable);
+    }
+}
+
+#[tauri::command]
 pub fn open_launcher(app: AppHandle, mode: Option<String>, text: Option<String>) {
     let target = mode.as_deref().unwrap_or("search");
     window::show_main(&app, target, text);

@@ -331,6 +331,7 @@ export const api = {
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   hide: () => invoke<void>("hide_window"),
   setPinned: (pinned: boolean) => invoke<void>("set_pinned", { pinned }),
+  reportSettingsFocus: (editable: boolean) => invoke<void>("report_settings_focus", { editable }),
   openLauncher: (mode?: string, text?: string | null) =>
     invoke<void>("open_launcher", { mode: mode ?? "search", text: text ?? null }),
   openClipboard: (query?: string | null) => invoke<void>("open_clipboard", { query: query ?? null }),

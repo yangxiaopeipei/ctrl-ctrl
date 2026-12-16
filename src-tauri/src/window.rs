@@ -41,7 +41,23 @@ struct Destination {
     process_id: u32,
 }
 
+/// How an own-process window takes part in choosing where to paste.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnRole {
+    /// Launcher popups (main, clipboard, translate): they paste into the window before them.
+    Popup,
+    /// The settings window: its inputs can receive a paste.
+    Settings,
+    /// Any other webview window of ours (pins, capture tools): never a paste target.
+    Other,
+    /// Not a webview window of ours (tray menu, tooltip): transient, keeps the target.
+    Unknown,
+}
+
 static PREV: Mutex<Option<Destination>> = Mutex::new(None);
+static WINDOW_ROLES: Mutex<Vec<(isize, OwnRole)>> = Mutex::new(Vec::new());
+/// Whether the settings window last lost focus with an editable field focused.
+static SETTINGS_EDITABLE: AtomicBool = AtomicBool::new(false);
 static FOREGROUND_TRACKING: AtomicBool = AtomicBool::new(false);
 static TRACKER_THREAD: AtomicU32 = AtomicU32::new(0);
 static TRACKER_REQUESTS: OnceLock<mpsc::Sender<mpsc::SyncSender<Option<Destination>>>> = OnceLock::new();
@@ -82,13 +98,37 @@ pub fn is_own_hwnd(app: &AppHandle, hwnd: isize) -> bool {
     })
 }
 
-fn observe_destination(previous: Option<Destination>, hwnd: isize, process_id: u32, own_process: u32) -> Option<Destination> {
+fn role_for_label(label: &str) -> OwnRole {
+    match label {
+        "main" | "clipboard" | "translate" => OwnRole::Popup,
+        "settings" => OwnRole::Settings,
+        _ => OwnRole::Other,
+    }
+}
+
+/// Snapshots our webview windows' handles so the hook thread can classify them without Tauri calls.
+fn refresh_window_roles(app: &AppHandle) {
+    let roles = app.webview_windows().iter()
+        .filter_map(|(label, w)| w.hwnd().ok().map(|h| (h.0 as isize, role_for_label(label))))
+        .collect();
+    *WINDOW_ROLES.lock() = roles;
+}
+
+fn own_role(hwnd: isize) -> OwnRole {
+    WINDOW_ROLES.lock().iter().find(|(h, _)| *h == hwnd).map_or(OwnRole::Unknown, |(_, r)| *r)
+}
+
+fn observe_destination(previous: Option<Destination>, hwnd: isize, process_id: u32, own_process: u32, role: OwnRole) -> Option<Destination> {
     if hwnd == 0 || process_id == 0 {
         None
-    } else if process_id == own_process {
-        previous
-    } else {
+    } else if process_id != own_process {
         Some(Destination { hwnd, process_id })
+    } else {
+        match role {
+            OwnRole::Popup | OwnRole::Unknown => previous,
+            OwnRole::Settings => Some(Destination { hwnd, process_id }),
+            OwnRole::Other => None,
+        }
     }
 }
 
@@ -97,8 +137,15 @@ fn observe_foreground(hwnd: isize) {
     if hwnd != 0 {
         unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut c_void), Some(&mut process_id)); }
     }
+    let own_process = std::process::id();
+    let role = if process_id == own_process { own_role(hwnd) } else { OwnRole::Unknown };
     let mut prev = PREV.lock();
-    *prev = observe_destination(*prev, hwnd, process_id, std::process::id());
+    *prev = observe_destination(*prev, hwnd, process_id, own_process, role);
+}
+
+/// Reported by the settings page when it loses focus.
+pub fn set_settings_editable(editable: bool) {
+    SETTINGS_EDITABLE.store(editable, Ordering::SeqCst);
 }
 
 unsafe extern "system" fn foreground_changed(
@@ -154,7 +201,8 @@ fn recent_destination() -> Option<Destination> {
     response.recv_timeout(Duration::from_millis(250)).ok().flatten()
 }
 
-fn capture_prev_window(_app: &AppHandle) {
+fn capture_prev_window(app: &AppHandle) {
+    refresh_window_roles(app);
     let fg = input::foreground_hwnd();
     if fg != 0 {
         observe_foreground(fg);
@@ -678,8 +726,19 @@ pub fn paste_from_window(app: &AppHandle, source_label: &str, write: impl FnOnce
         IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool()
             && GetWindowThreadProcessId(hwnd, Some(&mut process_id)) != 0
     };
-    if !valid || process_id != target.process_id || process_id == std::process::id() {
+    if !valid || process_id != target.process_id {
         return Err(ERROR.into());
+    }
+    if process_id == std::process::id() {
+        let settings = app.get_webview_window("settings")
+            .and_then(|win| win.hwnd().ok())
+            .map(|hwnd| hwnd.0 as isize);
+        if settings != Some(target.hwnd) {
+            return Err(ERROR.into());
+        }
+        if !SETTINGS_EDITABLE.load(Ordering::SeqCst) {
+            return Err("设置中没有选中的输入框，请先点击输入框再重试，或复制后手动粘贴".into());
+        }
     }
     if input::foreground_hwnd() != source { return Err(ERROR.into()); }
     let sequence = write()?;
@@ -694,7 +753,11 @@ pub fn paste_from_window(app: &AppHandle, source_label: &str, write: impl FnOnce
         return Err(ERROR.into());
     }
     input::activate_window(target.hwnd);
-    std::thread::sleep(Duration::from_millis(115));
+    // Chromium/Electron/Flutter windows restore their inner input focus a little after activation.
+    std::thread::sleep(Duration::from_millis(180));
+    if !input::wait_modifiers_released(Duration::from_millis(250)) {
+        input::release_stuck_non_ctrl_modifiers();
+    }
     let mut current_process = 0;
     if unsafe { !IsWindow(Some(hwnd)).as_bool() || GetWindowThreadProcessId(hwnd, Some(&mut current_process)) == 0 } || current_process != target.process_id {
         return Err(ERROR.into());
@@ -737,6 +800,7 @@ pub fn open_settings(app: &AppHandle, tab: Option<&str>) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        refresh_window_roles(app);
         if let Some(t) = target_tab {
             let _ = w.emit("settings-tab", t);
         }
@@ -754,6 +818,7 @@ pub fn open_settings(app: &AppHandle, tab: Option<&str>) {
         Ok(w) => {
             let dark = DARK.load(Ordering::SeqCst);
             style_window(&w, dark);
+            refresh_window_roles(app);
             let _ = w.show();
             let _ = w.set_focus();
         }
@@ -778,13 +843,41 @@ mod tests {
     fn pinned_popup_tracks_latest_external_window() {
         let a = Some(Destination { hwnd: 10, process_id: 100 });
         let b = Some(Destination { hwnd: 20, process_id: 200 });
-        let after_popup = observe_destination(a, 30, 1, 1);
+        let after_popup = observe_destination(a, 30, 1, 1, OwnRole::Popup);
         assert_eq!(after_popup, a);
-        let after_switch = observe_destination(after_popup, 20, 200, 1);
+        let after_switch = observe_destination(after_popup, 20, 200, 1, EXT);
         assert_eq!(after_switch, b);
-        assert_eq!(observe_destination(after_switch, 30, 1, 1), b);
-        assert_eq!(observe_destination(b, 0, 0, 1), None);
-        assert_eq!(observe_destination(b, 40, 0, 1), None);
+        assert_eq!(observe_destination(after_switch, 30, 1, 1, OwnRole::Popup), b);
+        assert_eq!(observe_destination(b, 0, 0, 1, EXT), None);
+        assert_eq!(observe_destination(b, 40, 0, 1, EXT), None);
+    }
+
+    #[test]
+    fn settings_window_replaces_older_external_target() {
+        let a = Some(Destination { hwnd: 10, process_id: 100 });
+        let settings = Some(Destination { hwnd: 50, process_id: 1 });
+        // External A -> settings -> clipboard popup: the popup pastes into settings, never A.
+        let in_settings = observe_destination(a, 50, 1, 1, OwnRole::Settings);
+        assert_eq!(in_settings, settings);
+        assert_eq!(observe_destination(in_settings, 30, 1, 1, OwnRole::Popup), settings);
+        // External A -> main launcher -> clipboard popup inherits A.
+        let via_main = observe_destination(a, 31, 1, 1, OwnRole::Popup);
+        assert_eq!(observe_destination(via_main, 30, 1, 1, OwnRole::Popup), a);
+        // A pinned popup used from settings follows a later switch to external B.
+        let b = Some(Destination { hwnd: 20, process_id: 200 });
+        assert_eq!(observe_destination(settings, 20, 200, 1, EXT), b);
+    }
+
+    #[test]
+    fn other_own_windows_drop_target_and_transient_ones_keep_it() {
+        let a = Some(Destination { hwnd: 10, process_id: 100 });
+        assert_eq!(observe_destination(a, 60, 1, 1, OwnRole::Other), None);
+        assert_eq!(observe_destination(a, 61, 1, 1, OwnRole::Unknown), a);
+        assert_eq!(role_for_label("settings"), OwnRole::Settings);
+        for label in ["main", "clipboard", "translate"] {
+            assert_eq!(role_for_label(label), OwnRole::Popup);
+        }
+        assert_eq!(role_for_label("pin-1"), OwnRole::Other);
     }
 
     #[test]

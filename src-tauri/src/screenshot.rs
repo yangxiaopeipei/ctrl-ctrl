@@ -3,7 +3,6 @@ use crate::{config, icons, pin};
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use std::{
-    borrow::Cow,
     ffi::c_void,
     path::{Path, PathBuf},
     sync::{
@@ -2241,15 +2240,7 @@ fn finish(
     let mut restore_focus = true;
     let result = match mode {
         "copy" => {
-            arboard::Clipboard::new()
-                .and_then(|mut c| {
-                    c.set_image(arboard::ImageData {
-                        width: rect.width as usize,
-                        height: rect.height as usize,
-                        bytes: Cow::Borrowed(&rgba),
-                    })
-                })
-                .map_err(|e| e.to_string())?;
+            crate::clipboard::set_image(rect.width as usize, rect.height as usize, &rgba)?;
             None
         }
         "save" => {
