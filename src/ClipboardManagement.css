@@ -72,6 +72,16 @@
   font-size: 11px;
 }
 
+.clip-management-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.clip-management-actions button {
+  flex: 1 1 auto;
+}
+
 @media (max-width: 440px) {
   .clip-management-grid { grid-template-columns: 1fr; }
 }

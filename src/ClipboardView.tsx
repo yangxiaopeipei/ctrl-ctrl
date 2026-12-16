@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import "./ClipboardManagement.css";
-import { cacheClipImage, imageCache, thumbCache, clipboardActions, clipboardEmptyMessage, clipboardTranslationText, clipIsTruncated, clipIsUrl, clipThumbShouldContain, keepClipboardFocus, useClipboardControls, useClipboardHistory, useClipboardSelection, useClipPreview, useHistoryRows } from "./clipboardHistory";
+import { cacheClipImage, imageCache, thumbCache, clipboardActions, clipboardEmptyMessage, clipboardTranslationText, clipIsTruncated, clipIsUrl, clipThumbShouldContain, keepClipboardFocus, mergeDefaultExcludedApps, useClipboardControls, useClipboardHistory, useClipboardSelection, useClipPreview, useHistoryRows } from "./clipboardHistory";
 import { api, detectColor, errText, timeAgo } from "./api";
 import type { Clip } from "./api";
 import FileImagePreview from "./FileImagePreview";
@@ -695,12 +695,18 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
               <option value="5">暂停 5 分钟</option><option value="15">暂停 15 分钟</option><option value="60">暂停 60 分钟</option><option value="manual">暂停直到恢复</option>
             </select>}
             <label htmlFor="clip-exclusions">排除的应用进程名，每行一个</label>
-            <textarea id="clip-exclusions" value={excludedDraft} onChange={(e) => setExcludedDraft(e.target.value)} placeholder={'例如 password.exe\nother-app.exe'} rows={3} />
-            <span className="clip-management-hint">设置排除项后，无法识别来源的内容也不会记录。</span>
-            <button type="button" disabled={!controls.value} onClick={() => {
-              if (!controls.value) return;
-              void controls.update({ excluded_apps: excludedDraft.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) }).then((ok) => { if (ok) notify("排除应用已保存"); });
-            }}>保存排除项</button>
+            <textarea id="clip-exclusions" value={excludedDraft} onChange={(e) => setExcludedDraft(e.target.value)} placeholder={'例如 password.exe\nother-app.exe'} rows={4} />
+            <span className="clip-management-hint">默认预置常见密码管理器；设置排除项后，无法识别来源的内容也不会记录。</span>
+            <div className="clip-management-actions">
+              <button type="button" disabled={!controls.value} onClick={() => {
+                if (!controls.value) return;
+                void controls.update({ excluded_apps: excludedDraft.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) }).then((ok) => { if (ok) notify("排除应用已保存"); });
+              }}>保存排除项</button>
+              <button type="button" disabled={!controls.value} onClick={() => {
+                const next = mergeDefaultExcludedApps(excludedDraft.split(/\r?\n/));
+                setExcludedDraft(next.join("\n"));
+              }}>填入常见密码管理器</button>
+            </div>
           </div>
           <div className="clip-management-section">
             <strong>批量操作</strong>

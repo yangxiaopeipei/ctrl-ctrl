@@ -40,6 +40,96 @@ static IMAGE_STORAGE: Mutex<()> = Mutex::new(());
 // File-list writes use a temporary HWND. Remember their exact clipboard sequence
 // while that HWND is still alive so an unknown owner is never guessed.
 static OWN_FILE_SEQUENCE: Mutex<u32> = Mutex::new(0);
+// Coordinates with input::copy_selection so transient Ctrl+C and clipboard restore
+// neither contend for OpenClipboard nor pollute clipboard history.
+static SELECTION_SUPPRESS_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WATCHER_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+static IGNORED_SEQUENCES: LazyLock<Mutex<std::collections::VecDeque<u32>>> =
+    LazyLock::new(|| Mutex::new(std::collections::VecDeque::new()));
+
+pub struct SelectionSuppressGuard {
+    _private: (),
+}
+
+impl SelectionSuppressGuard {
+    pub fn ignore_sequence(&self, seq: u32) {
+        if seq == 0 {
+            return;
+        }
+        let mut list = IGNORED_SEQUENCES.lock().unwrap_or_else(|e| e.into_inner());
+        if !list.contains(&seq) {
+            if list.len() >= 16 {
+                list.pop_front();
+            }
+            list.push_back(seq);
+        }
+    }
+}
+
+impl Drop for SelectionSuppressGuard {
+    fn drop(&mut self) {
+        SELECTION_SUPPRESS_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+pub fn begin_selection_suppress() -> SelectionSuppressGuard {
+    SELECTION_SUPPRESS_DEPTH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    // Wait for any in-flight watcher capture to finish releasing OpenClipboard.
+    drop(WATCHER_CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    SelectionSuppressGuard { _private: () }
+}
+
+fn take_ignored_sequence(seq: u32) -> bool {
+    if seq == 0 {
+        return false;
+    }
+    let mut list = IGNORED_SEQUENCES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = list.iter().position(|&s| s == seq) {
+        list.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+pub const DEFAULT_EXCLUDED_APPS: &[&str] = &[
+    "1Password.exe",
+    "Bitwarden.exe",
+    "KeePass.exe",
+    "KeePassXC.exe",
+    "Enpass.exe",
+    "Dashlane.exe",
+    "LastPass.exe",
+    "NordPass.exe",
+    "Proton Pass.exe",
+    "RoboForm.exe",
+];
+
+fn default_excluded_apps() -> Vec<String> {
+    DEFAULT_EXCLUDED_APPS.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn normalize_app_name(s: &str) -> String {
+    s.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(s)
+        .trim()
+        .to_lowercase()
+        .trim_end_matches(".exe")
+        .to_owned()
+}
+
+pub fn is_source_excluded(source: Option<&str>) -> bool {
+    let Some(source) = source else {
+        return false;
+    };
+    let settings = controls();
+    let normalized = normalize_app_name(source);
+    settings
+        .excluded_apps
+        .iter()
+        .any(|app| normalize_app_name(app) == normalized)
+}
 
 fn lock_image_storage() -> MutexGuard<'static, ()> {
     IMAGE_STORAGE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -68,10 +158,19 @@ pub struct ClipStats {
     pub disk_bytes: u64,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ClipboardControls {
     pub paused_until: i64,
     pub excluded_apps: Vec<String>,
+}
+
+impl Default for ClipboardControls {
+    fn default() -> Self {
+        Self {
+            paused_until: 0,
+            excluded_apps: default_excluded_apps(),
+        }
+    }
 }
 
 fn valid_controls(settings: &ClipboardControls) -> bool {
@@ -82,7 +181,7 @@ fn valid_controls(settings: &ClipboardControls) -> bool {
 fn parse_controls(data: &[u8]) -> ClipboardControls {
     match serde_json::from_slice::<ClipboardControls>(data) {
         Ok(settings) if valid_controls(&settings) => settings,
-        _ => ClipboardControls { paused_until: -1, excluded_apps: Vec::new() },
+        _ => ClipboardControls { paused_until: -1, excluded_apps: default_excluded_apps() },
     }
 }
 
@@ -90,7 +189,7 @@ fn load_controls(path: &Path) -> ClipboardControls {
     match std::fs::read(path) {
         Ok(data) => parse_controls(&data),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ClipboardControls::default(),
-        Err(_) => ClipboardControls { paused_until: -1, excluded_apps: Vec::new() },
+        Err(_) => ClipboardControls { paused_until: -1, excluded_apps: default_excluded_apps() },
     }
 }
 
@@ -104,8 +203,15 @@ fn controls() -> ClipboardControls {
 
 fn capture_allowed(settings: &ClipboardControls, source: Option<&str>, now: i64) -> bool {
     if settings.paused_until == -1 || settings.paused_until > now { return false; }
-    let normalize = |s: &str| s.rsplit(['\\', '/']).next().unwrap_or(s).trim().to_lowercase().trim_end_matches(".exe").to_owned();
-    !source.map(|s| settings.excluded_apps.iter().any(|app| normalize(app) == normalize(s))).unwrap_or(false)
+    !source
+        .map(|s| {
+            let normalized = normalize_app_name(s);
+            settings
+                .excluded_apps
+                .iter()
+                .any(|app| normalize_app_name(app) == normalized)
+        })
+        .unwrap_or(false)
 }
 
 fn merge_controls(current: &ClipboardControls, paused_until: Option<i64>, excluded_apps: Option<Vec<String>>) -> Result<ClipboardControls, String> {
@@ -165,25 +271,55 @@ pub fn start_watcher(app: AppHandle) {
     thread::spawn(move || {
         let notifications = clipboard_notifications();
         let mut last = unsafe { GetClipboardSequenceNumber() };
-        let exclude =
-            unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
-        let can_history =
-            unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
+        let privacy_formats = PrivacyFormats::register();
         loop {
             if matches!(notifications.recv_timeout(Duration::from_millis(350)), Err(mpsc::RecvTimeoutError::Disconnected)) {
                 thread::sleep(Duration::from_millis(350));
+            }
+            if SELECTION_SUPPRESS_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                thread::sleep(Duration::from_millis(40));
+                continue;
             }
             let seq = unsafe { GetClipboardSequenceNumber() };
             if seq == 0 || seq == last {
                 continue;
             }
-            if !config::get().clipboard_enabled || exclude == 0 || can_history == 0 {
+            if take_ignored_sequence(seq) {
+                last = seq;
+                continue;
+            }
+            let Some(formats) = privacy_formats else {
+                last = seq;
+                continue;
+            };
+            if !config::get().clipboard_enabled {
                 last = seq;
                 continue;
             }
             thread::sleep(Duration::from_millis(60));
+            if SELECTION_SUPPRESS_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                continue;
+            }
+            if unsafe { GetClipboardSequenceNumber() } != seq {
+                continue;
+            }
+            if take_ignored_sequence(seq) {
+                last = seq;
+                continue;
+            }
             // A locked clipboard is retried on the next poll, including its privacy check.
-            match capture_checked(seq, || history_permission(exclude, can_history), || unsafe { GetClipboardSequenceNumber() }, capture) {
+            let _capture_guard = WATCHER_CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if SELECTION_SUPPRESS_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                continue;
+            }
+            if unsafe { GetClipboardSequenceNumber() } != seq {
+                continue;
+            }
+            if take_ignored_sequence(seq) {
+                last = seq;
+                continue;
+            }
+            match capture_checked(seq, || history_permission(formats), || unsafe { GetClipboardSequenceNumber() }, capture) {
                 Ok(Some(true)) => {
                     last = seq;
                     let _ = app.emit("clipboard-changed", ());
@@ -210,34 +346,89 @@ fn capture_checked(
     }
 }
 
-fn history_permission(exclude: u32, fmt: u32) -> Option<bool> {
+#[derive(Clone, Copy)]
+pub(crate) struct PrivacyFormats {
+    exclude: u32,
+    viewer_ignore: u32,
+    history: u32,
+    cloud: u32,
+}
+
+impl PrivacyFormats {
+    pub(crate) fn register() -> Option<Self> {
+        unsafe {
+            let exclude =
+                RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+            let viewer_ignore = RegisterClipboardFormatW(w!("Clipboard Viewer Ignore"));
+            let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+            let cloud = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
+            if exclude == 0 || viewer_ignore == 0 || history == 0 || cloud == 0 {
+                return None;
+            }
+            Some(Self { exclude, viewer_ignore, history, cloud })
+        }
+    }
+}
+
+/// Evaluates Windows clipboard privacy semantics:
+/// - `ExcludeClipboardContentFromMonitorProcessing` and `Clipboard Viewer Ignore`:
+///   presence alone restricts access.
+/// - `CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard`: a DWORD value of 0
+///   (or an unreadable/malformed value) restricts access, while non-zero (e.g. 1) allows it.
+pub(crate) fn privacy_restricted(
+    formats_valid: bool,
+    exclude_present: bool,
+    viewer_ignore_present: bool,
+    history_flag: Option<Option<u32>>,
+    cloud_flag: Option<Option<u32>>,
+) -> bool {
+    if !formats_valid || exclude_present || viewer_ignore_present {
+        return true;
+    }
+    let denied = |flag: Option<Option<u32>>| matches!(flag, Some(None) | Some(Some(0)));
+    denied(history_flag) || denied(cloud_flag)
+}
+
+unsafe fn clipboard_dword(format: u32) -> Option<Option<u32>> {
+    if IsClipboardFormatAvailable(format).is_err() {
+        return None;
+    }
+    let Ok(handle) = GetClipboardData(format) else {
+        return Some(None);
+    };
+    let memory = HGLOBAL(handle.0);
+    if GlobalSize(memory) < 4 {
+        return Some(None);
+    }
+    let ptr = GlobalLock(memory) as *const u32;
+    if ptr.is_null() {
+        return Some(None);
+    }
+    let val = ptr.read_unaligned();
+    let _ = GlobalUnlock(memory);
+    Some(Some(val))
+}
+
+/// Checks privacy markers on an already-open clipboard. Fails closed if format registration failed.
+pub(crate) unsafe fn open_clipboard_has_privacy_restriction(formats: Option<PrivacyFormats>) -> bool {
+    let Some(formats) = formats else {
+        return true;
+    };
+    let exclude_present = IsClipboardFormatAvailable(formats.exclude).is_ok();
+    let viewer_ignore_present = IsClipboardFormatAvailable(formats.viewer_ignore).is_ok();
+    let history_flag = clipboard_dword(formats.history);
+    let cloud_flag = clipboard_dword(formats.cloud);
+    privacy_restricted(true, exclude_present, viewer_ignore_present, history_flag, cloud_flag)
+}
+
+fn history_permission(formats: PrivacyFormats) -> Option<bool> {
     unsafe {
         if !open_clipboard(None) {
             return None;
         }
-        let disallowed = if IsClipboardFormatAvailable(exclude).is_ok() {
-            true
-        } else if IsClipboardFormatAvailable(fmt).is_err() {
-            false
-        } else if let Ok(h) = GetClipboardData(fmt) {
-            let hg = HGLOBAL(h.0);
-            if GlobalSize(hg) < 4 {
-                true
-            } else {
-                let ptr = GlobalLock(hg) as *const u32;
-                if ptr.is_null() {
-                    true
-                } else {
-                    let disallowed = ptr.read_unaligned() == 0;
-                    let _ = GlobalUnlock(hg);
-                    disallowed
-                }
-            }
-        } else {
-            true
-        };
+        let restricted = open_clipboard_has_privacy_restriction(Some(formats));
         let _ = CloseClipboard();
-        Some(!disallowed)
+        Some(!restricted)
     }
 }
 
@@ -953,12 +1144,9 @@ fn set_sensitive_text(text: &str) -> Result<u32, String> {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0);
     unsafe {
-        let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
-        let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
-        let cloud = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
-        if exclude == 0 || history == 0 || cloud == 0 {
+        let Some(formats) = PrivacyFormats::register() else {
             return Err("无法注册剪贴板隐私格式".into());
-        }
+        };
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0),
             0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None,
@@ -967,13 +1155,14 @@ fn set_sensitive_text(text: &str) -> Result<u32, String> {
             let _ = DestroyWindow(hwnd);
             return Err("无法打开剪贴板".into());
         }
-        let result = (|| -> Result<u32, String> {
+        let result = (|| -> Result<(), String> {
             EmptyClipboard().map_err(|e| e.to_string())?;
             // Install the privacy markers before the text while the clipboard is locked.
             for (format, bytes) in [
-                (exclude, 0u32.to_ne_bytes().to_vec()),
-                (history, 0u32.to_ne_bytes().to_vec()),
-                (cloud, 0u32.to_ne_bytes().to_vec()),
+                (formats.exclude, 0u32.to_ne_bytes().to_vec()),
+                (formats.viewer_ignore, 0u32.to_ne_bytes().to_vec()),
+                (formats.history, 0u32.to_ne_bytes().to_vec()),
+                (formats.cloud, 0u32.to_ne_bytes().to_vec()),
                 (CF_UNICODETEXT, wide.iter().flat_map(|v| v.to_ne_bytes()).collect()),
             ] {
                 let mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()).map_err(|e| e.to_string())?;
@@ -989,12 +1178,15 @@ fn set_sensitive_text(text: &str) -> Result<u32, String> {
                     return Err(e.to_string());
                 }
             }
-            Ok(GetClipboardSequenceNumber())
+            Ok(())
         })();
         if result.is_err() { let _ = EmptyClipboard(); }
         let _ = CloseClipboard();
+        // Read the sequence after CloseClipboard(): Windows synthesizes CF_TEXT/CF_OEMTEXT/CF_LOCALE
+        // during CloseClipboard(), advancing the sequence number beyond what SetClipboardData saw.
+        let sequence = if result.is_ok() { GetClipboardSequenceNumber() } else { 0 };
         let _ = DestroyWindow(hwnd);
-        result
+        result.map(|()| sequence)
     }
 }
 
@@ -1020,8 +1212,18 @@ fn clear_if_sequence(sequence: u32) {
 }
 
 pub fn set_text(text: &str) -> Result<(), String> {
-    arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string()))
-        .map_err(|e| format!("写入剪贴板失败: {e}"))
+    set_text_sequence(text).map(|_| ())
+}
+
+pub fn set_image(width: usize, height: usize, bytes: &[u8]) -> Result<(), String> {
+    let expected = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "图片尺寸无效".to_string())?;
+    if width == 0 || height == 0 || bytes.len() != expected {
+        return Err("图片尺寸无效".into());
+    }
+    write_format_sequence(17, &image_dib(width, height, bytes)).map(|_| ())
 }
 
 pub fn set_text_sequence(text: &str) -> Result<u32, String> {
@@ -1044,9 +1246,11 @@ fn write_format_sequence(format: u32, bytes: &[u8]) -> Result<u32, String> {
         let mut own_seq = OWN_FILE_SEQUENCE.lock().unwrap_or_else(|e| e.into_inner());
         if !open_clipboard(Some(hwnd)) { let _ = DestroyWindow(hwnd); let _ = GlobalFree(Some(mem)); return Err("无法打开剪贴板".into()); }
         let result = EmptyClipboard().and_then(|_| SetClipboardData(format, Some(HANDLE(mem.0))));
+        let _ = CloseClipboard();
+        // CloseClipboard() synthesizes legacy formats (CF_TEXT/CF_OEMTEXT/CF_LOCALE, CF_DIB/CF_BITMAP)
+        // and bumps the sequence number; capture the settled sequence after closing.
         let sequence = if result.is_ok() { GetClipboardSequenceNumber() } else { 0 };
         *own_seq = sequence;
-        let _ = CloseClipboard();
         let _ = DestroyWindow(hwnd);
         if result.is_err() { let _ = GlobalFree(Some(mem)); }
         result.map_err(|e| e.to_string())?;
@@ -1083,12 +1287,13 @@ fn write_id_inner(id: i64, for_paste: bool) -> Result<u32, String> {
         }
     })?;
     match snapshot {
-        ClipboardSnapshot::Image(w, h, bytes) if !for_paste => {
-            arboard::Clipboard::new().and_then(|mut c| c.set_image(arboard::ImageData {
-                width: w, height: h, bytes: std::borrow::Cow::Owned(bytes),
-            })).map(|_| 0).map_err(|e| format!("写入剪贴板失败: {e}"))
+        ClipboardSnapshot::Image(w, h, bytes) => {
+            if !for_paste {
+                set_image(w, h, &bytes).map(|_| 0)
+            } else {
+                write_format_sequence(17, &image_dib(w, h, &bytes))
+            }
         }
-        ClipboardSnapshot::Image(w, h, bytes) => write_format_sequence(17, &image_dib(w, h, &bytes)),
         ClipboardSnapshot::Text(content) if !for_paste => set_text(&content).map(|_| 0),
         ClipboardSnapshot::Files(content) => {
             let paths: Vec<&str> = content.lines().filter(|l| !l.is_empty()).collect();
@@ -1219,8 +1424,8 @@ fn set_file_list_sequence(paths: &[&str]) -> Result<u32, String> {
         }
         let res = EmptyClipboard()
             .and_then(|_| SetClipboardData(CF_HDROP, Some(HANDLE(hmem.0))));
-        *own_seq = if res.is_ok() { GetClipboardSequenceNumber() } else { 0 };
         let _ = CloseClipboard();
+        *own_seq = if res.is_ok() { GetClipboardSequenceNumber() } else { 0 };
         let _ = DestroyWindow(hwnd);
         if res.is_err() {
             // Ownership transfers to Windows only when SetClipboardData succeeds.
@@ -1266,8 +1471,10 @@ mod tests {
         let excluded = ClipboardControls { paused_until: 0, excluded_apps: vec!["PIPE.EXE".into()] };
         assert!(!capture_allowed(&excluded, source.as_deref(), 0));
         assert_eq!(attributed_owner(43, 42, None, own), None);
+        let open = ClipboardControls { paused_until: 0, excluded_apps: Vec::new() };
         assert_eq!(capture_source(&settings, None, || Some("editor".into())), None);
-        assert_eq!(capture_source(&ClipboardControls::default(), None, || Some("editor".into())), Some(Some("editor".into())));
+        assert_eq!(capture_source(&ClipboardControls::default(), None, || Some("editor".into())), None);
+        assert_eq!(capture_source(&open, None, || Some("editor".into())), Some(Some("editor".into())));
         assert_eq!(attributed_owner(0, 0, None, own), None);
         assert_eq!(attributed_owner(43, 42, Some("secret".into()), own).as_deref(), Some("secret"));
         assert!(!capture_allowed(&settings, Some("secret"), 0));
@@ -1324,6 +1531,42 @@ mod tests {
         settings.excluded_apps = vec!["C:\\Tools\\PASSWORD.EXE".into()];
         assert!(!capture_allowed(&settings, Some("password"), 1000));
         assert!(capture_allowed(&settings, Some("Editor"), 1000));
+    }
+
+    #[test]
+    fn default_controls_exclude_password_managers_while_respecting_saved_empty_list() {
+        let defaults = ClipboardControls::default();
+        assert_eq!(defaults.paused_until, 0);
+        assert!(!defaults.excluded_apps.is_empty());
+        for app in ["1Password", "Bitwarden", "KeePass", "KeePassXC", "Proton Pass"] {
+            assert!(!capture_allowed(&defaults, Some(app), 0), "{app} should be excluded by default");
+        }
+        assert!(capture_allowed(&defaults, Some("Editor"), 0));
+
+        // Missing file falls back to defaults.
+        let missing = std::env::temp_dir().join(format!("pipe-missing-controls-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        let loaded_missing = load_controls(&missing);
+        assert_eq!(loaded_missing.excluded_apps, defaults.excluded_apps);
+
+        // Explicitly saved empty exclusion list is preserved.
+        let cleared = parse_controls(br#"{"paused_until":0,"excluded_apps":[]}"#);
+        assert_eq!(cleared.paused_until, 0);
+        assert!(cleared.excluded_apps.is_empty());
+        assert!(capture_allowed(&cleared, Some("KeePassXC"), 0));
+    }
+
+    #[test]
+    fn privacy_restricted_covers_all_four_markers_and_fail_closed() {
+        assert!(!privacy_restricted(true, false, false, None, None));
+        assert!(!privacy_restricted(true, false, false, Some(Some(1)), Some(Some(1))));
+        assert!(privacy_restricted(true, true, false, Some(Some(1)), Some(Some(1))));
+        assert!(privacy_restricted(true, false, true, Some(Some(1)), Some(Some(1))));
+        assert!(privacy_restricted(true, false, false, Some(Some(0)), Some(Some(1))));
+        assert!(privacy_restricted(true, false, false, Some(Some(1)), Some(Some(0))));
+        assert!(privacy_restricted(true, false, false, Some(None), None));
+        assert!(privacy_restricted(true, false, false, None, Some(None)));
+        assert!(privacy_restricted(false, false, false, None, None));
     }
 
     #[test]
@@ -1426,5 +1669,26 @@ mod tests {
                 assert!(px[0] >= 250 && px[1] >= 250 && px[2] >= 250, "got {px:?}");
             }
         }
+    }
+
+    #[test]
+    fn selection_suppress_tracks_depth_and_ignored_sequences() {
+        let before = SELECTION_SUPPRESS_DEPTH.load(std::sync::atomic::Ordering::Acquire);
+        {
+            let guard = begin_selection_suppress();
+            assert_eq!(
+                SELECTION_SUPPRESS_DEPTH.load(std::sync::atomic::Ordering::Acquire),
+                before + 1
+            );
+            guard.ignore_sequence(987_654);
+            guard.ignore_sequence(0);
+        }
+        assert_eq!(
+            SELECTION_SUPPRESS_DEPTH.load(std::sync::atomic::Ordering::Acquire),
+            before
+        );
+        assert!(take_ignored_sequence(987_654));
+        assert!(!take_ignored_sequence(987_654));
+        assert!(!take_ignored_sequence(0));
     }
 }

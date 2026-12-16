@@ -6,6 +6,38 @@ import type { Clip } from "./api";
 
 export interface ClipboardControls { paused_until: number; excluded_apps: string[] }
 
+export const DEFAULT_EXCLUDED_APPS = [
+  "1Password.exe",
+  "Bitwarden.exe",
+  "KeePass.exe",
+  "KeePassXC.exe",
+  "Enpass.exe",
+  "Dashlane.exe",
+  "LastPass.exe",
+  "NordPass.exe",
+  "Proton Pass.exe",
+  "RoboForm.exe",
+] as const;
+
+function normalizeExcludedApp(name: string): string {
+  const base = name.split(/[\\/]/).pop() ?? name;
+  return base.trim().toLowerCase().replace(/\.exe$/i, "");
+}
+
+export function mergeDefaultExcludedApps(current: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of [...current, ...DEFAULT_EXCLUDED_APPS]) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = normalizeExcludedApp(trimmed);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 export const clipboardActions = {
   controls: () => invoke<ClipboardControls>("clipboard_controls_get"),
   setControls: (controls: Partial<ClipboardControls>) => invoke<void>("clipboard_controls_set", { pausedUntil: controls.paused_until, excludedApps: controls.excluded_apps }),

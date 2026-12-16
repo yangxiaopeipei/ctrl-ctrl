@@ -8,7 +8,7 @@ const js = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText.replace(/^import .*;\s*$/gm, '');
 const moduleText = `const api = { clipText: (...args) => globalThis.__clipText(...args) };\n${js}`;
-const { clipboardTranslationText, clipIsUrl, cacheClipImage, imageCache, thumbCache } = await import(`data:text/javascript;base64,${Buffer.from(moduleText).toString('base64')}`);
+const { clipboardTranslationText, clipIsUrl, cacheClipImage, imageCache, thumbCache, DEFAULT_EXCLUDED_APPS, mergeDefaultExcludedApps } = await import(`data:text/javascript;base64,${Buffer.from(moduleText).toString('base64')}`);
 
 const clip = (content, text_chars = Array.from(content).length) => ({ id: 1, kind: 'text', content, text_chars });
 
@@ -38,4 +38,15 @@ test('URL classification requires the complete truncated text', () => {
   assert.equal(clipIsUrl(preview, preview.content + ' extra text'), false);
   assert.equal(clipIsUrl(preview, preview.content + 'more'), true);
   assert.equal(clipIsUrl(clip(' https://example.com ')), true);
+});
+
+test('mergeDefaultExcludedApps preserves custom entries and deduplicates case-insensitively', () => {
+  const merged = mergeDefaultExcludedApps([' custom.exe ', 'keepassxc', 'C:\\Apps\\1password.exe', '']);
+  assert.equal(merged[0], 'custom.exe');
+  assert.equal(merged[1], 'keepassxc');
+  assert.equal(merged[2], 'C:\\Apps\\1password.exe');
+  assert.equal(merged.filter((item) => item.toLowerCase().includes('keepassxc')).length, 1);
+  assert.equal(merged.filter((item) => item.toLowerCase().includes('1password')).length, 1);
+  assert.ok(merged.includes('Bitwarden.exe'));
+  assert.equal(merged.length, DEFAULT_EXCLUDED_APPS.length + 1);
 });
