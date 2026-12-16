@@ -57,7 +57,7 @@ Featuring a retro PBT keycap theme (plus minimal light and obsidian dark themes)
   - `Alt+Shift+P`: Screen color picker.
   - `Alt+Shift+W`: Pin clipboard images or text on screen (zoom, opacity, thumbnail fold, edge auto-hide, click-through, re-annotate).
   - `Alt+Shift+S` / `Alt+Shift+D`: In-place Live OCR & screenshot translation using offline Windows WinRT OCR by default, with optional OpenAI-compatible Vision API support.
-- **Multi-Engine Translator** supports Google, Baidu, Youdao, DeepL and optional streaming AI translation. Press `Alt+Shift+E` to translate selected text, `Ctrl+Tab` to cycle target languages, and `Ctrl+Enter` to replace the selection. In Settings → AI Services, detect the local Magpie gateway or add an OpenAI-compatible endpoint, then select a model. In Translation & OCR, choose the service and enable AI translation. In the translation popup, manual mode waits for an explicit request across enabled engines. Screenshot translation is triggered separately. Text, including OCR output, may reach the gateway’s upstream provider.
+- **Multi-Engine Translator** supports Google, Microsoft (Bing), Volcengine, Baidu, Youdao, DeepL, DeepLX and optional streaming AI translation. Press `Alt+Shift+E` to translate selected text (UIA direct selection read first with hardware scan-code fallback), `Ctrl+Tab` to cycle target languages, and `Ctrl+Enter` to replace the selection. In Settings → AI Services, detect the local Magpie gateway or add an OpenAI-compatible endpoint, then select a model. In Translation & OCR, choose the service and enable AI translation. In the translation popup, manual mode waits for an explicit request across enabled engines. Screenshot translation is triggered separately. Text, including OCR output, may reach the gateway’s upstream provider.
 - **Built-in Developer & Network Tools**: Local DevTools (`dev `: JSON, Base64/URL, JWT, MD5/SHA-256/SHA-512, UUID, Password), Timestamp calculator (`ts `), multi-shell runner (`>` / `sh `: Git Bash, PowerShell, pwsh 7, CMD, WSL), IP & CIDR toolkit (`ip `), and system actions / process killer (`kill `).
 
 ## Upgrading to v0.1.1
@@ -81,7 +81,7 @@ Download from [GitHub Releases](https://github.com/yangxiaopeipei/ctrl-ctrl/rele
 ## Privacy & Local Storage
 
 - All settings, clipboard history, snippets, and caches stay locally in `%APPDATA%\io.github.yangxiaopeipei.ctrl-ctrl`. No telemetry, no analytics, no cloud sync.
-- Network requests are only made on demand when using FX rates, translation engines, IP lookup, or an explicitly configured Vision API. You can disable automatic public IP requests on opening the IP tool. Manual refresh and public target lookup still use network services. See [SECURITY.md](SECURITY.md) for full details.
+- Network requests are only made on demand when using FX rates, translation engines, IP lookup, an explicitly configured Vision API, or GitHub Releases update checks (auto-check can be disabled in Settings → About; downloads verify `SHA256SUMS.txt` before applying). You can disable automatic public IP requests on opening the IP tool. Manual refresh and public target lookup still use network services. See [SECURITY.md](SECURITY.md) for full details.
 
 ## Build from Source
 

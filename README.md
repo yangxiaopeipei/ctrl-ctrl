@@ -61,7 +61,7 @@
 | **剪贴板历史** | 自动记录文本、图片、色值与文件列表；支持列表预览 / 3 列卡片双视图；按天数自动过期清理（默认 30 天）+ 条数上限（默认 500 条）+ 孤立图片清理；自动跳过密码管理器敏感内容 |
 | **文本片段 (Snippets)** | 输入 `sn ` 或 `Ctrl+4` 管理常用短语模板；支持 `{date}`、`{time}`、`{datetime}`、`{timestamp}`、`{uuid}`、`{clipboard}` 动态变量，以及全局缩写（如 `;mail`）自动展开 |
 | **文件与书签搜索** | 优先通过 Everything IPC 毫秒级全盘检索（未开启时提示并支持一键启动），右侧实时预览代码/文本、图片与目录内容；自动读取 Edge / Chrome / Brave 本地书签（`bm `） |
-| **聚合翻译** | Google（免 Key 接口，支持自定义反代）、百度、有道、DeepL 多源并行对比翻译；单词显示音标与词性释义；支持 `Alt+Shift+E` 全局划词翻译，`Ctrl+Tab` 切换目标语言，`Ctrl+Enter` 直接替换回原应用 |
+| **聚合翻译** | Google（免 Key 接口，支持自定义反代）、微软（Bing）、火山、百度、有道、DeepL、DeepLX 与 AI 多源并行对比翻译；单词显示音标与词性释义；支持 `Alt+Shift+E` 全局划词翻译（优先 UIA 无感取词），`Ctrl+Tab` 切换目标语言，`Ctrl+Enter` 直接替换回原应用 |
 | **截图、长截图、取色、贴图与 OCR** | `Alt+Shift+A` 区域/窗口截图（DWM 真实无阴影窗口吸附、像素放大镜取色、1px 方向键/`WASD` 微调、边缘磁吸、三分法辅助线、矢量标注与撤销重做）；支持**滚动长截图拼接与四边裁剪**；`Alt+Shift+P` 全局取色器；`Alt+Shift+G` 区域录制 GIF（含首尾裁剪与压缩导出）；`Alt+Shift+W` 剪贴板图片/文本贴图（滚轮缩放、调透明度、缩略折叠、靠边隐藏、鼠标穿透、原地补标注）；`Alt+Shift+S` / `Alt+Shift+D` 截图实况 OCR 与原位译文覆盖（默认 Windows 离线 WinRT OCR，可选配 OpenAI 兼容视觉 API） |
 | **开发工具箱** | 输入 `dev ` 或 `Ctrl+6` 打开纯本地开发工具箱：JSON 格式化/压缩、Base64 / URL 编解码、JWT 解析与过期检测、MD5 / SHA-256 / SHA-512 哈希、UUID 与强密码生成 |
 | **Shell 终端命令** | 输入 `>` 或 `sh `（或 `Ctrl+7`）直接执行终端命令；支持自由切换 **`sh / Bash`（Git Bash）**、**`PowerShell`**、**`pwsh 7`**、**`CMD`**、**`WSL`**，可内联查看输出或 `Ctrl+Enter` 拉起独立终端窗口 |
@@ -80,7 +80,7 @@
 > **Windows SmartScreen 提示**：由于开源个人项目暂未购买商业代码签名证书，首次运行安装包或可执行文件时 Windows 可能弹出「Windows 已保护你的电脑」提示。所有正式版本均由本仓库 [GitHub Actions](https://github.com/yangxiaopeipei/ctrl-ctrl/actions/workflows/release.yml) 从公开源码自动编译，你可以核对发行页附带的 `SHA256SUMS.txt` 后点击「更多信息 → 仍要运行」，或直接按下方步骤从源码自行编译：
 >
 > ```powershell
-> Get-FileHash .\CtrlCtrl_0.1.1_x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\CtrlCtrl_0.1.2_x64-setup.exe -Algorithm SHA256
 > ```
 
 ## 快捷键与指令
@@ -121,7 +121,8 @@ Ctrl Ctrl 坚持**本地优先、透明可控**原则，不含任何统计、埋
 - **键盘钩子与剪贴板**：全局双击唤起和文本片段自动展开使用 Windows 低级键盘钩子（`WH_KEYBOARD_LL`），仅在内存中判断触发条件，不记录击键日志；剪贴板监听自动跳过主流密码管理器标记的敏感条目。
 - **按需联网清单**（仅在触发对应功能时发起请求）：
   - **汇率换算**：每 12 小时按需拉取一次公开汇率（`open.er-api.com` / `currency-api`）并缓存到本地 `fx.json`。
-  - **聚合翻译**：按启用顺序展示 Google、百度、有道、DeepL 和 AI 的结果。AI 翻译默认关闭，启用后会将原文（包括截图识别出的文字）和翻译指令发送给所选服务商。Magpie 可能将请求转发给上游模型。翻译浮窗的手动模式下，点击「翻译全部」才会向各就绪的引擎发送文本。截图翻译单独触发。
+  - **聚合翻译**：按启用顺序展示 Google、微软、火山、百度、有道、DeepL、DeepLX 和 AI 的结果。AI 翻译默认关闭，启用后会将原文（包括截图识别出的文字）和翻译指令发送给所选服务商。Magpie 可能将请求转发给上游模型。翻译浮窗的手动模式下，点击「翻译全部」才会向各就绪的引擎发送文本。截图翻译单独触发。
+  - **版本更新检查**：默认在启动后静默检查一次 GitHub Releases（可在「设置 → 关于」关闭为纯手动检查），下载安装包与便携版前强制核对 `SHA256SUMS.txt`，复用已配置的代理设置。
   - **截图 OCR / 翻译**：默认使用 Windows 系统内置离线 WinRT OCR（完全不联网）；仅当你主动切换并配置 OpenAI 兼容视觉模型 API 时才发送截图选区。
   - **IP 与网络工具**：可关闭进入 `ip ` 时自动查询公网出口。主动刷新和查询公网目标仍会联网（百度企服、`ipip.net`、`ipw.cn`、`ipwho.is`、`ipinfo.io`）。私网和回环地址在本地判断。
 
