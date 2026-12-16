@@ -111,15 +111,19 @@ pub struct Config {
     pub ai_trigger: String,
     pub ai_custom_prompt: String,
     pub ocr_ai_provider: String,
-    /// Enabled providers in display order: google / baidu / youdao / deepl / ai
+    /// Enabled providers in display order: google / bing / volcengine / baidu / youdao / deepl / deeplx / ai
     pub translate_providers: Vec<String>,
     pub translate_target: String,
     pub google_base: String,
     pub deepl_key: String,
+    pub deeplx_url: String,
+    pub deeplx_token: String,
     pub baidu_appid: String,
     pub baidu_key: String,
     pub youdao_key: String,
     pub youdao_secret: String,
+    pub volcengine_access_key: String,
+    pub volcengine_secret_key: String,
     pub proxy: String,
 }
 
@@ -218,6 +222,7 @@ impl Default for Config {
             ocr_ai_provider: String::new(),
             translate_providers: vec![
                 "google".into(),
+                "bing".into(),
                 "baidu".into(),
                 "youdao".into(),
                 "deepl".into(),
@@ -225,17 +230,29 @@ impl Default for Config {
             translate_target: "auto".into(),
             google_base: String::new(),
             deepl_key: String::new(),
+            deeplx_url: String::new(),
+            deeplx_token: String::new(),
             baidu_appid: String::new(),
             baidu_key: String::new(),
             youdao_key: String::new(),
             youdao_secret: String::new(),
+            volcengine_access_key: String::new(),
+            volcengine_secret_key: String::new(),
             proxy: String::new(),
         }
     }
 }
 
 const ENCRYPTED_PREFIX: &str = "dpapi:v1:";
-const SECRET_FIELDS: &[&str] = &["vision_api_key", "deepl_key", "baidu_key", "youdao_key", "youdao_secret"];
+const SECRET_FIELDS: &[&str] = &[
+    "vision_api_key",
+    "deepl_key",
+    "deeplx_token",
+    "baidu_key",
+    "youdao_key",
+    "youdao_secret",
+    "volcengine_secret_key",
+];
 
 struct Store {
     config: Config,

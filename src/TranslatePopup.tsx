@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api, errText, PROVIDER_META, providerReady } from "./api";
 import type { Clip, Config, TranslateResult } from "./api";
 import { AiTranslationControls, useAiTranslation } from "./AiTranslation";
+import { ProviderIcon } from "./ProviderIcon";
 import {
   ArrowRightIcon,
   ChevronDownIcon,
@@ -38,6 +39,7 @@ const LANG_NAMES: Record<string, string> = {
   zh: "中文",
   "zh-cn": "中文",
   "zh-chs": "中文",
+  "zh-hans": "中文",
   "zh-tw": "繁体中文",
   "zh-hant": "繁体中文",
   en: "英语",
@@ -57,13 +59,6 @@ const LANG_NAMES: Record<string, string> = {
   it: "意语",
 };
 
-const PROVIDER_DOT: Record<string, string> = {
-  google: "#4285f4",
-  baidu: "#4f46e5",
-  youdao: "#e11d48",
-  deepl: "#0ea5e9",
-};
-
 function langName(code: string | null | undefined): string {
   if (!code) return "自动";
   const k = code.trim().toLowerCase();
@@ -77,10 +72,6 @@ function hasCjk(s: string): boolean {
 function effectiveTarget(text: string, to: string): string {
   if (!to || to === "auto") return hasCjk(text) ? "en" : "zh";
   return to;
-}
-
-function providerDot(p: string, fallback: string): string {
-  return PROVIDER_DOT[p] ?? fallback;
 }
 
 function splitDictLine(line: string): [string | null, string] {
@@ -189,7 +180,7 @@ export default function TranslatePopup() {
     [config],
   );
   const allProviders = useMemo(() => {
-    const base = config?.translate_providers ?? ["google", "baidu", "youdao", "deepl"];
+    const base = config?.translate_providers ?? ["google", "bing", "baidu", "youdao", "deepl"];
     return [...base, ...Object.keys(PROVIDER_META).filter((p) => !base.includes(p))];
   }, [config]);
 
@@ -246,7 +237,7 @@ export default function TranslatePopup() {
     const controller = new AbortController();
     providerBatch.current = controller;
     setResults(Object.fromEntries(providers.filter((p) => p !== "ai").map((p) => [p, { loading: true }])));
-    const delay = instantRef.current ? 30 : 280;
+    const delay = instantRef.current ? 30 : 500;
     instantRef.current = false;
     const t = setTimeout(() => {
       for (const p of providers) {
@@ -278,7 +269,7 @@ export default function TranslatePopup() {
     const el = measureRef.current;
     if (!el) return;
     const rawH = Math.ceil(el.getBoundingClientRect().height);
-    const minH = pickerOpen ? 268 : 162;
+    const minH = pickerOpen ? 368 : 162;
     const h = Math.max(minH, Math.min(560, rawH));
     if (Math.abs(h - lastSize.current.h) >= 2 || POPUP_W !== lastSize.current.w) {
       lastSize.current = { w: POPUP_W, h };
@@ -516,10 +507,7 @@ export default function TranslatePopup() {
             >
               {singleMeta && activeProv ? (
                 <>
-                  <span
-                    className="tr-pill-dot"
-                    style={{ background: providerDot(activeProv, singleMeta.color) }}
-                  />
+                  <ProviderIcon provider={activeProv} size={13} />
                   <span>{singleMeta.name.replace(/翻译$/, "").trim()}</span>
                 </>
               ) : (
@@ -547,7 +535,7 @@ export default function TranslatePopup() {
                 <div className="trp-prov-list">
                   {allProviders.map((p) => {
                     const m = PROVIDER_META[p] ?? { name: p, short: p[0].toUpperCase(), color: "#6366f1" };
-                    const ready = config ? providerReady(p, config) : p === "google";
+                    const ready = config ? providerReady(p, config) : p === "google" || p === "bing";
                     const isEnabled = ready && providers.includes(p);
                     return (
                       <button
@@ -556,7 +544,7 @@ export default function TranslatePopup() {
                         className={`trp-prov-row${isEnabled ? " active" : ""}${!ready ? " unconfigured" : ""}`}
                         onClick={() => toggleProvider(p)}
                       >
-                        <span className="tr-pill-dot" style={{ background: providerDot(p, m.color) }} />
+                        <ProviderIcon provider={p} size={15} />
                         <span className="trp-prov-name">{m.name}</span>
                         <span className={`trp-prov-badge${ready ? (isEnabled ? " ready" : " idle") : " setup"}`}>
                           {isEnabled ? "已启用" : ready ? "启用" : "去配置 →"}
@@ -681,6 +669,7 @@ export default function TranslatePopup() {
               <option value="auto">自动</option><option value="manual">手动</option>
             </select></label>
             {ai.trigger === "manual" && <button type="button" onClick={() => {
+              instantRef.current = true;
               manualRequestRef.current = { text, to };
               setManualRun((n) => n + 1);
               if (providers.includes("ai")) ai.run();
@@ -713,10 +702,7 @@ export default function TranslatePopup() {
                   >
                     <div className="trp-row-head">
                       <div className="trp-row-title">
-                        <span
-                          className="tr-pill-dot"
-                          style={{ background: providerDot(p, m.color) }}
-                        />
+                        <ProviderIcon provider={p} size={14} />
                         <span className="trp-row-name">{m.name.replace(/翻译$/, "").trim()}</span>
                         {p === "ai" && service && (
                           <span className="trp-phonetic-inline" title={`${service.name} · ${service.model}`}>{service.name} · {service.model}</span>

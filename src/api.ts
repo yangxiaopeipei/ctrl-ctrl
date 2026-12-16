@@ -285,10 +285,14 @@ export interface Config {
   translate_target: string;
   google_base: string;
   deepl_key: string;
+  deeplx_url: string;
+  deeplx_token: string;
   baidu_appid: string;
   baidu_key: string;
   youdao_key: string;
   youdao_secret: string;
+  volcengine_access_key: string;
+  volcengine_secret_key: string;
   proxy: string;
 }
 
@@ -404,11 +408,27 @@ export interface ProviderMeta {
 
 export const PROVIDER_META: Record<string, ProviderMeta> = {
   google: { name: "Google 翻译", short: "G", color: "#4285f4" },
+  bing: { name: "微软翻译", short: "微", color: "#008373" },
+  volcengine: { name: "火山翻译", short: "火", color: "#006eff" },
   baidu: { name: "百度翻译", short: "百", color: "#2932e1" },
   youdao: { name: "有道翻译", short: "有", color: "#e11d48" },
   deepl: { name: "DeepL", short: "DL", color: "#0f2b46" },
-  ai: { name: "AI 翻译", short: "AI", color: "#087f73" },
+  deeplx: { name: "DeepLX", short: "DX", color: "#0284c7" },
+  ai: { name: "AI 翻译", short: "AI", color: "#10a37f" },
 };
+
+export function deeplxReady(raw: string | undefined): boolean {
+  const value = raw?.trim() ?? "";
+  if (!value) return false;
+  try {
+    const url = new URL(value);
+    const local = /^(localhost|127(?:\.\d+){3}|\[::1\])$/i.test(url.hostname);
+    return (url.protocol === "https:" || (url.protocol === "http:" && local)) &&
+      !url.username && !url.password && !url.hash;
+  } catch {
+    return false;
+  }
+}
 
 export function visionReady(c: Config): boolean {
   const shared = c.ai_providers.find((p) => p.id === c.ocr_ai_provider);
@@ -429,13 +449,18 @@ export function providerReady(p: string, c: Config): boolean {
     case "ai":
       return c.ai_providers.some((v) => v.id === c.ai_translate_provider && v.base_url.trim() && v.model.trim());
     case "google":
+    case "bing":
       return true;
+    case "volcengine":
+      return !!(c.volcengine_access_key?.trim() && c.volcengine_secret_key?.trim());
     case "deepl":
-      return !!c.deepl_key.trim();
+      return !!c.deepl_key?.trim();
+    case "deeplx":
+      return deeplxReady(c.deeplx_url);
     case "baidu":
-      return !!(c.baidu_appid.trim() && c.baidu_key.trim());
+      return !!(c.baidu_appid?.trim() && c.baidu_key?.trim());
     case "youdao":
-      return !!(c.youdao_key.trim() && c.youdao_secret.trim());
+      return !!(c.youdao_key?.trim() && c.youdao_secret?.trim());
     default:
       return false;
   }

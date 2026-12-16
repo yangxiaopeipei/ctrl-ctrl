@@ -436,15 +436,8 @@
 .pt-eng-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   padding: 0 7px !important;
-}
-
-.pt-eng-pill i {
-  width: 6px;
-  height: 6px;
-  border-radius: 99px;
-  flex-shrink: 0;
 }
 
 .pt-panel-content {
@@ -631,15 +624,9 @@
 .pt-card-eng {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   font-weight: 600;
   color: var(--fg);
-}
-
-.pt-card-eng i {
-  width: 7px;
-  height: 7px;
-  border-radius: 99px;
 }
 
 .pt-card-label button {

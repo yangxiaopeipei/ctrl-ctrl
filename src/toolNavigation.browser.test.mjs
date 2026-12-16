@@ -84,7 +84,7 @@ async function exercise({ createElement, createRoot, useState, DevToolsView, Tra
   await wait();
   check(select.value === 'auto', 'reverse language cycle');
   type(source, 'hello');
-  await wait(500);
+  await wait(700);
   check(get('.trp-result-text')?.textContent.includes('result'), 'translation result loaded');
   select.focus();
   select.value = 'en';
@@ -103,6 +103,10 @@ async function exercise({ createElement, createRoot, useState, DevToolsView, Tra
   picker.click();
   await wait();
   check(get('.trp-picker-panel'), 'provider picker opened');
+  const pickerIcons = Array.from(document.querySelectorAll('.trp-picker-panel svg.provider-icon')).map(el => el.dataset.provider);
+  for (const id of ['google', 'bing', 'volcengine', 'baidu', 'youdao', 'deepl', 'deeplx', 'ai']) {
+    check(pickerIcons.includes(id), `missing vendor SVG logo for ${id}`);
+  }
   check(key(picker, 'Escape'), 'Escape closes picker');
   await wait();
   check(!get('.trp-picker-panel') && !calls.some(c => c.cmd === 'hide_window'), 'picker closes before popup');

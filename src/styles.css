@@ -46,6 +46,10 @@
   --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
   --font-display: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
   --font-mono: var(--font-sans);
+  --brand-baidu: #2932e1;
+  --brand-deepl: #0f2b46;
+  --brand-deeplx: #0284c7;
+  --brand-chatgpt: #10a37f;
   color-scheme: light;
 }
 
@@ -90,6 +94,10 @@
   --hw-inset: inset 0 1px 2px rgba(0, 0, 0, 0.45);
   --hw-primary-bg: linear-gradient(180deg, #fa8055, #f16b40);
   --hw-primary-shadow: 0 2px 0 #7e2b10, 0 3px 6px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  --brand-baidu: #4e6ef2;
+  --brand-deepl: #5aa9f4;
+  --brand-deeplx: #38bdf8;
+  --brand-chatgpt: #19c37d;
   color-scheme: dark;
 }
 
@@ -1629,17 +1637,19 @@ mark.hl {
   color: var(--fg-2);
 }
 
-.engine-dot {
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
-  color: #fff;
-  font-size: 10.5px;
-  font-weight: 700;
+.provider-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  vertical-align: middle;
+}
+
+.provider-icon-fallback {
+  border-radius: 5px;
+  color: #fff;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .tr-card {
@@ -4506,6 +4516,8 @@ html[data-window="translate"] {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  max-height: 280px;
+  overflow-y: auto;
 }
 
 .trp-prov-row {

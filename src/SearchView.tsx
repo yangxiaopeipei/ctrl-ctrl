@@ -827,11 +827,11 @@ export default function SearchView({
       {
         id: "translate",
         title: "聚合翻译",
-        subtitle: `Google / 百度 / 有道 / DeepL / AI 多引擎对比 · 指令 fy / Ctrl+3${config.translate_hotkey ? ` / ${config.translate_hotkey}` : ""}`,
+        subtitle: `Google / 微软 / 火山 / DeepL / DeepLX / AI 多引擎对比 · 指令 fy / Ctrl+3${config.translate_hotkey ? ` / ${config.translate_hotkey}` : ""}`,
         detail: "输入 fy + 空格（或 Ctrl+3）打开独立翻译浮窗，或任意软件划词按翻译快捷键。",
         trigger: "fy",
         tone: "emerald",
-        keys: ["fy", "/fy", "/t", "tr", "translate", "fanyi", "翻译", "AI 翻译", "Magpie"],
+        keys: ["fy", "/fy", "/t", "tr", "translate", "fanyi", "翻译", "微软翻译", "Bing", "火山翻译", "DeepLX", "AI 翻译", "Magpie"],
         icon: <TranslateIcon size={17} />,
         run: () => enterMode("translate"),
         enterable: true,

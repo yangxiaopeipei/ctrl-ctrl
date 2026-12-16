@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { api, errText, PROVIDER_META, providerReady, visionReady, startAiTranslation } from "../api";
+import { ProviderIcon } from "../ProviderIcon";
 import type { Config, TranslateResult } from "../api";
 import { CopyIcon, FloatPinIcon, RefreshIcon, XIcon } from "../ui";
 import { screenshotTarget, translateInBatches } from "./translationBatches";
@@ -77,13 +78,6 @@ const TARGETS: [string, string][] = [
   ["es", "西语"],
   ["ru", "俄语"],
 ];
-
-const PROVIDER_DOT: Record<string, string> = {
-  google: "#4285f4",
-  baidu: "#4f46e5",
-  youdao: "#e11d48",
-  deepl: "#0ea5e9",
-};
 
 const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
 const CJK_PUNCT_RE = /[\u3001-\u303f\uff01-\uff60\u2014\u2018\u2019\u201c\u201d\u2026]/;
@@ -1145,7 +1139,7 @@ export default function PinText({
                             setProvider(p);
                           }}
                         >
-                          <i style={{ background: PROVIDER_DOT[p] ?? m.color }} />
+                          <ProviderIcon provider={p} size={13} />
                           <span>{m.name.replace(/翻译$/, "").trim()}</span>
                         </button>
                       );
@@ -1166,7 +1160,7 @@ export default function PinText({
                     <button
                       type="button"
                       className="pt-eng-pill"
-                      title="配置更多翻译引擎（Google / 百度 / 有道 / DeepL / AI）"
+                      title="配置更多翻译引擎（Google / 微软 / 火山 / 百度 / 有道 / DeepL / DeepLX / AI）"
                       onClick={() => api.openSettings("translate").catch(() => {})}
                     >
                       + 翻译引擎
@@ -1265,7 +1259,10 @@ export default function PinText({
                   ) : visionText ? (
                     <div className="pt-result-card">
                       <div className="pt-card-label">
-                        <span>AI 视觉直译</span>
+                        <span className="pt-card-eng">
+                          <ProviderIcon provider="ai" size={14} />
+                          AI 视觉直译
+                        </span>
                         <button type="button" onClick={() => copy(visionText, "译文已复制")}>
                           <CopyIcon size={12} /> 复制
                         </button>
@@ -1286,7 +1283,7 @@ export default function PinText({
                           <div key={p} className="pt-result-card">
                             <div className="pt-card-label">
                               <span className="pt-card-eng">
-                                <i style={{ background: PROVIDER_DOT[p] ?? m.color }} />
+                                <ProviderIcon provider={p} size={14} />
                                 {m.name}
                               </span>
                               <button

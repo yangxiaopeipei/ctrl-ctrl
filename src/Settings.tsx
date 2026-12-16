@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { version } from "../package.json";
 import { aiModels, aiTest, AI_MODES, api, errText, formatBytes, magpieBaseUrl, PROVIDER_META, providerReady, visionReady } from "./api";
+import { ProviderIcon } from "./ProviderIcon";
 import type { AiProvider, ClipStats, Config, EverythingStatus, FontInfo, HotkeyStatus, ShellInfo, WebSearch } from "./api";
 import { normalizeThemeId, THEMES } from "./themes";
 import appIcon from "../src-tauri/icons/128x128.png";
@@ -83,7 +84,7 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "terminal", tab: "search", anchor: "sec-terminal", title: "Shell 默认终端与工作目录", group: "搜索与终端", keywords: "终端 命令行 shell bash powershell pwsh cmd wsl cwd" },
   { id: "clipboard", tab: "clipboard", anchor: "sec-clipboard", title: "剪贴板历史与过期清理", group: "剪贴板与片段", keywords: "剪贴板 历史 清理 过期 条数 存储 清空 clipboard retention" },
   { id: "snippets", tab: "clipboard", anchor: "sec-snippets", title: "文本片段自动展开与变量", group: "剪贴板与片段", keywords: "片段 短语 模板 缩写 展开 变量 date uuid snippet" },
-  { id: "translate", tab: "translate", anchor: "sec-translate", title: "聚合翻译引擎与 API 密钥", group: "翻译与 OCR", keywords: "翻译 google 百度 有道 deepl 目标语言 密钥 api translate" },
+  { id: "translate", tab: "translate", anchor: "sec-translate", title: "聚合翻译引擎与 API 密钥", group: "翻译与 OCR", keywords: "翻译 google bing 微软 火山 字节 百度 有道 deepl deeplx 目标语言 密钥 api translate" },
   { id: "ocr", tab: "translate", anchor: "sec-ocr", title: "截图 OCR 与视觉大模型 API", group: "翻译与 OCR", keywords: "ocr 识字 视觉 大模型 openai gemini qwen ollama 静默 语言 vision" },
   { id: "ai-services", tab: "ai", anchor: "sec-ai-services", title: "AI 服务商与模型", group: "AI 服务", keywords: "ai 服务商 模型 magpie openai gemini deepseek qwen ollama api key provider model" },
   { id: "ai-translate", tab: "translate", anchor: "sec-ai-translate", title: "AI 翻译设置", group: "翻译与 OCR", keywords: "ai 翻译 模式 提示词 自动 手动 隐私" },
@@ -1602,9 +1603,7 @@ export default function Settings() {
                     const idx = cfg.translate_providers.indexOf(p);
                     return (
                       <div className="provider-row" key={p}>
-                        <span className="engine-dot" style={{ background: meta.color }}>
-                          {meta.short}
-                        </span>
+                        <ProviderIcon provider={p} size={20} />
                         <span className="provider-name grow">{meta.name}</span>
                         <span className={`ready-tag${ready ? " ok" : ""}`}>{ready ? "已就绪" : "待配置"}</span>
                         {enabled && (
@@ -1761,6 +1760,55 @@ export default function Settings() {
                     type="password"
                     value={cfg.deepl_key}
                     onChange={(e) => setDebounced("deepl_key", e.target.value)}
+                    onBlur={flushPending}
+                  />
+                </Row>
+                <Row label="DeepLX 接口地址" desc="自建或第三方 DeepLX 的 /translate 地址，远程需使用 HTTPS（本地地址可用 HTTP）">
+                  <input
+                    className="wide"
+                    placeholder="http://127.0.0.1:1188/translate"
+                    value={cfg.deeplx_url ?? ""}
+                    onChange={(e) => setDebounced("deeplx_url", e.target.value)}
+                    onBlur={flushPending}
+                  />
+                </Row>
+                <Row label="DeepLX 访问令牌" desc="可选；填写后通过 Authorization: Bearer 发送">
+                  <input
+                    className="wide"
+                    type="password"
+                    placeholder="留空则不发送 Bearer 令牌"
+                    value={cfg.deeplx_token ?? ""}
+                    onChange={(e) => setDebounced("deeplx_token", e.target.value)}
+                    onBlur={flushPending}
+                  />
+                </Row>
+                <Row
+                  label="火山翻译 AccessKey ID"
+                  desc={
+                    <a
+                      href="https://console.volcengine.com/iam/keymanage/"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        api.openUrl("https://console.volcengine.com/iam/keymanage/");
+                      }}
+                    >
+                      前往火山引擎控制台获取密钥（每月 200 万字符免费）
+                    </a>
+                  }
+                >
+                  <input
+                    className="wide"
+                    value={cfg.volcengine_access_key ?? ""}
+                    onChange={(e) => setDebounced("volcengine_access_key", e.target.value)}
+                    onBlur={flushPending}
+                  />
+                </Row>
+                <Row label="火山翻译 Secret Access Key">
+                  <input
+                    className="wide"
+                    type="password"
+                    value={cfg.volcengine_secret_key ?? ""}
+                    onChange={(e) => setDebounced("volcengine_secret_key", e.target.value)}
                     onBlur={flushPending}
                   />
                 </Row>
