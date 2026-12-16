@@ -36,6 +36,8 @@ md5 = "0.7"
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
+flate2 = "1"
+crc32fast = "1"
 parking_lot = "0.12"
 tokio = { version = "1", features = ["macros", "sync"] }
 walkdir = "2"

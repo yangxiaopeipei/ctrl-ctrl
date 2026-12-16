@@ -774,6 +774,8 @@ version = "0.1.1"
 dependencies = [
  "arboard",
  "base64 0.22.1",
+ "crc32fast",
+ "flate2",
  "gif",
  "hex",
  "md5",

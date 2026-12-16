@@ -835,9 +835,16 @@ pub fn spawn_settings(app: &AppHandle) {
     std::thread::spawn(move || open_settings(&app, None));
 }
 
+pub fn spawn_settings_tab(app: &AppHandle, tab: &'static str) {
+    let app = app.clone();
+    std::thread::spawn(move || open_settings(&app, Some(tab)));
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{clamped_vertical_origin, observe_destination, paste_matches, resolved_skin, theme_is_dark, valid_settings_tab, Destination};
+    use super::{clamped_vertical_origin, observe_destination, paste_matches, resolved_skin, role_for_label, theme_is_dark, valid_settings_tab, Destination, OwnRole};
+
+    const EXT: OwnRole = OwnRole::Unknown;
 
     #[test]
     fn pinned_popup_tracks_latest_external_window() {

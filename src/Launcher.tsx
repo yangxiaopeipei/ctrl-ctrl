@@ -3,7 +3,7 @@ import type { KeyboardEvent, MutableRefObject, ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, errText } from "./api";
-import type { Config } from "./api";
+import type { Config, UpdateState } from "./api";
 import type { SnippetDraft } from "./SnippetsView";
 import { resolveTheme } from "./themes";
 import {
@@ -186,6 +186,7 @@ export default function Launcher() {
   );
   const [altHeld, setAltHeld] = useState(false);
   const [toast, setToast] = useState("");
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null);
   const [showSeq, setShowSeq] = useState(0);
   const [hidden, setHidden] = useState(false);
   const [snippetDraft, setSnippetDraft] = useState<SnippetDraft | null>(null);
@@ -217,6 +218,11 @@ export default function Launcher() {
     mode === "kill" ||
     mode === "bookmarks" ||
     mode === "catalog";
+  const hasVisibleUpdate = Boolean(
+    updateState?.phase === "available" &&
+      updateState.update &&
+      config?.skipped_update_version !== updateState.update.version,
+  );
   const compactHeight = getCompactMainHeight(config?.theme, systemDark);
   if (isCompact) keyRef.current = null;
 
@@ -351,7 +357,17 @@ export default function Launcher() {
       setPeekDropdown(false);
     });
     const unCfg = listen("config-changed", () => reloadConfig());
-    void Promise.all([unShow, unHide, unCfg]).then(() => {
+    const unUpd = listen<UpdateState>("update-state", (e) => {
+      if (active && e.payload && typeof e.payload === "object" && "phase" in e.payload) {
+        setUpdateState(e.payload);
+      }
+    });
+    api.updaterGetState()
+      .then((s) => {
+        if (active && s && typeof s === "object" && "phase" in s) setUpdateState(s);
+      })
+      .catch(() => {});
+    void Promise.all([unShow, unHide, unCfg, unUpd]).then(() => {
       if (active) reloadConfig();
     }).catch(console.error);
     const unFocus = getCurrentWindow().onFocusChanged(({ payload }) => {
@@ -421,6 +437,7 @@ export default function Launcher() {
       unShow.then((f) => f());
       unHide.then((f) => f());
       unCfg.then((f) => f());
+      unUpd.then((f) => f());
       unFocus.then((f) => f());
       window.removeEventListener("keydown", onWinKeyDown);
       window.removeEventListener("keyup", onWinKeyUp);
@@ -665,11 +682,12 @@ export default function Launcher() {
           </button>
           <button
             type="button"
-            className="icon-btn"
-            title="偏好设置 (Ctrl+,)"
-            onClick={() => api.openSettings()}
+            className={`icon-btn${hasVisibleUpdate ? " has-badge" : ""}`}
+            title={hasVisibleUpdate && updateState?.update ? `发现新版本 v${updateState.update.version}（点击查看偏好设置）` : "偏好设置 (Ctrl+,)"}
+            onClick={() => api.openSettings(hasVisibleUpdate ? "about" : undefined)}
           >
             <SettingsIcon size={15} />
+            {hasVisibleUpdate && <span className="icon-btn-dot" />}
           </button>
         </div>
       </header>
@@ -712,6 +730,15 @@ export default function Launcher() {
               {...props}
               scope={mode === "search" ? "all" : mode}
               systemDark={systemDark}
+              updateState={updateState}
+              onSkipUpdate={(ver) => {
+                api.updaterSkipVersion(ver)
+                  .then((next) => {
+                    setConfig(next);
+                    notify(`已忽略 v${ver} 更新提醒`);
+                  })
+                  .catch((e) => notify(errText(e)));
+              }}
               peekDropdown={peekDropdown && !showHomeDropdown}
               onCollapseDropdown={() => {
                 setPeekDropdown(false);

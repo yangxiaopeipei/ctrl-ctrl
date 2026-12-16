@@ -81,6 +81,8 @@ pub struct Config {
     pub vision_api_key: String,
     pub vision_api_model: String,
     pub launch_at_startup: bool,
+    pub auto_check_updates: bool,
+    pub skipped_update_version: String,
     /// Whether the main launcher shows the dropdown panel when the search input is empty.
     pub show_home_dropdown: bool,
     pub ip_auto_public: bool,
@@ -187,6 +189,8 @@ impl Default for Config {
             vision_api_key: String::new(),
             vision_api_model: String::new(),
             launch_at_startup: false,
+            auto_check_updates: true,
+            skipped_update_version: String::new(),
             show_home_dropdown: false,
             ip_auto_public: true,
             theme: "hardware".into(),

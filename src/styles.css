@@ -7129,3 +7129,110 @@ html[data-window="translate"] {
   border-color: var(--kbd-border);
   box-shadow: var(--hw-bezel);
 }
+
+/* ======================== IN-APP UPDATER ======================== */
+
+.icon-btn.has-badge {
+  position: relative;
+}
+
+.icon-btn-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--surface);
+  pointer-events: none;
+}
+
+.row-icon.tone-accent {
+  --t-fg: var(--accent);
+  --t-bg: color-mix(in srgb, var(--accent) 13%, var(--surface-3));
+}
+
+.s-nav-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.about-kind {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: var(--surface-3);
+  color: var(--fg-2);
+}
+
+.update-progress-wrap {
+  padding: 10px 16px 12px;
+}
+
+.update-progress-track {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--surface-3);
+  overflow: hidden;
+  position: relative;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 160ms ease;
+}
+
+.update-progress-fill.indeterminate {
+  width: 36%;
+  position: absolute;
+  animation: update-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes update-indeterminate {
+  0% { left: -36%; }
+  100% { left: 100%; }
+}
+
+.update-notes-box {
+  margin: 10px 16px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.update-notes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.update-notes-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.update-notes-body {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 180px;
+  overflow-y: auto;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--fg-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}

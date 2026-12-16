@@ -29,12 +29,14 @@ mod snippets;
 mod sysops;
 mod translate;
 mod tray;
+mod updater;
 mod window;
 
 use std::time::Duration;
 use tauri::{Emitter, Manager, WindowEvent};
 
 fn main() {
+    updater::wait_for_previous_instance();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             window::show(app, "search", None);
@@ -77,6 +79,8 @@ fn main() {
                 }
             }
             clipboard::start_watcher(handle.clone());
+            updater::cleanup_after_update();
+            updater::start_auto_check(handle.clone());
 
             // Index apps, files & bookmarks in the background, refresh periodically.
             std::thread::spawn(|| loop {
@@ -305,6 +309,11 @@ fn main() {
             commands::net_direct,
             commands::net_exit,
             commands::net_lookup,
+            updater::updater_get_state,
+            updater::updater_check,
+            updater::updater_download_and_install,
+            updater::updater_cancel_download,
+            updater::updater_skip_version,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Ctrl Ctrl");

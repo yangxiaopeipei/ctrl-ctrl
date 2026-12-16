@@ -203,6 +203,9 @@ async fn apply_config(app: AppHandle, old: &Config, config: &Config) -> Vec<Stri
     {
         let _ = tauri::async_runtime::spawn_blocking(clipboard::cleanup_now).await;
     }
+    if old.skipped_update_version != config.skipped_update_version {
+        crate::updater::sync_tray(&app);
+    }
     tray::update_icon(&app, window::tray_is_dark());
     let _ = app.emit("config-changed", ());
     errors

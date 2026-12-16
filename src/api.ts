@@ -259,6 +259,8 @@ export interface Config {
   vision_api_key: string;
   vision_api_model: string;
   launch_at_startup: boolean;
+  auto_check_updates: boolean;
+  skipped_update_version: string;
   show_home_dropdown: boolean;
   ip_auto_public: boolean;
   theme: ThemeId;
@@ -304,6 +306,39 @@ export interface FxRatesSnapshot {
   source: "live" | "cache" | "stale" | "fallback";
   updated_at: number;
   provider_updated_at: number | null;
+}
+
+export interface UpdateInfo {
+  version: string;
+  tag: string;
+  release_url: string;
+  published_at: string | null;
+  notes: string;
+  asset_name: string | null;
+  asset_url: string | null;
+  asset_size: number | null;
+  checksums_url: string | null;
+}
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "installing"
+  | "error";
+
+export interface UpdateState {
+  current_version: string;
+  install_kind: "nsis" | "portable";
+  phase: UpdatePhase;
+  update: UpdateInfo | null;
+  downloaded: number;
+  total: number | null;
+  last_checked_ms: number | null;
+  error: string | null;
 }
 
 export const api = {
@@ -398,6 +433,11 @@ export const api = {
   netDirect: () => invoke<IpGeo | null>("net_direct"),
   netExit: () => invoke<IpGeo | null>("net_exit"),
   netLookup: (target: string) => invoke<IpLookupResult>("net_lookup", { target }),
+  updaterGetState: () => invoke<UpdateState>("updater_get_state"),
+  updaterCheck: () => invoke<UpdateState>("updater_check"),
+  updaterDownloadAndInstall: () => invoke<void>("updater_download_and_install"),
+  updaterCancelDownload: () => invoke<UpdateState>("updater_cancel_download"),
+  updaterSkipVersion: (version: string) => invoke<Config>("updater_skip_version", { version }),
 };
 
 export interface ProviderMeta {

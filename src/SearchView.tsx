@@ -12,6 +12,7 @@ import type {
   OpenWindow,
   ProcItem,
   Snippet,
+  UpdateState,
 } from "./api";
 import { evaluateSmart } from "./calc";
 import type { CalcResult } from "./calc";
@@ -77,7 +78,8 @@ type ItemKind =
   | "proc"
   | "bookmark"
   | "snippet"
-  | "system";
+  | "system"
+  | "update";
 
 interface Item {
   key: string;
@@ -438,12 +440,16 @@ export default function SearchView({
   focusSearch,
   scope,
   systemDark = false,
+  updateState = null,
+  onSkipUpdate,
   peekDropdown = false,
   onCollapseDropdown,
   onDesiredHeight,
 }: ViewProps & {
   scope: SearchScope;
   systemDark?: boolean;
+  updateState?: UpdateState | null;
+  onSkipUpdate?: (version: string) => void;
   peekDropdown?: boolean;
   onCollapseDropdown?: () => void;
   onDesiredHeight?: (height: number, settled: boolean) => void;
@@ -1019,6 +1025,20 @@ export default function SearchView({
         run: () => api.openSettings(),
       },
       {
+        id: "check-update",
+        title: "检查更新",
+        subtitle: "从 GitHub Releases 检查 Ctrl Ctrl 新版本并一键升级",
+        detail: "打开设置「关于」页并检查最新版本，支持安装版与便携版校验升级。",
+        tone: "sky",
+        keys: ["update", "upgrade", "version", "gengxin", "shengji", "gx", "sj", "更新", "升级", "检查更新", "新版本"],
+        icon: <RefreshIcon size={17} />,
+        run: () => {
+          void api.openSettings("about").catch(fail);
+          void api.updaterCheck().catch(() => {});
+        },
+        hiddenWhenEmpty: true,
+      },
+      {
         id: "reindex",
         title: "重建全部索引",
         subtitle: "重新扫描应用、本地文件与浏览器书签",
@@ -1545,8 +1565,101 @@ export default function SearchView({
         copy: () => copyStr(b.url, "已复制书签链接"),
       }));
 
+      const buildUpdateItem = (): Item | null => {
+        const upd = updateState?.update;
+        if (!updateState || !upd) return null;
+        const skipped = Boolean(
+          config.skipped_update_version && config.skipped_update_version === upd.version,
+        );
+        const visible =
+          (updateState.phase === "available" && !skipped) ||
+          updateState.phase === "downloading" ||
+          updateState.phase === "verifying" ||
+          updateState.phase === "installing";
+        if (!visible) return null;
+
+        const summary =
+          upd.notes
+            .split(/\r?\n/)
+            .map((l) => l.replace(/^[-*#>\s]+/, "").trim())
+            .find(Boolean) ?? "";
+        const pct =
+          updateState.total && updateState.total > 0
+            ? Math.min(100, Math.round((updateState.downloaded / updateState.total) * 100))
+            : null;
+        const canAutoInstall = Boolean(upd.asset_url && upd.checksums_url);
+        const isPortable = updateState.install_kind === "portable";
+
+        const title =
+          updateState.phase === "downloading"
+            ? `正在下载 Ctrl Ctrl v${upd.version}${pct != null ? ` · ${pct}%` : ""}`
+            : updateState.phase === "verifying"
+              ? `正在校验 Ctrl Ctrl v${upd.version}…`
+              : updateState.phase === "installing"
+                ? `正在升级 Ctrl Ctrl v${upd.version}…`
+                : `更新到 Ctrl Ctrl v${upd.version}`;
+
+        const subtitle =
+          updateState.phase === "downloading"
+            ? `${formatBytes(updateState.downloaded)}${updateState.total ? ` / ${formatBytes(updateState.total)}` : ""} · 回车查看详情，Ctrl+K 可取消`
+            : updateState.phase === "verifying"
+              ? "正在核对 SHA256SUMS.txt 校验和，完成后自动应用…"
+              : updateState.phase === "installing"
+                ? isPortable
+                  ? "已替换新版程序，即将自动重启…"
+                  : "已启动 NSIS 安装向导，当前应用即将退出…"
+                : [
+                    summary ||
+                      (isPortable
+                        ? "便携版校验 SHA-256 后自动替换重启"
+                        : "安装版校验 SHA-256 后启动升级向导"),
+                    upd.asset_size ? formatBytes(upd.asset_size) : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+
+        const badge =
+          updateState.phase === "downloading"
+            ? pct != null
+              ? `${pct}%`
+              : "下载中"
+            : updateState.phase === "verifying"
+              ? "校验中"
+              : updateState.phase === "installing"
+                ? "安装中"
+                : "新版本";
+
+        return {
+          key: `update:${upd.version}`,
+          section: "版本更新",
+          kind: "update",
+          title,
+          subtitle,
+          icon: <RefreshIcon size={17} />,
+          tone: "accent",
+          badge,
+          run: () => {
+            if (updateState.phase === "available" && canAutoInstall) {
+              api.updaterDownloadAndInstall().catch(fail);
+            } else {
+              api.openSettings("about").catch(fail);
+            }
+          },
+          alt: () => api.openSettings("about").catch(fail),
+        };
+      };
+
+      const updateItem = buildUpdateItem();
+
       if (lq) {
+        const updVer = updateState?.update?.version.toLowerCase() ?? "";
+        const matchUpdate =
+          updateItem &&
+          ["update", "upgrade", "gx", "sj", "gengxin", "shengji", "更新", "升级", "新版本", updVer].some(
+            (k) => k && (k.includes(lq) || lq.includes(k)),
+          );
         out.push(
+          ...(matchUpdate && updateItem ? [updateItem] : []),
           ...exactCmds.map((c) => toCmdItem(c)),
           ...appItems,
           ...winItems,
@@ -1581,6 +1694,7 @@ export default function SearchView({
           run: () => enterMode("catalog"),
           tab: () => enterMode("catalog"),
         };
+        if (updateItem) out.push(updateItem);
         out.push(...pinnedItems, ...recentApps, catalogEntry);
       }
     }
@@ -1635,7 +1749,7 @@ export default function SearchView({
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, scope, apps, files, windows, procs, bookmarks, snippets, fxRates, fxLabel, fxDate, config, commands]);
+  }, [q, scope, apps, files, windows, procs, bookmarks, snippets, fxRates, fxLabel, fxDate, config, commands, updateState]);
 
   useEffect(() => {
     if (sel >= items.length && items.length > 0) setSel(items.length - 1);
@@ -1813,6 +1927,34 @@ export default function SearchView({
       return list;
     }
 
+    if (cur.kind === "update" && updateState?.update) {
+      const upd = updateState.update;
+      if (updateState.phase === "available") {
+        list.push({ id: "update-now", label: `立即更新到 v${upd.version}`, kbd: "↵", icon: <RefreshIcon size={14} />, run: cur.run });
+        list.push({ id: "update-detail", label: "查看更新详情", kbd: "Ctrl+↵", icon: <SettingsIcon size={14} />, run: () => api.openSettings("about").catch(fail) });
+        if (onSkipUpdate) {
+          list.push({
+            id: "update-skip",
+            label: `忽略 v${upd.version} 提醒`,
+            icon: <XIcon size={14} />,
+            run: () => onSkipUpdate(upd.version),
+          });
+        }
+      } else if (updateState.phase === "downloading") {
+        list.push({ id: "update-detail", label: "查看下载进度", kbd: "↵", icon: <SettingsIcon size={14} />, run: () => api.openSettings("about").catch(fail) });
+        list.push({
+          id: "update-cancel",
+          label: "取消下载",
+          danger: true,
+          icon: <XIcon size={14} />,
+          run: () => api.updaterCancelDownload().catch(fail),
+        });
+      } else {
+        list.push({ id: "update-detail", label: "查看更新详情", kbd: "↵", icon: <SettingsIcon size={14} />, run: () => api.openSettings("about").catch(fail) });
+      }
+      return list;
+    }
+
     if (cur.kind === "window" && cur.win) {
       const w = cur.win;
       list.push({ id: "focus", label: "切换到该窗口", kbd: "↵", icon: <WindowIcon size={14} />, run: cur.run });
@@ -1849,7 +1991,7 @@ export default function SearchView({
     }
     return list;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cur, config]);
+  }, [cur, config, updateState]);
 
   const filteredActions = useMemo(() => {
     const f = actFilter.trim().toLowerCase();
@@ -2005,7 +2147,11 @@ export default function SearchView({
     // the core buttons (更多操作 / 主操作 ↵ / Esc) stay fixed in place when switching
     // between desktop apps, store apps, commands, and web results.
     if (cur.alt) {
-      actions.push({ keycap: "Ctrl+↵", label: "打开所在文件夹", onClick: cur.alt });
+      actions.push({
+        keycap: "Ctrl+↵",
+        label: cur.kind === "update" ? "查看详情" : "打开所在文件夹",
+        onClick: cur.alt,
+      });
     }
     actions.push({
       keycap: "Ctrl+K",
@@ -2014,7 +2160,11 @@ export default function SearchView({
     });
     actions.push({
       keycap: "↵",
-      label: cur.kind === "app"
+      label: cur.kind === "update"
+          ? updateState?.phase === "available"
+            ? "立即更新"
+            : "查看详情"
+          : cur.kind === "app"
           ? "启动"
           : cur.kind === "window"
             ? "切换窗口"
@@ -2175,7 +2325,13 @@ export default function SearchView({
                     setTimeout(() => actInputRef.current?.focus(), 15);
                   }}
                 >
-                  <div className={`row-icon${isNativeImg ? " native" : ` sq${it.tone === "rose" ? " tone-rose" : ""}`}`}>
+                  <div
+                    className={`row-icon${
+                      isNativeImg
+                        ? " native"
+                        : ` sq${it.tone === "rose" ? " tone-rose" : it.tone === "accent" ? " tone-accent" : ""}`
+                    }`}
+                  >
                     {it.icon}
                   </div>
                   <div className="row-text">

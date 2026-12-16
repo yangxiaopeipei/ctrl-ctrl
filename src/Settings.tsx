@@ -3,9 +3,9 @@ import type { KeyboardEvent, ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { version } from "../package.json";
-import { aiModels, aiTest, AI_MODES, api, errText, formatBytes, magpieBaseUrl, PROVIDER_META, providerReady, visionReady } from "./api";
+import { aiModels, aiTest, AI_MODES, api, errText, formatBytes, formatDate, magpieBaseUrl, PROVIDER_META, providerReady, visionReady } from "./api";
 import { ProviderIcon } from "./ProviderIcon";
-import type { AiProvider, ClipStats, Config, EverythingStatus, FontInfo, HotkeyStatus, ShellInfo, WebSearch } from "./api";
+import type { AiProvider, ClipStats, Config, EverythingStatus, FontInfo, HotkeyStatus, ShellInfo, UpdateState, WebSearch } from "./api";
 import { normalizeThemeId, THEMES } from "./themes";
 import appIcon from "../src-tauri/icons/128x128.png";
 import { ToolbarSettings } from "./screenshot/ToolbarSettings";
@@ -91,7 +91,8 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "capture-toolbar", tab: "capture", anchor: "sec-capture-toolbar", title: "截图工具栏布局", group: "截图与录屏", keywords: "截图 标注 分组 固定 预设 排序 toolbar" },
   { id: "screenshot", tab: "capture", anchor: "sec-screenshot", title: "区域截图保存目录与格式", group: "截图与录屏", keywords: "截图 保存 目录 png jpg jpeg 质量 screenshot" },
   { id: "gif", tab: "capture", anchor: "sec-gif", title: "GIF 录屏光标与倒计时", group: "截图与录屏", keywords: "gif 录屏 动图 光标 倒计时 3秒" },
-  { id: "about", tab: "about", anchor: "sec-about", title: "关于与开源项目信息", group: "关于", keywords: "关于 版本 本地 存储 about github 开源 协议 gpl 反馈 issues releases 更新" },
+  { id: "updates", tab: "about", anchor: "sec-updates", title: "版本更新与自动检查", group: "关于", keywords: "更新 升级 新版本 自动检查 检查更新 update upgrade release sha256 便携 安装" },
+  { id: "about", tab: "about", anchor: "sec-about", title: "关于与开源项目信息", group: "关于", keywords: "关于 版本 本地 存储 about github 开源 协议 gpl 反馈 issues releases" },
 ];
 
 const AI_PRESETS: { name: string; base_url: string; model: string }[] = [
@@ -340,6 +341,7 @@ export default function Settings() {
   const [aiPreset, setAiPreset] = useState("0");
   const [aiModelLists, setAiModelLists] = useState<Record<string, string[]>>({});
   const [aiBusy, setAiBusy] = useState<Record<string, string>>({});
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null);
 
   const mainRef = useRef<HTMLElement>(null);
   const cfgRef = useRef<Config | null>(null);
@@ -474,6 +476,11 @@ export default function Settings() {
     api.listSystemFonts().then(setFonts).catch(() => {});
     api.getHotkeyStatus().then(setHotkeyStatuses).catch((e) => showNotice("err", errText(e), 5500));
     api.getHotkeyDefaults().then(setHotkeyDefaults).catch((e) => showNotice("err", errText(e), 5500));
+    api.updaterGetState()
+      .then((s) => {
+        if (s && typeof s === "object" && "phase" in s) setUpdateState(s);
+      })
+      .catch(() => {});
 
     const unCfg = listen("config-changed", () => {
       void api.getHotkeyStatus().then(setHotkeyStatuses).catch(() => {});
@@ -496,6 +503,12 @@ export default function Settings() {
       if (route) navigateTo(route.tab, route.anchor);
     });
 
+    const unUpd = listen<UpdateState>("update-state", (e) => {
+      if (e.payload && typeof e.payload === "object" && "phase" in e.payload) {
+        setUpdateState(e.payload);
+      }
+    });
+
     const onBeforeUnload = () => {
       if (pendingPatchRef.current) {
         void persistConfig(pendingPatchRef.current);
@@ -507,6 +520,7 @@ export default function Settings() {
       window.removeEventListener("beforeunload", onBeforeUnload);
       unCfg.then((f) => f());
       unTab.then((f) => f());
+      unUpd.then((f) => f());
       clearTimeout(noticeTimer.current);
       clearTimeout(debounceTimer.current);
       clearTimeout(clearTimer.current);
@@ -806,6 +820,11 @@ export default function Settings() {
             >
               {ABOUT_TAB.icon}
               <span>{ABOUT_TAB.name}</span>
+              {updateState?.phase === "available" &&
+                updateState.update &&
+                cfg.skipped_update_version !== updateState.update.version && (
+                  <span className="s-nav-dot" title={`发现新版本 v${updateState.update.version}`} />
+                )}
             </button>
           </div>
         </div>
@@ -2071,9 +2090,45 @@ export default function Settings() {
             </section>
           )}
 
-          {tab === "about" && (
+          {tab === "about" && (() => {
+            const upd = updateState?.update ?? null;
+            const phase = updateState?.phase ?? "idle";
+            const isPortable = updateState?.install_kind === "portable";
+            const isSkipped = Boolean(upd && cfg.skipped_update_version && cfg.skipped_update_version === upd.version);
+            const canAutoInstall = Boolean(upd?.asset_url && upd?.checksums_url);
+            const pct =
+              updateState?.total && updateState.total > 0
+                ? Math.min(100, Math.round((updateState.downloaded / updateState.total) * 100))
+                : null;
+            const runCheck = () => {
+              api.updaterCheck()
+                .then((s) => {
+                  setUpdateState(s);
+                  if (s.phase === "up_to_date") showNotice("ok", "当前已是最新版本", 2200);
+                  else if (s.phase === "available" && s.update) {
+                    showNotice("ok", `发现新版本 v${s.update.version}`, 2800);
+                  }
+                })
+                .catch((e) => showNotice("err", errText(e), 5000));
+            };
+            const runInstall = () => {
+              api.updaterDownloadAndInstall().catch((e) => showNotice("err", errText(e), 5500));
+            };
+            const toggleSkip = () => {
+              if (!upd) return;
+              const nextVer = isSkipped ? "" : upd.version;
+              api.updaterSkipVersion(nextVer)
+                .then((latest) => {
+                  cfgRef.current = latest;
+                  setCfg(latest);
+                  showNotice("ok", nextVer ? `已忽略 v${upd.version} 提醒` : "已恢复该版本提醒", 2200);
+                })
+                .catch((e) => showNotice("err", errText(e), 4500));
+            };
+
+            return (
             <section className="s-section">
-              <SectionHead id="sec-about" title="关于" desc="版本信息与本地运行说明" />
+              <SectionHead id="sec-about" title="关于" desc="版本信息、更新升级与本地运行说明" />
               <div className="s-card about-card">
                 <div className="about-brand">
                   <img className="about-logo" src={appIcon} alt="Ctrl Ctrl" draggable={false} />
@@ -2081,6 +2136,9 @@ export default function Settings() {
                     <div className="about-title-row">
                       <span className="about-name">Ctrl Ctrl</span>
                       <span className="about-ver">v{version}</span>
+                      {updateState && (
+                        <span className="about-kind">{isPortable ? "便携版" : "安装版"}</span>
+                      )}
                     </div>
                     <div className="about-desc">Windows 轻量级全能效率启动器 · 本地优先存储，双击 Ctrl 即开即用</div>
                   </div>
@@ -2101,6 +2159,145 @@ export default function Settings() {
                     打开数据目录
                   </button>
                 </div>
+              </div>
+
+              <h3 id="sec-updates">版本更新</h3>
+              <div className="s-card">
+                <Row
+                  label={
+                    phase === "available" && upd
+                      ? `发现新版本 v${upd.version}`
+                      : phase === "downloading"
+                        ? `正在下载 v${upd?.version ?? ""}`
+                        : phase === "verifying"
+                          ? "正在校验安装包"
+                          : phase === "installing"
+                            ? "正在应用更新"
+                            : "检查更新"
+                  }
+                  desc={
+                    phase === "checking"
+                      ? "正在连接 GitHub Releases 检查最新版本…"
+                      : phase === "up_to_date"
+                        ? `当前 v${version} 已是最新版本${updateState?.last_checked_ms ? ` · 上次检查 ${formatDate(updateState.last_checked_ms)}` : ""}`
+                        : phase === "available" && upd
+                          ? (
+                            <span>
+                              {isPortable
+                                ? "便携版将下载压缩包、校验 SHA-256 后原地替换并自动重启"
+                                : "安装版将下载安装程序、校验 SHA-256 后启动升级向导"}
+                              {upd.asset_size ? ` · ${formatBytes(upd.asset_size)}` : ""}
+                              {isSkipped && <span className="ready-tag warn" style={{ marginLeft: 8 }}>已忽略提醒</span>}
+                            </span>
+                          )
+                          : phase === "downloading"
+                            ? `${formatBytes(updateState?.downloaded ?? 0)}${updateState?.total ? ` / ${formatBytes(updateState.total)}` : ""}${pct != null ? ` (${pct}%)` : ""}`
+                            : phase === "verifying"
+                              ? "正在核对 SHA256SUMS.txt 校验值，确保安装包完整可信…"
+                              : phase === "installing"
+                                ? isPortable
+                                  ? "已替换新版程序，正在重启 Ctrl Ctrl…"
+                                  : "已启动 NSIS 安装程序，当前应用即将退出…"
+                                : phase === "error"
+                                  ? <span className="about-tip err">{updateState?.error || "检查或更新失败"}</span>
+                                  : `从 GitHub Releases 检查新版本并校验 SHA-256，复用当前代理设置${updateState?.last_checked_ms ? ` · 上次检查 ${formatDate(updateState.last_checked_ms)}` : ""}`
+                  }
+                >
+                  {phase === "checking" && (
+                    <button type="button" className="btn" disabled>检查中…</button>
+                  )}
+                  {(phase === "idle" || phase === "up_to_date" || phase === "error") && (
+                    <>
+                      <button type="button" className="btn primary" onClick={runCheck}>
+                        {phase === "error" ? "重试检查" : "检查更新"}
+                      </button>
+                      {phase === "error" && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => api.openUrl(upd?.release_url || RELEASES_URL).catch(() => {})}
+                        >
+                          手动下载
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {phase === "available" && upd && (
+                    <>
+                      {canAutoInstall ? (
+                        <button type="button" className="btn primary" onClick={runInstall}>
+                          立即升级
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn primary"
+                          onClick={() => api.openUrl(upd.release_url || RELEASES_URL).catch((e) => showNotice("err", errText(e), 4500))}
+                        >
+                          前往下载
+                        </button>
+                      )}
+                      <button type="button" className="btn" onClick={toggleSkip}>
+                        {isSkipped ? "恢复提醒" : "忽略此版本"}
+                      </button>
+                      <button type="button" className="btn" onClick={runCheck}>
+                        重新检查
+                      </button>
+                    </>
+                  )}
+                  {phase === "downloading" && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => api.updaterCancelDownload().then(setUpdateState).catch(() => {})}
+                    >
+                      取消下载
+                    </button>
+                  )}
+                  {(phase === "verifying" || phase === "installing") && (
+                    <button type="button" className="btn" disabled>处理中…</button>
+                  )}
+                </Row>
+
+                {(phase === "downloading" || phase === "verifying" || phase === "installing") && (
+                  <div className="update-progress-wrap">
+                    <div className="update-progress-track">
+                      <div
+                        className={`update-progress-fill${pct == null || phase !== "downloading" ? " indeterminate" : ""}`}
+                        style={phase === "downloading" && pct != null ? { width: `${pct}%` } : undefined}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {upd && (
+                  <div className="update-notes-box">
+                    <div className="update-notes-head">
+                      <span className="update-notes-title">
+                        v{upd.version} 更新内容
+                        {upd.published_at ? ` · ${upd.published_at.slice(0, 10)}` : ""}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        onClick={() => api.openUrl(upd.release_url || RELEASES_URL).catch((e) => showNotice("err", errText(e), 4500))}
+                      >
+                        在 GitHub 查看
+                      </button>
+                    </div>
+                    <pre className="update-notes-body">{upd.notes || "暂无更新说明，可前往 GitHub Release 页面查看详情。"}</pre>
+                  </div>
+                )}
+
+                <Row
+                  label="启动时自动检查更新"
+                  desc="启动后在后台静默检查 GitHub Releases，发现新版本时置顶显示在启动器首行；关闭后仅手动点击时联网"
+                >
+                  <Switch
+                    checked={cfg.auto_check_updates ?? true}
+                    onChange={(v) => setNow("auto_check_updates", v)}
+                  />
+                </Row>
               </div>
 
               <div className="s-card">
@@ -2130,7 +2327,8 @@ export default function Settings() {
                 </Row>
               </div>
             </section>
-          )}
+            );
+          })()}
         </main>
       </div>
     </div>

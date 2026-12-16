@@ -1,10 +1,19 @@
 use crate::window;
+use parking_lot::Mutex;
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle,
+    AppHandle, Wry,
 };
+
+static UPDATE_MENU_ITEM: Mutex<Option<MenuItem<Wry>>> = Mutex::new(None);
+
+pub fn set_update_label(text: &str) {
+    if let Some(item) = UPDATE_MENU_ITEM.lock().as_ref() {
+        let _ = item.set_text(text);
+    }
+}
 
 fn tray_icon_size() -> u32 {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
@@ -244,6 +253,8 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let clip = MenuItem::with_id(app, "clipboard", "剪贴板历史", true, None::<&str>)?;
     let tr = MenuItem::with_id(app, "translate", "翻译", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
+    let check_update = MenuItem::with_id(app, "check-update", "检查更新", true, None::<&str>)?;
+    *UPDATE_MENU_ITEM.lock() = Some(check_update.clone());
     let settings = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let capture = MenuItem::with_id(app, "capture", "截图", true, None::<&str>)?;
@@ -260,7 +271,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let capture_sep = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[
         &show, &clip, &tr, &capture_sep, &capture, &ocr, &image_tr, &scroll, &gif, &color_pick,
-        &pin, &restore, &hide_pins, &show_pins, &unpass, &sep, &settings, &quit,
+        &pin, &restore, &hide_pins, &show_pins, &unpass, &sep, &check_update, &settings, &quit,
     ])?;
 
     let img = build_icon(window::system_taskbar_is_dark());
@@ -293,6 +304,18 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             "pin-unpass" => {
                 if let Err(error) = crate::pin::disable_all_click_through(app) {
                     std::thread::spawn(move || show_capture_error(&error));
+                }
+            }
+            "check-update" => {
+                window::spawn_settings_tab(app, "about");
+                let phase = crate::updater::get_state().phase;
+                if matches!(
+                    phase,
+                    crate::updater::UpdatePhase::Idle
+                        | crate::updater::UpdatePhase::UpToDate
+                        | crate::updater::UpdatePhase::Error
+                ) {
+                    crate::updater::spawn_manual_check(app.clone());
                 }
             }
             "settings" => window::spawn_settings(app),
