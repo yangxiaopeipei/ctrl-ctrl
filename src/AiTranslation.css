@@ -1,38 +1,124 @@
-.ai-translation-controls {
+.ai-head-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.ai-mode-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.ai-mode-select {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 22px;
+  padding: 0 18px 0 7px;
+  border-radius: var(--radius-sm, 5px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-2);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  outline: none;
+  transition:
+    background var(--motion-fast, 120ms) ease,
+    border-color var(--motion-fast, 120ms) ease,
+    color var(--motion-fast, 120ms) ease;
+}
+
+.ai-mode-select:hover {
+  background: var(--elev-card);
+  border-color: var(--border-strong);
+  color: var(--fg);
+}
+
+.ai-mode-select:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  color: var(--fg);
+}
+
+.ai-mode-select option {
+  background: var(--surface);
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.ai-mode-chev {
+  position: absolute;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-3);
+  pointer-events: none;
+}
+
+.ai-stop-btn {
+  opacity: 1 !important;
+  color: var(--danger, #dc2626) !important;
+}
+.ai-stop-btn:hover:not(:disabled) {
+  background: var(--danger-soft, rgba(220, 38, 38, 0.1));
+  border-color: transparent;
+}
+
+.ai-translation-foot {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 7px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--fg-3);
+}
+
+.ai-foot-status {
+  display: inline-flex;
+  align-items: center;
   gap: 8px;
-  margin: 6px 0;
-  font-size: var(--text-caption, 12px);
+  min-width: 0;
+}
+
+.ai-streaming-tag {
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.ai-partial-tag {
   color: var(--fg-2);
 }
-.ai-translation-controls label { display: inline-flex; align-items: center; gap: 4px; }
-.ai-translation-partial, .ai-translation-meta {
-  flex-basis: 100%;
-  overflow-wrap: anywhere;
-}
-.ai-translation-partial { color: var(--fg); }
-.ai-translation-meta { color: var(--fg-2); }
-.ai-translation-controls select, .ai-translation-controls button {
+
+.ai-inline-retry {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent);
   font: inherit;
-  color: var(--fg);
-  background: var(--elev-pill-bg);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-control, 6px);
-  padding: 3px 5px;
-  transition: background var(--motion-fast, 120ms) ease, border-color var(--motion-fast, 120ms) ease, color var(--motion-fast, 120ms) ease;
+  font-weight: 500;
+  cursor: pointer;
 }
-.ai-translation-controls :is(button, select) { cursor: pointer; }
-.ai-translation-controls :is(button, select):hover:not(:disabled) {
-  background: var(--surface-3);
-  border-color: var(--elev-card-border-active, var(--border-strong));
+.ai-inline-retry:hover {
+  text-decoration: underline;
 }
-.ai-translation-controls :is(button, select):focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-.ai-translation-controls :is(button, select):disabled {
-  opacity: 0.42;
+
+.ai-meta-summary {
+  margin-left: auto;
+  color: var(--fg-3);
+  white-space: nowrap;
   cursor: default;
+  opacity: 0.85;
+  transition: opacity var(--motion-fast, 120ms) ease, color var(--motion-fast, 120ms) ease;
+}
+.ai-meta-summary:hover {
+  opacity: 1;
+  color: var(--fg-2);
 }

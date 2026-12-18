@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { listen } from "@tauri-apps/api/event";
 import { api, errText, PROVIDER_META, providerReady } from "./api";
 import type { Clip, Config, TranslateResult } from "./api";
-import { AiTranslationControls, useAiTranslation } from "./AiTranslation";
+import { AiTranslationFooterMeta, AiTranslationHeaderControls, useAiTranslation } from "./AiTranslation";
 import { ProviderIcon } from "./ProviderIcon";
 import {
   ArrowRightIcon,
@@ -20,7 +20,7 @@ import {
   XIcon,
 } from "./ui";
 
-const POPUP_W = 440;
+const POPUP_W = 496;
 
 const LANGS: [string, string][] = [
   ["auto", "自动（中英互译）"],
@@ -100,6 +100,8 @@ export default function TranslatePopup() {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [altHeld, setAltHeld] = useState(false);
   const [manualRun, setManualRun] = useState(0);
+  const [sourceExpanded, setSourceExpanded] = useState(true);
+  const [sourceCollapsible, setSourceCollapsible] = useState(false);
 
   const measureRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -141,6 +143,7 @@ export default function TranslatePopup() {
       setActiveProvIdx(0);
       setDictOpen({});
       setPickerOpen(false);
+      setSourceExpanded(true);
       setShowSeq((s) => s + 1);
       setTimeout(() => {
         if (!incoming) {
@@ -256,21 +259,24 @@ export default function TranslatePopup() {
     };
   }, [text, to, providers, ai.trigger, manualRun]);
 
-  // Auto-size input from 1 compact line up to 108px.
+  // Default expanded (up to 180px); offer a manual collapse toggle to 2 lines (42px) for 3+ line sources.
   useLayoutEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
     ta.style.height = "auto";
-    ta.style.height = `${Math.max(26, Math.min(108, ta.scrollHeight))}px`;
-  }, [rawText, showSeq]);
+    const sh = ta.scrollHeight;
+    setSourceCollapsible(Boolean(text) && sh > 46);
+    const maxH = sourceExpanded ? 180 : 42;
+    ta.style.height = `${Math.max(22, Math.min(maxH, sh))}px`;
+  }, [rawText, text, showSeq, sourceExpanded]);
 
   // Auto-fit window height tightly to content (keeps top edge pinned in Rust).
   const syncWindowSize = useCallback(() => {
     const el = measureRef.current;
     if (!el) return;
     const rawH = Math.ceil(el.getBoundingClientRect().height);
-    const minH = pickerOpen ? 368 : 162;
-    const h = Math.max(minH, Math.min(560, rawH));
+    const minH = pickerOpen ? 412 : 168;
+    const h = Math.max(minH, Math.min(600, rawH));
     if (Math.abs(h - lastSize.current.h) >= 2 || POPUP_W !== lastSize.current.w) {
       lastSize.current = { w: POPUP_W, h };
       api.resizePopup(POPUP_W, h).catch(() => {});
@@ -290,7 +296,7 @@ export default function TranslatePopup() {
       cancelAnimationFrame(raf);
       obs.disconnect();
     };
-  }, [syncWindowSize, text, results, dictOpen, pickerOpen, showSeq]);
+  }, [syncWindowSize, text, results, ai.text, ai.loading, ai.error, ai.meta, ai.trigger, dictOpen, pickerOpen, sourceExpanded, showSeq]);
 
   const safeIdx = activeProvIdx < providers.length ? activeProvIdx : 0;
   const activeProv = providers[safeIdx];
@@ -466,6 +472,18 @@ export default function TranslatePopup() {
       ? PROVIDER_META[activeProv] ?? { name: activeProv, short: activeProv[0].toUpperCase(), color: "#6366f1" }
       : null;
 
+  const hasAnyResultState = providers.some((p) =>
+    p === "ai" ? ai.loading || Boolean(ai.text) || Boolean(ai.error) : Boolean(results[p]),
+  );
+  const manualWaiting = ai.trigger === "manual" && !hasAnyResultState;
+
+  const runAllManual = useCallback(() => {
+    instantRef.current = true;
+    manualRequestRef.current = { text, to };
+    setManualRun((n) => n + 1);
+    if (providers.includes("ai")) ai.run();
+  }, [text, to, providers, ai]);
+
   return (
     <div className={`trp-viewport${altHeld ? " alt-held" : ""}`}>
       <div className="trp-measure" ref={measureRef}>
@@ -513,6 +531,7 @@ export default function TranslatePopup() {
               ) : (
                 <span>{providers.length > 0 ? `引擎 ${providers.length}/${allProviders.length}` : "配置引擎"}</span>
               )}
+              {ai.trigger === "manual" && <span className="trp-manual-pill">手动</span>}
               <ChevronDownIcon size={11} />
             </button>
 
@@ -552,6 +571,25 @@ export default function TranslatePopup() {
                       </button>
                     );
                   })}
+                </div>
+                <div className="trp-picker-trigger" title="仅影响当前窗口的所有翻译引擎">
+                  <span className="trp-picker-trigger-label">触发方式</span>
+                  <div className="trp-seg" role="group" aria-label="翻译触发方式（当前窗口）">
+                    <button
+                      type="button"
+                      className={ai.trigger === "auto" ? "active" : undefined}
+                      onClick={() => ai.setTrigger("auto")}
+                    >
+                      自动
+                    </button>
+                    <button
+                      type="button"
+                      className={ai.trigger === "manual" ? "active" : undefined}
+                      onClick={() => ai.setTrigger("manual")}
+                    >
+                      手动
+                    </button>
+                  </div>
                 </div>
                 <button
                   type="button"
@@ -597,7 +635,7 @@ export default function TranslatePopup() {
           </div>
         </header>
 
-        <div className="trp-input-card">
+        <div className={`trp-input-card${sourceExpanded ? " expanded" : " collapsed"}`}>
           <textarea
             ref={textareaRef}
             rows={1}
@@ -626,7 +664,7 @@ export default function TranslatePopup() {
               >
                 <ClipboardIcon size={12} />
                 <span>
-                  贴入剪贴板：{recentClip.content.trim().replace(/\s+/g, " ").slice(0, 28)}
+                  贴入剪贴板：{recentClip.content.trim().replace(/\s+/g, " ").slice(0, 32)}
                 </span>
               </button>
             ) : (
@@ -636,6 +674,16 @@ export default function TranslatePopup() {
             )}
             {rawText && (
               <div className="trp-input-btns">
+                {(sourceCollapsible || !sourceExpanded) && (
+                  <button
+                    type="button"
+                    className="trp-clear-txt"
+                    title={sourceExpanded ? "收起原文为 2 行" : "展开完整原文"}
+                    onClick={() => setSourceExpanded((v) => !v)}
+                  >
+                    {sourceExpanded ? "收起" : "展开"}
+                  </button>
+                )}
                 {text && (
                   <button
                     type="button"
@@ -652,6 +700,7 @@ export default function TranslatePopup() {
                   className="trp-clear-txt"
                   onClick={() => {
                     setRawText("");
+                    setSourceExpanded(true);
                     textareaRef.current?.focus();
                   }}
                 >
@@ -663,20 +712,6 @@ export default function TranslatePopup() {
           </div>
         </div>
 
-        {text && providers.length > 0 && (
-          <div className="ai-translation-controls">
-            <label title="仅影响当前窗口的所有翻译引擎">触发 <select aria-label="翻译触发方式（当前窗口）" value={ai.trigger} onChange={(e) => ai.setTrigger(e.target.value as "auto" | "manual")}>
-              <option value="auto">自动</option><option value="manual">手动</option>
-            </select></label>
-            {ai.trigger === "manual" && <button type="button" onClick={() => {
-              instantRef.current = true;
-              manualRequestRef.current = { text, to };
-              setManualRun((n) => n + 1);
-              if (providers.includes("ai")) ai.run();
-            }}>翻译全部</button>}
-          </div>
-        )}
-
         {providers.length === 0 ? (
           <div className="trp-card trp-empty-inline" role="status">
             <span>暂无可用翻译引擎，请先配置</span>
@@ -684,9 +719,18 @@ export default function TranslatePopup() {
               打开翻译设置
             </button>
           </div>
+        ) : text && manualWaiting ? (
+          <div className="trp-card trp-manual-card">
+            <span className="trp-manual-hint">
+              手动触发模式 · {providers.length === 1 ? (singleMeta?.name ?? "引擎") : `${providers.length} 个引擎`}已就绪
+            </span>
+            <button type="button" className="trp-manual-run-btn" onClick={runAllManual}>
+              翻译全部
+            </button>
+          </div>
         ) : (
           text && (
-            <div className="trp-card trp-list-card">
+            <div className={`trp-card trp-list-card${providers.length === 1 ? " single" : ""}`}>
               {providers.map((p, idx) => {
                 const m = PROVIDER_META[p] ?? { name: p, short: p[0].toUpperCase(), color: "#6366f1" };
                 const st = p === "ai" ? { loading: ai.loading, error: ai.error } : results[p];
@@ -705,38 +749,48 @@ export default function TranslatePopup() {
                         <ProviderIcon provider={p} size={14} />
                         <span className="trp-row-name">{m.name.replace(/翻译$/, "").trim()}</span>
                         {p === "ai" && service && (
-                          <span className="trp-phonetic-inline" title={`${service.name} · ${service.model}`}>{service.name} · {service.model}</span>
+                          <span className="trp-model-tag" title={`${service.name} · ${service.model}`}>
+                            {service.model}
+                          </span>
                         )}
                         {r?.phonetic && <span className="trp-phonetic-inline">/{r.phonetic}/</span>}
                       </div>
                       <div className="trp-card-tools" onClick={(e) => e.stopPropagation()}>
+                        {p === "ai" && <AiTranslationHeaderControls ai={ai} />}
                         {idx < 9 && providers.length > 1 && (
                           <kbd className="trp-alt-kbd row-kbd">Alt+{idx + 1}</kbd>
                         )}
-                        <button
-                          type="button"
-                          className="trp-mini-act"
-                          disabled={!r?.text}
-                          title={`复制此译文${idx < 9 ? ` (Alt+${idx + 1})` : ""}`}
-                          onClick={() => copy(r?.text)}
-                        >
-                          <CopyIcon size={12.5} />
-                        </button>
-                        <button
-                          type="button"
-                          className="trp-mini-act"
-                          disabled={!r?.text}
-                          title="替换回原应用"
-                          onClick={() => paste(r?.text)}
-                        >
-                          <ExternalOpenIcon size={12.5} />
-                        </button>
+                        {providers.length > 1 && (
+                          <>
+                            <button
+                              type="button"
+                              className="trp-mini-act trp-row-act"
+                              disabled={!r?.text}
+                              title={`复制此译文${idx < 9 ? ` (Alt+${idx + 1})` : ""}`}
+                              onClick={() => copy(r?.text)}
+                            >
+                              <CopyIcon size={12.5} />
+                            </button>
+                            <button
+                              type="button"
+                              className="trp-mini-act trp-row-act"
+                              disabled={!r?.text}
+                              title="替换回原应用"
+                              onClick={() => paste(r?.text)}
+                            >
+                              <ExternalOpenIcon size={12.5} />
+                            </button>
+                          </>
+                        )}
                       </div>
                     </div>
 
                     <div className="trp-row-body">
-                      {p === "ai" && <AiTranslationControls ai={ai} />}
-                      {(!st && ai.trigger === "manual" && p !== "ai") && <span>点击“翻译全部”开始</span>}
+                      {!st && ai.trigger === "manual" && p !== "ai" && (
+                        <button type="button" className="tr-retry-btn" onClick={() => runProvider(p, text, to)}>
+                          开始翻译
+                        </button>
+                      )}
                       {((!st && ai.trigger !== "manual") || (st?.loading && !r?.text)) && (
                         <div className="tr-skeleton compact">
                           <div className="skel-line w60" />
@@ -745,43 +799,53 @@ export default function TranslatePopup() {
                       {st?.error && (
                         <div className="tr-err-row" onClick={(e) => e.stopPropagation()}>
                           <span className="tr-error">{st.error}</span>
-                          {p !== "ai" && (
-                            <button type="button" className="tr-retry-btn" onClick={() => runProvider(p, text, to)}>
-                              <RefreshIcon size={12} /> 重试
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="tr-retry-btn"
+                            onClick={() => (p === "ai" ? ai.run() : runProvider(p, text, to))}
+                          >
+                            <RefreshIcon size={12} /> 重试
+                          </button>
                         </div>
                       )}
-                      {r && (
-                        <>
-                          <div className="trp-result-text">{r.text.trim()}</div>
-                          {dictSlice.length > 0 && (
-                            <div className="trp-dict">
-                              {dictSlice.map((d, di) => {
-                                const [pos, meaning] = splitDictLine(d);
-                                return (
-                                  <div key={`${di}-${d}`} className="trp-dict-row">
-                                    {pos && <span className="trp-pos">{pos}</span>}
-                                    <span>{meaning}</span>
-                                  </div>
-                                );
-                              })}
-                              {r.dict.length > 3 && (
-                                <button
-                                  type="button"
-                                  className="trp-dict-more"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setDictOpen((prev) => ({ ...prev, [p]: !prev[p] }));
-                                  }}
-                                >
-                                  {showAllDict ? "收起释义" : `展开全部 ${r.dict.length} 项释义`}
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </>
-                      )}
+                      {r && (() => {
+                        const trimmed = r.text.trim();
+                        const isShort =
+                          trimmed.length <= 18 &&
+                          !trimmed.includes("\n") &&
+                          !/[。！？.!?]/.test(trimmed.slice(0, -1));
+                        return (
+                          <>
+                            <div className={`trp-result-text${isShort ? " short" : ""}`}>{trimmed}</div>
+                            {dictSlice.length > 0 && (
+                              <div className="trp-dict">
+                                {dictSlice.map((d, di) => {
+                                  const [pos, meaning] = splitDictLine(d);
+                                  return (
+                                    <div key={`${di}-${d}`} className="trp-dict-row">
+                                      {pos && <span className="trp-pos">{pos}</span>}
+                                      <span>{meaning}</span>
+                                    </div>
+                                  );
+                                })}
+                                {r.dict.length > 3 && (
+                                  <button
+                                    type="button"
+                                    className="trp-dict-more"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setDictOpen((prev) => ({ ...prev, [p]: !prev[p] }));
+                                    }}
+                                  >
+                                    {showAllDict ? "收起释义" : `展开全部 ${r.dict.length} 项释义`}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()}
+                      {p === "ai" && <AiTranslationFooterMeta ai={ai} />}
                     </div>
                   </div>
                 );
@@ -816,8 +880,7 @@ export default function TranslatePopup() {
               onClick={() => paste(fallbackResult)}
             >
               <ExternalOpenIcon size={13} />
-              <span>替换</span>
-              <kbd>Ctrl+↵</kbd>
+              <span>替换原文</span>
             </button>
             <button
               type="button"
@@ -828,7 +891,7 @@ export default function TranslatePopup() {
             >
               <CopyIcon size={13} />
               <span>{fallbackProvider && fallbackProvider !== activeProv ? `复制 ${PROVIDER_META[fallbackProvider]?.name ?? fallbackProvider} 译文` : "复制译文"}</span>
-              <kbd>↵</kbd>
+              <kbd>Enter</kbd>
             </button>
           </div>
         </div>

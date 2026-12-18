@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { AI_MODES, errText } from "./api";
 import type { Config } from "./api";
+import { ChevronDownIcon, RefreshIcon, StopIcon } from "./ui";
 import "./AiTranslation.css";
 
 type TranslationMeta = {
@@ -108,18 +109,102 @@ export function useAiTranslation(config: Config | null, source: string, target: 
   return { mode, setMode, trigger, setTrigger, text: state.key === key ? state.text : "", complete: state.key === key && state.complete, loading: state.key === key && state.loading, error: state.key === key ? state.error : "", meta: state.key === key ? state.meta : null, run, cancel };
 }
 
-export function AiTranslationControls({ ai }: { ai: ReturnType<typeof useAiTranslation> }) {
-  const meta = ai.meta;
-  const tokens = meta && [meta.prompt_tokens != null && `输入 ${meta.prompt_tokens}`, meta.completion_tokens != null && `输出 ${meta.completion_tokens}`, meta.total_tokens != null && `总计 ${meta.total_tokens}`].filter(Boolean).join(" · ");
+export function AiTranslationHeaderControls({ ai }: { ai: ReturnType<typeof useAiTranslation> }) {
+  const retry = Boolean(ai.error || (ai.text && !ai.complete));
   return (
-    <div className="ai-translation-controls" onClick={(e) => e.stopPropagation()}>
-      <label title="仅影响当前窗口的翻译，不会更改默认设置">模式 <select aria-label="AI 翻译模式（当前窗口）" value={ai.mode} onChange={(e) => ai.setMode(e.target.value)}>
-        {Object.entries(AI_MODES).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-      </select></label>
-      {ai.loading ? <button type="button" onClick={ai.cancel}>停止</button> :
-        <button type="button" onClick={() => ai.run()}>{ai.error || (ai.text && !ai.complete) ? "重新翻译" : "翻译"}</button>}
-      {!ai.loading && ai.text && !ai.complete && <span className="ai-translation-partial">译文未完成，重新翻译将从头开始</span>}
-      {meta && <span className="ai-translation-meta">{[meta.service, meta.model, `${(meta.elapsed_ms / 1000).toFixed(2)} 秒`, tokens && `Token：${tokens}`, !meta.complete && "未完成"].filter(Boolean).join(" · ")}</span>}
+    <div className="ai-head-controls" onClick={(e) => e.stopPropagation()}>
+      <label className="ai-mode-wrap" title="仅影响当前窗口的 AI 翻译模式，不会更改默认设置">
+        <select
+          className="ai-mode-select"
+          aria-label="AI 翻译模式（当前窗口）"
+          value={ai.mode}
+          onChange={(e) => ai.setMode(e.target.value)}
+        >
+          {Object.entries(AI_MODES).map(([id, label]) => (
+            <option key={id} value={id}>{label}</option>
+          ))}
+        </select>
+        <span className="ai-mode-chev">
+          <ChevronDownIcon size={10.5} />
+        </span>
+      </label>
+      {ai.loading ? (
+        <button
+          type="button"
+          className="trp-mini-act ai-stop-btn"
+          title="停止生成"
+          aria-label="停止"
+          onClick={ai.cancel}
+        >
+          <StopIcon size={11.5} />
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="trp-mini-act ai-run-btn"
+          title={retry ? "重新翻译" : "重新生成"}
+          aria-label={retry ? "重新翻译" : "翻译"}
+          onClick={() => ai.run()}
+        >
+          <RefreshIcon size={12} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function AiTranslationFooterMeta({ ai }: { ai: ReturnType<typeof useAiTranslation> }) {
+  const meta = ai.meta;
+  const partial = !ai.loading && Boolean(ai.text) && !ai.complete;
+  const streaming = ai.loading && Boolean(ai.text);
+  if (!partial && !streaming && !meta) return null;
+
+  const elapsed = meta
+    ? (meta.elapsed_ms < 1000 ? `${meta.elapsed_ms}ms` : `${(meta.elapsed_ms / 1000).toFixed(1)}s`)
+    : "";
+  const totalTokens = meta
+    ? (meta.total_tokens ??
+      (meta.prompt_tokens != null && meta.completion_tokens != null
+        ? meta.prompt_tokens + meta.completion_tokens
+        : null))
+    : null;
+  const summary = meta
+    ? [elapsed, totalTokens != null && `${totalTokens} tok`, !meta.complete && !partial && "未完成"]
+      .filter(Boolean)
+      .join(" · ")
+    : "";
+  const detail = meta
+    ? [
+      meta.service,
+      meta.model,
+      `${(meta.elapsed_ms / 1000).toFixed(2)} 秒`,
+      meta.prompt_tokens != null && `输入 ${meta.prompt_tokens}`,
+      meta.completion_tokens != null && `输出 ${meta.completion_tokens}`,
+      meta.total_tokens != null && `总计 ${meta.total_tokens}`,
+      !meta.complete && "未完成",
+    ]
+      .filter(Boolean)
+      .join(" · ")
+    : "";
+
+  return (
+    <div className="ai-translation-foot" onClick={(e) => e.stopPropagation()}>
+      <div className="ai-foot-status">
+        {streaming && <span className="ai-streaming-tag">生成中…</span>}
+        {partial && (
+          <>
+            <span className="ai-partial-tag">译文未完成</span>
+            <button type="button" className="ai-inline-retry" onClick={() => ai.run()}>
+              重新翻译
+            </button>
+          </>
+        )}
+      </div>
+      {summary && (
+        <span className="ai-meta-summary tabular" title={detail}>
+          {summary}
+        </span>
+      )}
     </div>
   );
 }

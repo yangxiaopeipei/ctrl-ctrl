@@ -34,7 +34,7 @@ const MAIN_COMPACT_LIGHT_H: f64 = 54.0;
 const MAIN_COMPACT_HARDWARE_H: f64 = 58.0;
 const CLIP_W: f64 = 388.0;
 const CLIP_H: f64 = 560.0;
-const TR_W: f64 = 440.0;
+const TR_W: f64 = 496.0;
 const TR_INIT_H: f64 = 192.0;
 const BLUR_GRACE_MS: i64 = 550;
 
