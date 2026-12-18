@@ -1041,16 +1041,8 @@ export default function ClipboardView({ query, keyRef, showSeq, notify, enterMod
           <span className="status-pill">共 {filtered.length} 条</span>
         }
         actions={[
-          { keycap: "Ctrl+T", label: "翻译", onClick: cur?.kind === "text" ? () => translateClip(cur) : undefined },
-          { keycap: "Ctrl+C", label: "复制", onClick: cur ? () => copy(cur) : undefined },
-          { keycap: "Ctrl+P", label: cur?.pinned ? "取消固定" : "固定", onClick: cur ? () => pin(cur) : undefined },
-          { keycap: "Ctrl+D", label: "删除", danger: true, onClick: cur ? () => remove(cur) : undefined },
+          { keycap: "Ctrl+C", label: "复制", showShortcut: true, onClick: cur ? () => copy(cur) : undefined },
           { keycap: "↵", label: "粘贴", primary: true, onClick: cur ? () => paste(cur) : undefined },
-          {
-            keycap: "Esc",
-            label: query ? "清空" : "返回",
-            onClick: () => (query ? enterMode("clipboard", "") : enterMode("search")),
-          },
         ]}
       />
     </div>

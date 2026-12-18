@@ -467,6 +467,8 @@ export const VideoIcon = (p: P) => (
 
 export interface DockAction {
   keycap: string;
+  expanded?: boolean;
+  showShortcut?: boolean;
   label: string;
   primary?: boolean;
   danger?: boolean;
@@ -482,13 +484,18 @@ export function ActionDock({ actions, left }: { actions: DockAction[]; left?: Re
         {actions.map((a) => (
           <button
             key={a.keycap}
+            title={a.label + " (" + a.keycap.replace("↵", "Enter") + ")"}
+            aria-expanded={a.expanded}
+            aria-keyshortcuts={a.keycap.replace("Ctrl", "Control").replace("↵", "Enter")}
             type="button"
             className={`dock-btn${a.primary ? " primary" : ""}${a.danger ? " danger" : ""}`}
             onClick={a.onClick}
             disabled={!a.onClick}
           >
             <span className="dock-label">{a.label}</span>
-            <kbd>{a.keycap}</kbd>
+            {a.expanded !== undefined
+              ? <ChevronDownIcon size={14} />
+              : (a.primary || a.showShortcut) && <kbd>{a.keycap.replace("↵", "Enter")}</kbd>}
           </button>
         ))}
       </div>

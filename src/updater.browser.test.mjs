@@ -126,6 +126,14 @@ async function exercise({ createElement, createRoot, Launcher, Settings }) {
   await wait();
   check(calls.some(c => c.cmd === 'updater_download_and_install'), 'clicking update row should start update');
 
+  const more = document.querySelector('.dock-btn[aria-expanded="false"]');
+  check(more && more.title.includes('Ctrl+K') && !more.querySelector('kbd'), 'menu hint only on hover');
+  more.click();
+  await wait();
+  check(more.getAttribute('aria-expanded') === 'true' && document.querySelector('.act-panel'), 'click opens actions');
+  key(input, 'Escape');
+  await wait();
+  check(!document.querySelector('.act-panel'), 'escape dismisses actions');
   // Ctrl+K -> ignore this version removes the row
   key(input, 'k', true);
   await wait();

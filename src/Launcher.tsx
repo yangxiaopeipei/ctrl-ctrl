@@ -739,11 +739,6 @@ export default function Launcher() {
                   })
                   .catch((e) => notify(errText(e)));
               }}
-              peekDropdown={peekDropdown && !showHomeDropdown}
-              onCollapseDropdown={() => {
-                setPeekDropdown(false);
-                focusInput(false);
-              }}
               onDesiredHeight={handleSearchHeight}
             />
           )}

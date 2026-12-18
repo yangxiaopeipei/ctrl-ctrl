@@ -141,14 +141,12 @@ function PreviewPane({
   preview,
   loading,
   onCopy,
-  onTrigger,
   onTogglePin,
 }: {
   item: Item | undefined;
   preview: FilePreview | null;
   loading: boolean;
   onCopy: (text: string, msg?: string) => void;
-  onTrigger: (it: Item) => void;
   onTogglePin: (key: string, title: string) => void;
 }) {
   if (!item) {
@@ -172,7 +170,7 @@ function PreviewPane({
         <span className="pv-title">{item.title}</span>
         {item.alt && (
           <button type="button" className="chip-mini" title="Ctrl+Enter" onClick={item.alt}>
-            打开所在文件夹
+            {item.kind === "update" ? "查看详情" : "打开所在文件夹"}
           </button>
         )}
       </div>
@@ -402,17 +400,6 @@ function PreviewPane({
             </div>
 
             <div className="pv-generic-actions">
-              <button type="button" className="pv-cta" onClick={() => onTrigger(item)}>
-                {item.kind === "app"
-                    ? "启动应用"
-                    : item.kind === "window"
-                      ? "切换到该窗口"
-                      : item.kind === "translate"
-                        ? "打开翻译浮窗"
-                        : item.kind === "web" || item.kind === "url" || item.kind === "bookmark"
-                          ? "在浏览器打开"
-                          : "立即执行"}
-              </button>
               {canPin && (
                 <button
                   type="button"
@@ -442,16 +429,12 @@ export default function SearchView({
   systemDark = false,
   updateState = null,
   onSkipUpdate,
-  peekDropdown = false,
-  onCollapseDropdown,
   onDesiredHeight,
 }: ViewProps & {
   scope: SearchScope;
   systemDark?: boolean;
   updateState?: UpdateState | null;
   onSkipUpdate?: (version: string) => void;
-  peekDropdown?: boolean;
-  onCollapseDropdown?: () => void;
   onDesiredHeight?: (height: number, settled: boolean) => void;
 }) {
   const [apps, setApps] = useState<AppItem[]>([]);
@@ -2098,21 +2081,14 @@ export default function SearchView({
 
   const actions: DockAction[] = [];
   if (cur) {
-    // Place contextual secondary actions on the far left of the right-aligned dock so
-    // the core buttons (更多操作 / 主操作 ↵ / Esc) stay fixed in place when switching
-    // between desktop apps, store apps, commands, and web results.
-    if (cur.alt) {
+    if (panelActions.length > 1) {
       actions.push({
-        keycap: "Ctrl+↵",
-        label: cur.kind === "update" ? "查看详情" : "打开所在文件夹",
-        onClick: cur.alt,
+        keycap: "Ctrl+K",
+        label: "更多操作",
+        expanded: actOpen,
+        onClick: actOpen ? closeActionPanel : openActionPanel,
       });
     }
-    actions.push({
-      keycap: "Ctrl+K",
-      label: "更多操作",
-      onClick: panelActions.length > 1 ? () => (actOpen ? closeActionPanel() : openActionPanel()) : undefined,
-    });
     actions.push({
       keycap: "↵",
       label: cur.kind === "update"
@@ -2138,24 +2114,11 @@ export default function SearchView({
       onClick: () => triggerItem(cur),
     });
   }
-  actions.push({
-    keycap: "Esc",
-    label: query ? "清空" : scope !== "all" ? "返回" : peekDropdown ? "收起" : "隐藏",
-    onClick: () =>
-      query
-        ? enterMode(scope === "all" ? "search" : scope, "")
-        : scope !== "all"
-          ? enterMode("search")
-          : peekDropdown && onCollapseDropdown
-            ? onCollapseDropdown()
-            : api.hide(),
-  });
 
   let lastSection = "";
   const evMissing = config.use_everything && !evStatus.running;
-  // Keep unified search as a clean, fast single-column list (like Spotlight / Alfred);
-  // dedicated split-pane preview is reserved for Files mode (`f` / Ctrl+1).
-  const showPreview = scope === "files";
+  const showPreview = scope === "files" ||
+    (scope === "all" && !!q && items.some((it) => it.kind === "app"));
 
   // Fallback so a slower OS query (e.g. kill/windows) never delays opening past 40ms.
   useEffect(() => {
@@ -2194,15 +2157,16 @@ export default function SearchView({
     const listH =
       items.length === 0
         ? 112
-        : 16 + (sectionCount > 0 ? 23 + (sectionCount - 1) * 28 : 0) + items.length * 44 + 4;
+        : 16 + (sectionCount > 0 ? 23 + (sectionCount - 1) * 28 : 0) + items.reduce((height, it) => height + (it.subtitle ? 48 : 40), 0) + 4;
 
     let bodyH = alias || pendingAction ? Math.max(210, listH) : listH;
+    if (showPreview) bodyH = Math.max(300, bodyH);
     if (actOpen) {
       bodyH = Math.max(bodyH, Math.min(350, 104 + Math.max(1, filteredActions.length) * 32));
     }
 
     return Math.min(MAIN_SEARCH_MAX_HEIGHT, Math.ceil(chromeH + bodyH));
-  }, [config.theme, systemDark, scope, query, items, actOpen, alias, pendingAction, filteredActions.length]);
+  }, [config.theme, systemDark, scope, query, items, showPreview, actOpen, alias, pendingAction, filteredActions.length]);
 
   useLayoutEffect(() => {
     onDesiredHeight?.(desiredHeight, isSettled);
@@ -2268,7 +2232,7 @@ export default function SearchView({
                 {showSec && <div className="sec-header">{it.section}</div>}
                 <div
                   data-idx={i}
-                  className={`row-item${i === sel ? " selected" : ""}`}
+                  className={`row-item${it.subtitle ? " two-lines" : ""}${i === sel ? " selected" : ""}`}
                   onMouseMove={(e) => i !== sel && onHoverRow(i, e)}
                   onClick={() => triggerItem(it)}
                   onContextMenu={(e) => {
@@ -2319,7 +2283,6 @@ export default function SearchView({
             preview={preview}
             loading={pvLoading}
             onCopy={copyStr}
-            onTrigger={triggerItem}
             onTogglePin={togglePinItem}
           />
         )}
