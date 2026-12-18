@@ -21,9 +21,12 @@ function checkStyles() {
   check(bounds().left >= 8, 'left crop handle is clipped at 100%');
   stage.scrollLeft = stage.scrollWidth;
   check(bounds().right <= stage.clientWidth - 8, 'right crop handle is clipped at 100%');
-  for (const skin of ['hardware', 'light', 'dark']) {
+  for (const skin of ['hardware', 'light', 'pro-dark', 'dark', 'glass-light', 'glass-dark']) {
     Object.assign(document.documentElement.dataset, {
-      skin, theme: skin === 'dark' ? 'dark' : 'light', hardware: String(skin !== 'light'),
+      skin,
+      theme: skin === 'dark' || skin.endsWith('-dark') ? 'dark' : 'light',
+      hardware: String(skin === 'hardware' || skin === 'dark'),
+      glass: String(skin.startsWith('glass-')),
     });
     const search = el('.s-search-box input');
     search.focus();

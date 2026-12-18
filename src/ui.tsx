@@ -516,10 +516,11 @@ export function useTheme(theme: string | undefined, syncDwm = true) {
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
-      const { skin, base, hardware } = resolveTheme(theme ?? "hardware", mq.matches);
+      const { skin, base, hardware, glass } = resolveTheme(theme ?? "hardware", mq.matches);
       document.documentElement.dataset.theme = base;
       document.documentElement.dataset.skin = skin;
       document.documentElement.dataset.hardware = hardware ? "true" : "false";
+      document.documentElement.dataset.glass = glass ? "true" : "false";
       delete document.documentElement.dataset.pixel;
       if (syncDwm && theme) {
         api.setWindowTheme(base === "dark", skin).catch(() => {});

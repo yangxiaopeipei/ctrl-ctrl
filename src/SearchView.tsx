@@ -18,7 +18,7 @@ import { evaluateSmart } from "./calc";
 import type { CalcResult } from "./calc";
 import { MAIN_SEARCH_MAX_HEIGHT } from "./Launcher";
 import type { ViewProps } from "./Launcher";
-import { resolveTheme } from "./themes";
+import { resolveTheme, THEMES } from "./themes";
 import {
   ActionDock,
   AppIcon,
@@ -1175,78 +1175,33 @@ export default function SearchView({
         run: () => execSystem("toggle_theme"),
         hiddenWhenEmpty: true,
       },
-      {
-        id: "pipe:theme_hardware",
-        title: "切换主题：复古键帽（默认）",
-        subtitle: "Ctrl. 同款暖米白键帽 + 碳黑像素字 + 朱红方点",
+      ...THEMES.map((theme): Command => ({
+        id: "pipe:theme_" + theme.id,
+        title: "切换主题：" + theme.name,
+        subtitle: theme.desc,
         detail: "立即生效并同步至全部 Ctrl Ctrl 窗口。",
-        tone: "amber",
+        tone: theme.hardware ? "amber" : "sky",
         section: "系统操作",
         kind: "command",
-        keys: ["theme", "hardware", "keycap", "retro", "jianmao", "mubai", "mibei", "键帽", "复古", "米白", "米色", "默认", "主题", "换肤"],
-        icon: <SettingsIcon size={17} />,
+        keys: ["theme", "主题", "换肤", theme.id, theme.desc, ...{
+          hardware: ["复古键帽", "默认", "米白", "retro", "keycap", "jianmao", "mibei"],
+          dark: ["深炭键帽", "炭黑", "夜晚", "charcoal", "night", "shense", "tanhei"],
+          light: ["极简浅白", "白天", "day", "white", "qianbai", "baitian"],
+          "pro-dark": ["Windows 11 Pro", "深色"],
+          "glass-light": ["液态柔雾"],
+          "glass-dark": ["液态烟熏"],
+          system: ["跟随系统", "自动明暗", "auto", "gensui", "zidong"],
+          "system-hardware": ["键帽跟随系统"],
+          "system-glass": ["玻璃跟随系统"],
+        }[theme.id]],
+        icon: theme.base === "dark" ? <MoonIcon size={17} /> : <SunIcon size={17} />,
         run: () => {
-          api
-            .updateConfig({ theme: "hardware" })
-            .then(() => notify("已切换主题：复古键帽（默认）"))
+          api.updateConfig({ theme: theme.id })
+            .then(() => notify("已切换主题：" + theme.name))
             .catch(fail);
         },
         hiddenWhenEmpty: true,
-      },
-      {
-        id: "pipe:theme_light",
-        title: "切换主题：极简浅白（白天）",
-        subtitle: "高对比亮色精修界面，适合白天光线充足环境",
-        detail: "立即生效并同步至全部 Ctrl Ctrl 窗口。",
-        tone: "sky",
-        section: "系统操作",
-        kind: "command",
-        keys: ["theme", "light", "day", "white", "baitian", "qianbai", "liangse", "白天", "浅白", "亮色", "主题", "换肤"],
-        icon: <SunIcon size={17} />,
-        run: () => {
-          api
-            .updateConfig({ theme: "light" })
-            .then(() => notify("已切换主题：极简浅白（白天）"))
-            .catch(fail);
-        },
-        hiddenWhenEmpty: true,
-      },
-      {
-        id: "pipe:theme_dark",
-        title: "切换主题：深炭键帽（夜晚）",
-        subtitle: "夜间深炭 PBT 键帽 + 暖象牙字 + 信号朱红，低干扰夜间工作台",
-        detail: "立即生效并同步至全部 Ctrl Ctrl 窗口。",
-        tone: "slate",
-        section: "系统操作",
-        kind: "command",
-        keys: ["theme", "dark", "obsidian", "night", "charcoal", "tanhei", "shense", "anhei", "深炭", "炭黑", "键帽", "深色", "夜间", "夜晚", "主题", "换肤"],
-        icon: <MoonIcon size={17} />,
-        run: () => {
-          api
-            .updateConfig({ theme: "dark" })
-            .then(() => notify("已切换主题：深炭键帽（夜晚）"))
-            .catch(fail);
-        },
-        hiddenWhenEmpty: true,
-      },
-      {
-        id: "pipe:theme_system",
-        title: "切换主题：跟随系统明暗",
-        subtitle: "随 Windows 11 自动在极简浅白与极简炭黑间切换",
-        detail: "白天自动极简浅白，夜晚自动极简炭黑。",
-        tone: "indigo",
-        section: "系统操作",
-        kind: "command",
-        keys: ["theme", "system", "auto", "gensui", "zidong", "跟随系统", "自动明暗", "主题"],
-        icon: <MoonIcon size={17} />,
-        run: () => {
-          api
-            .updateConfig({ theme: "system" })
-            .then(() => notify("已切换主题：跟随系统自动明暗"))
-            .catch(fail);
-        },
-        hiddenWhenEmpty: true,
-      },
+      })),
       {
         id: "sys:mute",
         title: "静音 / 取消静音",

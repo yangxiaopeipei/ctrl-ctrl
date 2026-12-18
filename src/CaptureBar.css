@@ -10,6 +10,18 @@ html[data-window="capture-bar"] #root {
   user-select: none;
 }
 
+html[data-glass="true"][data-window="capture-bar"],
+html[data-glass="true"][data-window="capture-bar"] body,
+html[data-glass="true"][data-window="capture-bar"] #root {
+  background: transparent;
+}
+
+html[data-glass="true"] .cb-bar {
+  background: var(--bg);
+  background-image: var(--lg-shell-sheen);
+  box-shadow: var(--lg-shell-rim);
+}
+
 .cb-bar {
   display: flex;
   flex-direction: column;

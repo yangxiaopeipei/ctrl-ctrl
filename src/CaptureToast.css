@@ -10,6 +10,18 @@ html[data-window="capture-toast"] #root {
   user-select: none;
 }
 
+html[data-glass="true"][data-window="capture-toast"],
+html[data-glass="true"][data-window="capture-toast"] body,
+html[data-glass="true"][data-window="capture-toast"] #root {
+  background: transparent;
+}
+
+html[data-glass="true"] .ct-card {
+  background: var(--bg);
+  background-image: var(--lg-shell-sheen);
+  box-shadow: var(--lg-shell-rim);
+}
+
 .ct-card {
   position: relative;
   display: flex;

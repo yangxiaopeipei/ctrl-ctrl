@@ -1,4 +1,4 @@
-//! Launcher & popup window management and Windows 11 DWM solid matte styling.
+//! Launcher & popup window management and Windows 11 DWM solid matte / native acrylic styling.
 use crate::{config, input, paths, tray};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -8,14 +8,17 @@ use std::{
     time::Duration,
 };
 use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder,
+    window::Color, AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl,
+    WebviewWindowBuilder,
 };
-use windows::core::w;
+use windows::core::{s, w};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
+    DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
 };
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
@@ -209,10 +212,65 @@ fn capture_prev_window(app: &AppHandle) {
     }
 }
 
+#[repr(C)]
+struct DwmMargins {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const DwmMargins) -> i32;
+}
+
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut c_void,
+    cb_data: usize,
+}
+
+/// Applies deep Gaussian acrylic blur via `SetWindowCompositionAttribute` (works even when
+/// Windows global `EnableTransparency` is off, where `DWMSBT_TRANSIENTWINDOW` goes opaque).
+unsafe fn set_swca_acrylic(hwnd: HWND, enable: bool, dark: bool) -> bool {
+    type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+    static FN: OnceLock<Option<SetWcaFn>> = OnceLock::new();
+    let Some(func) = *FN.get_or_init(|| {
+        let user32 = LoadLibraryW(w!("user32.dll")).ok()?;
+        let proc = GetProcAddress(user32, s!("SetWindowCompositionAttribute"))?;
+        Some(std::mem::transmute::<_, SetWcaFn>(proc))
+    }) else {
+        return false;
+    };
+    // Alpha=1 triggers full 30px+ DWM acrylic Gaussian blur while letting CSS own the milky tint.
+    let mut policy = AccentPolicy {
+        accent_state: if enable { 4 } else { 0 }, // 4 = ACCENT_ENABLE_ACRYLICBLURBEHIND
+        accent_flags: if enable { 2 } else { 0 },
+        gradient_color: if dark { 0x011B_1718 } else { 0x01EC_F2F6 },
+        animation_id: 0,
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: 0x13, // WCA_ACCENT_POLICY
+        pv_data: &mut policy as *mut _ as *mut c_void,
+        cb_data: std::mem::size_of_val(&policy),
+    };
+    func(hwnd, &mut data) != 0
+}
+
 fn theme_is_dark(theme: &str) -> bool {
     match theme {
-        "dark" | "nord" | "espresso" | "pixel-dark" => true,
-        "system" => system_apps_is_dark(),
+        "dark" | "pro-dark" | "glass-dark" | "nord" | "espresso" | "pixel-dark" => true,
+        "system" | "system-hardware" | "system-glass" => system_apps_is_dark(),
         _ => false,
     }
 }
@@ -221,26 +279,51 @@ fn resolved_skin(theme: &str, dark: bool) -> &'static str {
     match theme {
         "light" | "mint" | "pixel-light" => "light",
         "dark" | "nord" | "espresso" | "pixel-dark" => "dark",
-        "system" if dark => "dark",
+        "glass-light" | "glass" => "glass-light",
+        "glass-dark" => "glass-dark",
+        "pro-dark" => "pro-dark",
+        "system-hardware" if dark => "dark",
+        "system-hardware" => "hardware",
+        "system-glass" if dark => "glass-dark",
+        "system-glass" => "glass-light",
+        "system" if dark => "pro-dark",
         "system" => "light",
         _ => "hardware",
     }
 }
 
-/// Applies native Windows 11 corner preference (crisp small-radius for hardware skin, standard round otherwise),
-/// solid backdrop, dark mode hint, and theme-matched 1px hardware border.
+/// Only floating launcher/popup/settings surfaces use desktop-through DWM acrylic;
+/// image pins (`WS_EX_LAYERED` opacity) and capture editors keep opaque pixel canvases.
+fn supports_glass_backdrop(label: &str) -> bool {
+    matches!(
+        label,
+        "main" | "clipboard" | "translate" | "settings" | "capture-bar" | "capture-toast"
+    )
+}
+
+fn skin_fallback_bg(skin: &str) -> Color {
+    match skin {
+        "glass-light" => Color(246, 242, 236, 255), // #F6F2EC
+        "glass-dark" => Color(24, 23, 27, 255),     // #18171B
+        "light" => Color(223, 238, 250, 255),       // #DFEEFA
+        "pro-dark" => Color(23, 29, 39, 255),      // #171D27
+        "dark" => Color(23, 24, 27, 255),           // #17181B
+        _ => Color(243, 239, 232, 255),             // #F3EFE8
+    }
+}
+
+/// Applies native Windows 11 corner preference, desktop-through acrylic/blur backdrop,
+/// dark mode hint, theme-matched 1px border, and WebView2 alpha composition.
 pub fn style_window_skin(win: &tauri::WebviewWindow, dark: bool, skin: &str) {
     let Ok(raw) = win.hwnd() else {
         return;
     };
     let hwnd = HWND(raw.0);
     let is_hardware = skin == "hardware" || skin == "dark";
-    // 0x00BBGGRR
-    let border_color: u32 = match skin {
-        "hardware" => 0x00B1_B9BE, // #BEB9B1 Retro Keycap Skirt Edge (Icon 56)
-        _ if dark => 0x0045_3935,  // #353945 Retro Charcoal outer stroke
-        _ => 0x00DF_D3CD,          // #CDD3DF Daylight Precision hairline
-    };
+    let is_glass = skin == "glass-light" || skin == "glass-dark";
+    let want_glass_backdrop = is_glass && supports_glass_backdrop(win.label());
+    let mut backdrop_active = false;
+    let mut native_acrylic = false;
     unsafe {
         let corner = if is_hardware {
             DWMWCP_ROUNDSMALL
@@ -260,13 +343,67 @@ pub fn style_window_skin(win: &tauri::WebviewWindow, dark: bool, skin: &str) {
             &dark_val as *const _ as *const c_void,
             std::mem::size_of_val(&dark_val) as u32,
         );
-        let backdrop = DWMSBT_NONE;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const _ as *const c_void,
-            std::mem::size_of_val(&backdrop) as u32,
-        );
+        let _ = set_swca_acrylic(hwnd, false, dark);
+        if want_glass_backdrop {
+            let margins = DwmMargins {
+                left: -1,
+                right: -1,
+                top: -1,
+                bottom: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            if system_transparency_enabled() {
+                let backdrop = DWMSBT_TRANSIENTWINDOW;
+                native_acrylic = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &backdrop as *const _ as *const c_void,
+                    std::mem::size_of_val(&backdrop) as u32,
+                )
+                .is_ok();
+                backdrop_active = native_acrylic;
+            }
+            if !backdrop_active {
+                let backdrop = DWMSBT_NONE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &backdrop as *const _ as *const c_void,
+                    std::mem::size_of_val(&backdrop) as u32,
+                );
+                backdrop_active = set_swca_acrylic(hwnd, true, dark);
+            }
+        }
+        if !backdrop_active {
+            let backdrop = DWMSBT_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop as *const _ as *const c_void,
+                std::mem::size_of_val(&backdrop) as u32,
+            );
+            let margins = DwmMargins {
+                left: 0,
+                right: 0,
+                top: 0,
+                bottom: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        }
+        // 0x00BBGGRR (or 0xFFFFFFFF = DWMWA_COLOR_DEFAULT native translucent glass border)
+        let border_color: u32 = if native_acrylic {
+            0xFFFF_FFFF
+        } else {
+            match skin {
+                "hardware" => 0x00B1_B9BE,    // #BEB9B1 Retro Keycap Skirt Edge (Icon 56)
+                "glass-light" => 0x00F4_F1EE, // #EEF1F4 Soft frost white rim
+                "glass-dark" => 0x003C_3632,  // #32363C Soft smoky rim
+                "pro-dark" => 0x0053_4133,
+                "light" => 0x00E2_D2C5,
+                _ if dark => 0x0045_3935,     // #353945 Retro Charcoal outer stroke
+                _ => 0x00DF_D3CD,             // #CDD3DF Daylight Precision hairline
+            }
+        };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
@@ -274,6 +411,13 @@ pub fn style_window_skin(win: &tauri::WebviewWindow, dark: bool, skin: &str) {
             std::mem::size_of_val(&border_color) as u32,
         );
     }
+    // Set WebView2 controller background directly so tao's HWND WM_ERASEBKGND stays untouched.
+    let bg = if backdrop_active {
+        Color(0, 0, 0, 0)
+    } else {
+        skin_fallback_bg(skin)
+    };
+    let _ = AsRef::<tauri::Webview>::as_ref(win).set_background_color(Some(bg));
 }
 
 pub fn style_window(win: &tauri::WebviewWindow, dark: bool) {
@@ -308,6 +452,10 @@ pub fn system_taskbar_is_dark() -> bool {
 
 pub fn system_apps_is_dark() -> bool {
     !read_personalize_light(&w!("AppsUseLightTheme")).unwrap_or(false)
+}
+
+pub fn system_transparency_enabled() -> bool {
+    read_personalize_light(&w!("EnableTransparency")).unwrap_or(true)
 }
 
 pub fn tray_is_dark() -> bool {
@@ -842,7 +990,10 @@ pub fn spawn_settings_tab(app: &AppHandle, tab: &'static str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamped_vertical_origin, observe_destination, paste_matches, resolved_skin, role_for_label, theme_is_dark, valid_settings_tab, Destination, OwnRole};
+    use super::{
+        clamped_vertical_origin, observe_destination, paste_matches, resolved_skin, role_for_label,
+        supports_glass_backdrop, theme_is_dark, valid_settings_tab, Destination, OwnRole,
+    };
 
     const EXT: OwnRole = OwnRole::Unknown;
 
@@ -902,8 +1053,24 @@ mod tests {
             assert!(!theme_is_dark(id));
             assert_eq!(resolved_skin(id, true), "hardware");
         }
-        assert_eq!(resolved_skin("system", true), "dark");
+        for id in ["glass-light", "glass"] {
+            assert!(!theme_is_dark(id));
+            assert_eq!(resolved_skin(id, true), "glass-light");
+        }
+        assert!(theme_is_dark("glass-dark"));
+        assert_eq!(resolved_skin("glass-dark", false), "glass-dark");
+        assert!(theme_is_dark("pro-dark"));
+        assert_eq!(resolved_skin("pro-dark", false), "pro-dark");
+        assert_eq!(resolved_skin("system", true), "pro-dark");
         assert_eq!(resolved_skin("system", false), "light");
+        assert_eq!(resolved_skin("system-hardware", false), "hardware");
+        assert_eq!(resolved_skin("system-hardware", true), "dark");
+        assert_eq!(resolved_skin("system-glass", false), "glass-light");
+        assert_eq!(resolved_skin("system-glass", true), "glass-dark");
+        assert!(supports_glass_backdrop("main"));
+        assert!(supports_glass_backdrop("settings"));
+        assert!(!supports_glass_backdrop("pin-1"));
+        assert!(!supports_glass_backdrop("screenshot"));
     }
 
     #[test]

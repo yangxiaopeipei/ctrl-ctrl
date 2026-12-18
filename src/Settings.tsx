@@ -6,7 +6,7 @@ import { version } from "../package.json";
 import { aiModels, aiTest, AI_MODES, api, errText, formatBytes, formatDate, magpieBaseUrl, PROVIDER_META, providerReady, visionReady } from "./api";
 import { ProviderIcon } from "./ProviderIcon";
 import type { AiProvider, ClipStats, Config, EverythingStatus, FontInfo, HotkeyStatus, ShellInfo, UpdateState, WebSearch } from "./api";
-import { normalizeThemeId, THEMES } from "./themes";
+import { normalizeThemeId, resolveTheme, THEMES } from "./themes";
 import appIcon from "../src-tauri/icons/128x128.png";
 import { ToolbarSettings } from "./screenshot/ToolbarSettings";
 import {
@@ -74,7 +74,7 @@ interface SettingIndexEntry {
 const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "startup", tab: "general", anchor: "sec-general", title: "开机自启与网络代理", group: "通用与外观", keywords: "开机 启动 代理 proxy http 索引 数据目录" },
   { id: "home-dropdown", tab: "general", anchor: "sec-general", title: "空搜索时展示下拉框", group: "通用与外观", keywords: "下拉 下拉框 单行 搜索框 极简 收起 展开 compact dropdown 首页" },
-  { id: "theme", tab: "general", anchor: "sec-appearance", title: "外观主题皮肤", group: "通用与外观", keywords: "外观 主题 皮肤 深色 浅色 复古 键帽 炭黑 暗黑 theme dark light" },
+  { id: "theme", tab: "general", anchor: "sec-appearance", title: "外观主题皮肤", group: "通用与外观", keywords: "外观 主题 皮肤 深色 浅色 复古 键帽 炭黑 暗黑 液态 玻璃 亚克力 柔雾 烟熏 磨砂 云瓷蓝 深海蓝 象牙白 炭岩黑 晨雾白 暮烟灰 系统同步 Windows 11 Pro theme dark light glass acrylic" },
   { id: "fonts", tab: "general", anchor: "sec-fonts", title: "应用字体", group: "通用与外观", keywords: "字体 font ui 微软雅黑 cascadia jetbrains 霞鹜 鸿蒙 键帽" },
   { id: "hotkeys-core", tab: "hotkeys", anchor: "sec-hotkeys", title: "全局唤起热键", group: "快捷键与指令", keywords: "快捷键 热键 双击 ctrl alt shift 划词 剪贴板 截图 取色 取色器 hotkey" },
   { id: "hotkeys-ref", tab: "hotkeys", anchor: "sec-shortcuts-ref", title: "内置快捷键与模式前缀速查", group: "快捷键与指令", keywords: "指令 前缀 速查 f cb fy sn ts dev sh ip w bm kill" },
@@ -860,11 +860,11 @@ export default function Settings() {
                 <div className="theme-gallery">
                   <div className="theme-gallery-head">
                     <div className="s-row-label">皮肤配色</div>
-                    <div className="s-row-desc">点击卡片实时切换并同步全部窗口，默认复古米白键帽配色</div>
+                    <div className="s-row-desc">选择配色后，所有窗口同步切换</div>
                   </div>
                   <div className="theme-grid" role="radiogroup" aria-label="外观主题">
-                    {THEMES.map((t) => {
-                      const active = normalizeThemeId(cfg.theme) === t.id;
+                    {THEMES.filter((t) => t.id !== "system").map((t) => {
+                      const active = resolveTheme(cfg.theme, window.matchMedia("(prefers-color-scheme: dark)").matches).skin === t.id;
                       const p = t.preview;
                       return (
                         <button
@@ -876,16 +876,13 @@ export default function Settings() {
                           onClick={() => setNow("theme", t.id)}
                         >
                           <div
-                            className={`theme-thumb${t.hardware ? " is-hardware" : ""}`}
+                            className={`theme-thumb${t.hardware ? " is-hardware" : ""}${t.glass ? " is-glass" : ""}`}
                             style={{ backgroundColor: p.bg, borderColor: p.border, color: p.muted }}
                           >
-                            {t.id === "system" && (
-                              <span className="theme-thumb-split" style={{ background: p.surface }} />
-                            )}
                             <div
                               className="theme-thumb-bar"
                               style={{
-                                background: t.id === "system" ? "#ffffff" : p.surface,
+                                background: p.surface,
                                 borderColor: p.border,
                               }}
                             >
@@ -896,7 +893,7 @@ export default function Settings() {
                               <div
                                 className="theme-thumb-pill"
                                 style={{
-                                  background: t.id === "system" ? "#ffffff" : p.surface,
+                                  background: p.surface,
                                   borderColor: p.border,
                                 }}
                               >
@@ -908,15 +905,7 @@ export default function Settings() {
                           <div className="theme-meta">
                             <div className="theme-title-row">
                               <span className="theme-name">{t.name}</span>
-                              <span className={`theme-tag${t.hardware ? " hardware" : ""}`}>
-                                {active ? "使用中" : t.group === "hardware"
-                                  ? "默认"
-                                  : t.group === "light"
-                                    ? "白天"
-                                    : t.group === "dark"
-                                      ? "夜晚"
-                                      : "自动"}
-                              </span>
+                              {active && <span className="theme-tag">使用中</span>}
                             </div>
                             <span className="theme-desc">{t.desc}</span>
                           </div>
@@ -925,6 +914,18 @@ export default function Settings() {
                     })}
                   </div>
                 </div>
+                <Row label="跟随系统" desc="根据 Windows 明暗模式切换所选系列的浅色和深色主题">
+                  <select aria-label="跟随系统的主题系列" value={cfg.theme === "system-hardware" || cfg.theme === "hardware" || cfg.theme === "dark" ? "system-hardware" : cfg.theme === "system-glass" || cfg.theme === "glass-light" || cfg.theme === "glass-dark" ? "system-glass" : "system"} disabled={!normalizeThemeId(cfg.theme).startsWith("system")} onChange={(e) => setNow("theme", normalizeThemeId(e.target.value))}>
+                    <option value="system">Windows 11 Pro</option>
+                    <option value="system-hardware">键帽</option>
+                    <option value="system-glass">玻璃</option>
+                  </select>
+                  <Switch checked={normalizeThemeId(cfg.theme).startsWith("system")} onChange={(on) => {
+                    const current = normalizeThemeId(cfg.theme);
+                    const family = current === "hardware" || current === "dark" ? "system-hardware" : current === "glass-light" || current === "glass-dark" ? "system-glass" : "system";
+                    setNow("theme", on ? family : resolveTheme(current, window.matchMedia("(prefers-color-scheme: dark)").matches).skin);
+                  }} />
+                </Row>
               </div>
 
               <h3 id="sec-fonts">字体</h3>
