@@ -7,7 +7,8 @@
   scrollbar-width: thin;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius, 12px);
-  background: var(--surface);
+  background: var(--surface-overlay, var(--surface));
+  backdrop-filter: var(--lg-backdrop, none);
   color: var(--fg);
   box-shadow: var(--elev-shadow-md);
   transition: opacity var(--motion-panel, 120ms ease);
@@ -91,7 +92,7 @@ body:not(:has(.ss-toolbar)) .floating-properties { visibility: hidden; pointer-e
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  background: var(--surface);
+  background: var(--surface-solid, var(--surface));
   border: 2px solid var(--accent);
   box-shadow: 0 1px 3px #0002;
 }
@@ -117,8 +118,8 @@ body:not(:has(.ss-toolbar)) .floating-properties { visibility: hidden; pointer-e
 }
 .floating-properties .ann-segments button[aria-pressed=true] {
   color: var(--accent);
-  border-color: var(--border);
-  background: var(--surface);
+  border-color: var(--elev-pill-border, var(--border));
+  background: var(--elev-pill-bg, var(--surface));
   box-shadow: 0 1px 3px #0001;
 }
 .floating-properties .ann-segments-mosaicMode, .floating-properties .ann-segments-mosaicShape { grid-column: 1 / -1; }
@@ -153,11 +154,11 @@ body:not(:has(.ss-toolbar)) .floating-properties { visibility: hidden; pointer-e
 .floating-properties .ann-prop-swatches .ann-prop-swatch { height: 19px; width: 19px; }
 .floating-properties .ann-prop-swatches .ann-prop-color span { display: none; }
 .floating-properties .ann-prop-swatches input[type=color] { width: 24px; height: 24px; min-height: 24px; border: none; border-radius: 50%; background: conic-gradient(#ed5252,#f9d152,#4bcc78,#4b97fa,#b069ee,#ed5252); }
-.floating-properties .ann-prop-swatches input[type=color]::-webkit-color-swatch { border: 2px solid var(--surface); border-radius: 50%; }
+.floating-properties .ann-prop-swatches input[type=color]::-webkit-color-swatch { border: 2px solid var(--surface-solid, var(--surface)); border-radius: 50%; }
 .floating-properties .ann-samples { gap: 3px; padding: 3px; border-radius: var(--radius-control, 8px); background: var(--surface-2); }
 .floating-properties .ann-samples button { flex: 1; width: auto; height: 27px; min-width: 30px; border: 1px solid transparent; background: transparent; color: var(--fg-2); }
 .floating-properties .ann-samples button:hover:not(:disabled, [aria-pressed=true]), .floating-properties .ann-format-row button:hover:not(:disabled, [aria-pressed=true]), .floating-properties .ann-prop-footer button:hover:not(:disabled) { background: var(--surface-3); }
-.floating-properties .ann-samples button[aria-pressed=true], .floating-properties .ann-format[aria-pressed=true] { color: var(--accent); background: var(--surface); border-color: var(--border); box-shadow: 0 1px 3px #0001; }
+.floating-properties .ann-samples button[aria-pressed=true], .floating-properties .ann-format[aria-pressed=true] { color: var(--accent); background: var(--elev-pill-bg, var(--surface)); border-color: var(--elev-pill-border, var(--border)); box-shadow: 0 1px 3px #0001; }
 .floating-properties .ann-format-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .floating-properties .ann-format-row label { margin-left: auto; }
 .floating-properties .ann-format-row button { width: 30px; font: 14px Georgia, serif; background: var(--surface-2); border-color: transparent; }

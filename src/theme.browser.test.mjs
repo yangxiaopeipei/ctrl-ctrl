@@ -42,6 +42,27 @@ function checkStyles() {
     for (const selector of ['kbd', '.ss-apply', '.ss-precision [aria-pressed]', '.ann-btn.active']) {
       check(css(selector).color === primary.color, `${skin}: ${selector} primary text`);
     }
+    if (!skin.startsWith('glass-')) continue;
+    for (const label of ['screenshot', 'pin-1']) {
+      document.documentElement.dataset.window = label;
+      for (const selector of ['html', 'body', '#root']) {
+        check(css(selector).backgroundColor === 'rgba(0, 0, 0, 0)', `${skin}: ${label} ${selector} opaque`);
+      }
+    }
+    delete document.documentElement.dataset.window;
+    const dark = skin === 'glass-dark';
+    const overlay = css('.ss-toolbar').backgroundColor;
+    const [r, g, b, alpha = 1] = overlay.match(/[\d.]+/g).map(Number);
+    check(alpha >= 0.9 && (dark ? Math.max(r, g, b) < 50 : Math.min(r, g, b) > 220),
+      `${skin}: screenshot toolbar tint ${overlay}`);
+    const icon = css('.ss-actions button').color.match(/[\d.]+/g).map(Number);
+    check(dark ? Math.min(...icon) > 175 : Math.max(...icon) < 120, `${skin}: toolbar icon ${icon}`);
+    for (const selector of ['.floating-properties', '.hybrid-popup', '.act-panel', '.cbp-help-card', '.trp-picker-panel', '.fx-popover']) {
+      check(css(selector).backgroundColor === overlay, `${skin}: ${selector} missing overlay tint`);
+    }
+    for (const selector of ['.gp-footer', '.sp-footer', '.ss-custom-heading', '.ai-mode-select option']) {
+      check(css(selector).backgroundColor === css('#solid').backgroundColor, `${skin}: ${selector} not solid`);
+    }
   }
 }
 
@@ -102,7 +123,8 @@ test('theme controls and wide screenshot bounds', { skip: !browser && !process.e
   assert.ok(browser, 'Install Edge or set CHROME_BIN');
   const dir = await mkdtemp(join(tmpdir(), 'ctrl-theme-'));
   try {
-    const files = ['styles.css', 'ScrollPreview.css', 'screenshot/overlay.css', 'PinWindow.css'];
+    const files = ['styles.css', 'ScrollPreview.css', 'GifPreview.css', 'AiTranslation.css', 'PinWindow.css',
+      'screenshot/overlay.css', 'screenshot/PinText.css', 'screenshot/FloatingProperties.css', 'screenshot/hybridTools.css'];
     const styles = await Promise.all(files.map(file => readFile(new URL(file, import.meta.url), 'utf8')));
     const page = join(dir, 'test.html');
     await writeFile(page, `<!doctype html><style>${styles.join('\n')} * { transition: none !important; }</style>
@@ -110,7 +132,13 @@ test('theme controls and wide screenshot bounds', { skip: !browser && !process.e
       <div class="settings"><div class="s-search-box"><input></div><textarea class="wide"></textarea></div>
       <div class="cb-view"><button class="dock-btn primary"><kbd>Enter</kbd></button></div>
       <div class="ss-precision"><button class="ss-apply"></button><button aria-pressed="true"></button></div>
-      <div class="pin-toolbar"><button class="ann-btn active"></button></div>`);
+      <div class="pin-toolbar"><button class="ann-btn active"></button></div>
+      <div id="root"><div class="ss-toolbar"><div class="ss-actions"><button></button></div></div></div>
+      <div class="floating-properties"></div><div class="hybrid-popup"></div><div class="act-panel"></div>
+      <div class="cbp-help-card"></div><div class="trp-picker-panel"></div><div class="fx-popover"></div>
+      <div class="gp-footer"></div><div class="sp-footer"></div><div class="ss-custom-heading"></div>
+      <select class="ai-mode-select"><option>AI</option></select>
+      <div style="background:var(--surface-solid)" id="solid"></div>`);
     for (const scale of [1, 1.25, 1.5, 1.75, 2]) {
       await checkPage(page, join(dir, 'profile-' + scale), scale);
     }

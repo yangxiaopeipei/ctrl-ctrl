@@ -225,7 +225,7 @@
   padding: 0 9px;
   border: 1px solid var(--border-strong);
   border-radius: 99px;
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  background: color-mix(in srgb, var(--surface-overlay, var(--surface)) 94%, transparent);
   color: var(--fg);
   font: 500 11px/1 var(--font-sans);
   cursor: pointer;
@@ -235,7 +235,7 @@
 }
 
 .pt-stage-pill:hover {
-  background: var(--surface-3);
+  background: var(--surface-solid);
   border-color: var(--elev-card-border-active, var(--border-strong));
 }
 

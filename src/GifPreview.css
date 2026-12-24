@@ -307,7 +307,7 @@ html[data-window="gif-preview"] #root {
   transform: translateX(-50%);
   border-radius: 4px;
   background: var(--accent);
-  border: 1.5px solid var(--surface);
+  border: 1.5px solid var(--surface-solid);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
   cursor: ew-resize;
   z-index: 3;
@@ -481,7 +481,7 @@ html[data-window="gif-preview"] #root {
   position: sticky;
   bottom: 0;
   z-index: 4;
-  background: var(--surface);
+  background: var(--surface-solid);
   justify-content: space-between;
   padding: 8px 0 10px;
   border-top: 1px solid var(--border);

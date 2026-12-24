@@ -876,7 +876,7 @@ export default function Settings() {
                           onClick={() => setNow("theme", t.id)}
                         >
                           <div
-                            className={`theme-thumb${t.hardware ? " is-hardware" : ""}${t.glass ? " is-glass" : ""}`}
+                            className={`theme-thumb${t.hardware ? " is-hardware" : ""}${t.glass ? " is-glass" : ""}${t.id === "glass-dark" ? " is-dark" : ""}`}
                             style={{ backgroundColor: p.bg, borderColor: p.border, color: p.muted }}
                           >
                             <div

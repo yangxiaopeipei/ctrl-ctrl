@@ -46,8 +46,6 @@
 }
 
 .ai-mode-select option {
-  background: var(--surface);
-  color: var(--fg);
   font-weight: 500;
 }
 
