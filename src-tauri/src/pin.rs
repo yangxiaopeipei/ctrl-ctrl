@@ -323,14 +323,13 @@ fn make_text(app: &AppHandle, text: String) -> Result<String, String> {
 // WebView2 window creation must run off the UI thread to avoid deadlocking the event loop.
 #[tauri::command(async)]
 pub fn pin_from_clipboard(app: AppHandle) -> Result<String, String> {
-    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    if let Ok(image) = cb.get_image() {
+    if let Some(image) = crate::clipboard::read_image() {
         let w = u32::try_from(image.width).map_err(|_| "图片过大")?;
         let h = u32::try_from(image.height).map_err(|_| "图片过大")?;
         let (x, y, win_w, win_h) = fit_initial_pin_rect(&app, w, h);
         return create_image_pin_sized(
             &app,
-            image.bytes.into_owned(),
+            image.rgba,
             w,
             h,
             PinGeometry { x, y, width: win_w, height: win_h },
