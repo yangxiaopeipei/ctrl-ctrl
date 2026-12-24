@@ -248,7 +248,7 @@ unsafe fn set_swca_acrylic(hwnd: HWND, enable: bool, dark: bool) -> bool {
     let Some(func) = *FN.get_or_init(|| {
         let user32 = LoadLibraryW(w!("user32.dll")).ok()?;
         let proc = GetProcAddress(user32, s!("SetWindowCompositionAttribute"))?;
-        Some(std::mem::transmute::<_, SetWcaFn>(proc))
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, SetWcaFn>(proc))
     }) else {
         return false;
     };

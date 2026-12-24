@@ -477,7 +477,7 @@ pub async fn translate_blocks(cfg: Config, blocks: Vec<String>, provider: String
                         if provider == "google" {
                             clear_google_cooldown(GOOGLE_BATCH_T_ID);
                         }
-                        for ((idx, src, lang), (trans, detected)) in group.into_iter().zip(items.into_iter()) {
+                        for ((idx, src, lang), (trans, detected)) in group.into_iter().zip(items) {
                             let mut cached_res = empty(trans.clone());
                             cached_res.provider = provider.clone();
                             cached_res.detected = detected;
