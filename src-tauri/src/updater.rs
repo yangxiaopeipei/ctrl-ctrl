@@ -1,6 +1,7 @@
 //! Self-contained GitHub Releases updater with SHA-256 verification.
 //!
-//! Supports both NSIS installer upgrades (downloads verified setup exe and launches it)
+//! Supports both NSIS installer upgrades (downloads verified setup exe and launches
+//! it with `/P /UPDATE /R` for passive in-place overwrite upgrade + auto-relaunch)
 //! and portable upgrades (downloads verified portable zip, extracts `CtrlCtrl.exe`,
 //! atomically swaps the running binary via Windows rename-in-place, and relaunches).
 
@@ -737,8 +738,12 @@ fn move_file_replace(from: &Path, to: &Path, write_through: bool) -> Result<(), 
         .map_err(|e| format!("替换文件失败: {e}"))
 }
 
+/// Passive (`/P`), in-place overwrite without uninstalling (`/UPDATE`),
+/// and auto-relaunch after success (`/R`) flags supported by Tauri's NSIS script.
+const NSIS_UPDATE_ARGS: &[&str] = &["/P", "/UPDATE", "/R"];
+
 fn launch_nsis_installer(installer: &Path) -> Result<(), String> {
-    match Command::new(installer).spawn() {
+    match Command::new(installer).args(NSIS_UPDATE_ARGS).spawn() {
         Ok(_) => Ok(()),
         Err(e) if e.raw_os_error() == Some(740) => {
             // ERROR_ELEVATION_REQUIRED: delegate to ShellExecuteW so UAC prompt is shown cleanly.
@@ -747,12 +752,17 @@ fn launch_nsis_installer(installer: &Path) -> Result<(), String> {
             use windows::Win32::UI::Shell::ShellExecuteW;
             use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
             let file_w: Vec<u16> = installer.as_os_str().encode_wide().chain(Some(0)).collect();
+            let params_w: Vec<u16> = NSIS_UPDATE_ARGS
+                .join(" ")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
             let res = unsafe {
                 ShellExecuteW(
                     None,
                     w!("open"),
                     PCWSTR(file_w.as_ptr()),
-                    PCWSTR::null(),
+                    PCWSTR(params_w.as_ptr()),
                     PCWSTR::null(),
                     SW_SHOWNORMAL,
                 )
@@ -1245,5 +1255,11 @@ mod tests {
         // Non-MZ payload is rejected.
         let bad = build_test_zip(&[("CtrlCtrl.exe", &[0u8; 100], false)]);
         assert!(extract_exe_from_zip(&bad).is_err());
+    }
+
+    #[test]
+    fn nsis_update_args_enable_passive_overwrite_and_relaunch() {
+        assert_eq!(NSIS_UPDATE_ARGS, &["/P", "/UPDATE", "/R"]);
+        assert!(NSIS_UPDATE_ARGS.iter().all(|a| !a.chars().any(char::is_whitespace)));
     }
 }

@@ -2186,7 +2186,7 @@ export default function Settings() {
                             <span>
                               {isPortable
                                 ? "便携版将下载压缩包、校验 SHA-256 后原地替换并自动重启"
-                                : "安装版将下载安装程序、校验 SHA-256 后启动升级向导"}
+                                : "安装版将下载安装程序、校验 SHA-256 后自动覆盖升级并重启"}
                               {upd.asset_size ? ` · ${formatBytes(upd.asset_size)}` : ""}
                               {isSkipped && <span className="ready-tag warn" style={{ marginLeft: 8 }}>已忽略提醒</span>}
                             </span>
@@ -2198,7 +2198,7 @@ export default function Settings() {
                               : phase === "installing"
                                 ? isPortable
                                   ? "已替换新版程序，正在重启 Ctrl Ctrl…"
-                                  : "已启动 NSIS 安装程序，当前应用即将退出…"
+                                  : "正在覆盖安装新版本，完成后将自动重启…"
                                 : phase === "error"
                                   ? <span className="about-tip err">{updateState?.error || "检查或更新失败"}</span>
                                   : `从 GitHub Releases 检查新版本并校验 SHA-256，复用当前代理设置${updateState?.last_checked_ms ? ` · 上次检查 ${formatDate(updateState.last_checked_ms)}` : ""}`

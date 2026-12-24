@@ -1545,12 +1545,12 @@ export default function SearchView({
               : updateState.phase === "installing"
                 ? isPortable
                   ? "已替换新版程序，即将自动重启…"
-                  : "已启动 NSIS 安装向导，当前应用即将退出…"
+                  : "正在覆盖安装新版本，完成后将自动重启…"
                 : [
                     summary ||
                       (isPortable
                         ? "便携版校验 SHA-256 后自动替换重启"
-                        : "安装版校验 SHA-256 后启动升级向导"),
+                        : "安装版校验 SHA-256 后自动覆盖升级并重启"),
                     upd.asset_size ? formatBytes(upd.asset_size) : "",
                   ]
                     .filter(Boolean)
