@@ -7,7 +7,7 @@
 **双击 `Ctrl` 毫秒唤起的 Windows 极速全能效率启动器**
 
 基于 **Tauri 2 + React + TypeScript + Rust**，本地优先存储，无广告无遥测。<br/>
-默认采用复古米白 PBT 键帽配色（内置极简浅白与深炭键帽随时切换），结合 Windows 11 原生圆角与 1px 硬件细描边。
+内置键帽（象牙白 / 炭岩黑）、Windows 11 Pro（云瓷蓝 / 深海蓝）与玻璃亚克力（晨雾白 / 暮烟灰）三大主题系列，支持按系列跟随系统深浅色，结合 Windows 11 原生圆角与亚克力毛玻璃质感。
 
 [![CI](https://github.com/yangxiaopeipei/ctrl-ctrl/actions/workflows/ci.yml/badge.svg)](https://github.com/yangxiaopeipei/ctrl-ctrl/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yangxiaopeipei/ctrl-ctrl?include_prereleases&label=Release)](https://github.com/yangxiaopeipei/ctrl-ctrl/releases)
@@ -80,7 +80,7 @@
 > **Windows SmartScreen 提示**：由于开源个人项目暂未购买商业代码签名证书，首次运行安装包或可执行文件时 Windows 可能弹出「Windows 已保护你的电脑」提示。所有正式版本均由本仓库 [GitHub Actions](https://github.com/yangxiaopeipei/ctrl-ctrl/actions/workflows/release.yml) 从公开源码自动编译，你可以核对发行页附带的 `SHA256SUMS.txt` 后点击「更多信息 → 仍要运行」，或直接按下方步骤从源码自行编译：
 >
 > ```powershell
-> Get-FileHash .\CtrlCtrl_0.1.2_x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\CtrlCtrl_0.1.3_x64-setup.exe -Algorithm SHA256
 > ```
 
 ## 快捷键与指令

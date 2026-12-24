@@ -7,7 +7,7 @@
 **An ultra-fast, local-first all-in-one productivity launcher for Windows — summoned by double-tapping `Ctrl`.**
 
 Built with **Tauri 2 + React + TypeScript + Rust**.<br/>
-Featuring a retro PBT keycap theme (plus minimal light and obsidian dark themes), Windows 11 native rounded corners, and 1px hardware borders.
+Featuring 3 theme families — Retro Keycap, Windows 11 Pro, and Liquid Glass acrylic (6 light/dark skins with per-family system sync), Windows 11 native rounded corners, and DWM backdrop blur.
 
 [![CI](https://github.com/yangxiaopeipei/ctrl-ctrl/actions/workflows/ci.yml/badge.svg)](https://github.com/yangxiaopeipei/ctrl-ctrl/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yangxiaopeipei/ctrl-ctrl?include_prereleases&label=Release)](https://github.com/yangxiaopeipei/ctrl-ctrl/releases)
