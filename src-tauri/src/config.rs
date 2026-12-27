@@ -15,14 +15,33 @@ pub struct WebSearch {
     pub url: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiProvider {
     pub id: String,
     pub name: String,
     pub base_url: String,
     pub api_key: String,
+    /// Legacy single model field kept for backwards compatibility & automatic migration.
     pub model: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiTranslateService {
+    pub id: String,
+    /// Display name shown in Settings, TranslatePopup and screenshot translation (editable).
+    pub name: String,
+    /// References an AiProvider.id configured under "AI 服务".
+    pub provider_id: String,
+    /// Model ID under the linked AI provider (e.g. "gemini-2.5-flash").
+    pub model: String,
+    /// Preset mode: smart | literal | technical | business | polish | custom
+    pub mode: String,
+    /// HapiGo-style System Role (角色描述) used in custom mode.
+    pub system_prompt: String,
+    /// HapiGo-style Prompt template supporting `{text}`, `{fromLang}`, `{toLang}`.
+    pub custom_prompt: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,12 +127,13 @@ pub struct Config {
     pub web_searches: Vec<WebSearch>,
 
     pub ai_providers: Vec<AiProvider>,
+    pub ai_translate_services: Vec<AiTranslateService>,
     pub ai_translate_provider: String,
     pub ai_mode: String,
     pub ai_trigger: String,
     pub ai_custom_prompt: String,
     pub ocr_ai_provider: String,
-    /// Enabled providers in display order: google / bing / volcengine / baidu / youdao / deepl / deeplx / ai
+    /// Enabled providers in display order: google / bing / volcengine / baidu / youdao / deepl / deeplx / ai:<service_id>
     pub translate_providers: Vec<String>,
     pub translate_target: String,
     pub google_base: String,
@@ -219,6 +239,7 @@ impl Default for Config {
                 ws("wiki", "维基百科", "https://zh.wikipedia.org/w/index.php?search={query}"),
             ],
             ai_providers: vec![],
+            ai_translate_services: vec![],
             ai_translate_provider: String::new(),
             ai_mode: "smart".into(),
             ai_trigger: "auto".into(),
