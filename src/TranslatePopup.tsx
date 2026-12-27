@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, errText, PROVIDER_META, providerReady } from "./api";
+import { allTranslateProviderKeys, api, errText, isAiTranslateId, providerDisplayMeta, providerReady, resolveAiEngine } from "./api";
 import type { Clip, Config, TranslateResult } from "./api";
-import { AiTranslationFooterMeta, AiTranslationHeaderControls, useAiTranslation } from "./AiTranslation";
+import { AiTranslationFooterMeta, AiTranslationHeaderControls, useAiTranslations } from "./AiTranslation";
 import { ProviderIcon } from "./ProviderIcon";
 import {
   ArrowRightIcon,
@@ -182,14 +182,11 @@ export default function TranslatePopup() {
     () => (config ? config.translate_providers.filter((p) => providerReady(p, config)) : []),
     [config],
   );
-  const allProviders = useMemo(() => {
-    const base = config?.translate_providers ?? ["google", "bing", "baidu", "youdao", "deepl"];
-    return [...base, ...Object.keys(PROVIDER_META).filter((p) => !base.includes(p))];
-  }, [config]);
+  const allProviders = useMemo(() => allTranslateProviderKeys(config), [config]);
+  const activeAiKeys = useMemo(() => providers.filter(isAiTranslateId), [providers]);
 
   const text = rawText.trim();
-  const ai = useAiTranslation(config, text, to, providers.includes("ai"), showSeq);
-  const service = config?.ai_providers.find((p) => p.id === config.ai_translate_provider);
+  const ai = useAiTranslations(config, activeAiKeys, text, to, showSeq);
 
   useEffect(() => {
     if (text) return;
@@ -239,12 +236,12 @@ export default function TranslatePopup() {
     let alive = true;
     const controller = new AbortController();
     providerBatch.current = controller;
-    setResults(Object.fromEntries(providers.filter((p) => p !== "ai").map((p) => [p, { loading: true }])));
+    setResults(Object.fromEntries(providers.filter((p) => !isAiTranslateId(p)).map((p) => [p, { loading: true }])));
     const delay = instantRef.current ? 30 : 500;
     instantRef.current = false;
     const t = setTimeout(() => {
       for (const p of providers) {
-        if (p === "ai") continue;
+        if (isAiTranslateId(p)) continue;
         api
           .translate(text, p, to, controller.signal)
           .then((r) => alive && batchSeqRef.current === seq && setResults((s) => ({ ...s, [p]: { loading: false, result: r } })))
@@ -296,23 +293,33 @@ export default function TranslatePopup() {
       cancelAnimationFrame(raf);
       obs.disconnect();
     };
-  }, [syncWindowSize, text, results, ai.text, ai.loading, ai.error, ai.meta, ai.trigger, dictOpen, pickerOpen, sourceExpanded, showSeq]);
+  }, [syncWindowSize, text, results, ai.controls, ai.trigger, dictOpen, pickerOpen, sourceExpanded, showSeq]);
+
+  const getCompletedText = useCallback(
+    (p: string | undefined) => {
+      if (!p) return undefined;
+      if (isAiTranslateId(p)) {
+        const ctrl = ai.get(p);
+        return ctrl?.complete && ctrl.text ? ctrl.text : undefined;
+      }
+      return results[p]?.result?.text;
+    },
+    [ai, results],
+  );
 
   const safeIdx = activeProvIdx < providers.length ? activeProvIdx : 0;
   const activeProv = providers[safeIdx];
-  const activeResult = activeProv === "ai" ? (ai.complete ? ai.text : undefined) : activeProv ? results[activeProv]?.result?.text : undefined;
+  const activeResult = getCompletedText(activeProv);
   const fallbackResult = useMemo(() => {
     if (activeResult) return activeResult;
     for (const p of providers) {
-      const value = p === "ai" ? (ai.complete ? ai.text : undefined) : results[p]?.result?.text;
+      const value = getCompletedText(p);
       if (value) return value;
     }
     return undefined;
-  }, [activeProv, activeResult, ai.text, ai.complete, providers, results]);
+  }, [activeResult, getCompletedText, providers]);
 
-  const fallbackProvider = activeResult ? activeProv : providers.find((p) =>
-    p === "ai" ? ai.complete && !!ai.text : !!results[p]?.result?.text,
-  );
+  const fallbackProvider = activeResult ? activeProv : providers.find((p) => !!getCompletedText(p));
 
   const detectedCode = useMemo(() => {
     const curDet = activeProv ? results[activeProv]?.result?.detected : null;
@@ -375,9 +382,10 @@ export default function TranslatePopup() {
       const nextCfg: Config = { ...config, translate_providers: nextList };
       instantRef.current = true;
       setConfig(nextCfg);
+      const label = providerDisplayMeta(p, config).name;
       api
         .updateConfig({ translate_providers: nextList })
-        .then(() => notify(`${enabled ? "已停用" : "已启用"} ${PROVIDER_META[p]?.name ?? p}`))
+        .then(() => notify(`${enabled ? "已停用" : "已启用"} ${label}`))
         .catch((e) => notify(errText(e)));
     },
     [config, notify],
@@ -396,7 +404,7 @@ export default function TranslatePopup() {
           setPickerOpen(false);
           return;
         }
-        ai.cancel();
+        ai.cancelAll();
         api.hide();
         return;
       }
@@ -425,7 +433,7 @@ export default function TranslatePopup() {
       if (e.altKey && /^[1-9]$/.test(e.key)) {
         const idx = Number(e.key) - 1;
         const p = providers[idx];
-        const value = p === "ai" ? (ai.complete ? ai.text : undefined) : p ? results[p]?.result?.text : undefined;
+        const value = getCompletedText(p);
         if (value) {
           e.preventDefault();
           setActiveProvIdx(idx);
@@ -468,21 +476,18 @@ export default function TranslatePopup() {
   }, []);
 
   const singleMeta =
-    providers.length === 1 && activeProv
-      ? PROVIDER_META[activeProv] ?? { name: activeProv, short: activeProv[0].toUpperCase(), color: "#6366f1" }
-      : null;
+    providers.length === 1 && activeProv ? providerDisplayMeta(activeProv, config) : null;
 
-  const hasAnyResultState = providers.some((p) =>
-    p === "ai" ? ai.loading || Boolean(ai.text) || Boolean(ai.error) : Boolean(results[p]),
-  );
+  const hasAnyResultState =
+    ai.hasAnyState || providers.some((p) => !isAiTranslateId(p) && Boolean(results[p]));
   const manualWaiting = ai.trigger === "manual" && !hasAnyResultState;
 
   const runAllManual = useCallback(() => {
     instantRef.current = true;
     manualRequestRef.current = { text, to };
     setManualRun((n) => n + 1);
-    if (providers.includes("ai")) ai.run();
-  }, [text, to, providers, ai]);
+    if (activeAiKeys.length > 0) ai.runAll(true);
+  }, [text, to, activeAiKeys.length, ai]);
 
   return (
     <div className={`trp-viewport${altHeld ? " alt-held" : ""}`}>
@@ -525,8 +530,8 @@ export default function TranslatePopup() {
             >
               {singleMeta && activeProv ? (
                 <>
-                  <ProviderIcon provider={activeProv} size={13} />
-                  <span>{singleMeta.name.replace(/翻译$/, "").trim()}</span>
+                  <ProviderIcon provider={activeProv} hint={singleMeta.iconHint} size={13} />
+                  <span>{isAiTranslateId(activeProv) ? singleMeta.name : singleMeta.name.replace(/翻译$/, "").trim()}</span>
                 </>
               ) : (
                 <span>{providers.length > 0 ? `引擎 ${providers.length}/${allProviders.length}` : "配置引擎"}</span>
@@ -553,7 +558,7 @@ export default function TranslatePopup() {
                 </div>
                 <div className="trp-prov-list">
                   {allProviders.map((p) => {
-                    const m = PROVIDER_META[p] ?? { name: p, short: p[0].toUpperCase(), color: "#6366f1" };
+                    const m = providerDisplayMeta(p, config);
                     const ready = config ? providerReady(p, config) : p === "google" || p === "bing";
                     const isEnabled = ready && providers.includes(p);
                     return (
@@ -561,10 +566,12 @@ export default function TranslatePopup() {
                         key={p}
                         type="button"
                         className={`trp-prov-row${isEnabled ? " active" : ""}${!ready ? " unconfigured" : ""}`}
+                        title={m.subtitle ? `${m.name} · ${m.subtitle}` : m.name}
                         onClick={() => toggleProvider(p)}
                       >
-                        <ProviderIcon provider={p} size={15} />
+                        <ProviderIcon provider={p} hint={m.iconHint} size={15} />
                         <span className="trp-prov-name">{m.name}</span>
+                        {m.subtitle && <span className="trp-prov-sub">{m.subtitle}</span>}
                         <span className={`trp-prov-badge${ready ? (isEnabled ? " ready" : " idle") : " setup"}`}>
                           {isEnabled ? "已启用" : ready ? "启用" : "去配置 →"}
                         </span>
@@ -627,7 +634,7 @@ export default function TranslatePopup() {
                 className="cbp-icon-btn"
                 title="隐藏翻译窗口 (Esc)"
                 aria-label="隐藏窗口"
-                onClick={() => { ai.cancel(); void api.hide(); }}
+                onClick={() => { ai.cancelAll(); void api.hide(); }}
               >
                 <XIcon size={13.5} />
               </button>
@@ -732,9 +739,15 @@ export default function TranslatePopup() {
           text && (
             <div className={`trp-card trp-list-card${providers.length === 1 ? " single" : ""}`}>
               {providers.map((p, idx) => {
-                const m = PROVIDER_META[p] ?? { name: p, short: p[0].toUpperCase(), color: "#6366f1" };
-                const st = p === "ai" ? { loading: ai.loading, error: ai.error } : results[p];
-                const r = p === "ai" ? (ai.text ? { text: ai.text, dict: [], phonetic: null, detected: null } : undefined) : results[p]?.result;
+                const isAi = isAiTranslateId(p);
+                const m = providerDisplayMeta(p, config);
+                const aiCtrl = isAi ? ai.get(p) : undefined;
+                const resolvedAi = isAi ? resolveAiEngine(p, config) : null;
+                const st = isAi ? (aiCtrl ? { loading: aiCtrl.loading, error: aiCtrl.error } : undefined) : results[p];
+                const r = isAi
+                  ? (aiCtrl?.text ? { text: aiCtrl.text, dict: [], phonetic: null, detected: null } : undefined)
+                  : results[p]?.result;
+                const aiIdleManual = isAi && ai.trigger === "manual" && aiCtrl && !aiCtrl.loading && !aiCtrl.text && !aiCtrl.error;
                 const isActive = providers.length > 1 && idx === safeIdx;
                 const showAllDict = !!dictOpen[p];
                 const dictSlice = r ? (showAllDict ? r.dict : r.dict.slice(0, 3)) : [];
@@ -746,17 +759,20 @@ export default function TranslatePopup() {
                   >
                     <div className="trp-row-head">
                       <div className="trp-row-title">
-                        <ProviderIcon provider={p} size={14} />
-                        <span className="trp-row-name">{m.name.replace(/翻译$/, "").trim()}</span>
-                        {p === "ai" && service && (
-                          <span className="trp-model-tag" title={`${service.name} · ${service.model}`}>
-                            {service.model}
+                        <ProviderIcon provider={p} hint={m.iconHint} size={14} />
+                        <span className="trp-row-name">{isAi ? m.name : m.name.replace(/翻译$/, "").trim()}</span>
+                        {isAi && resolvedAi?.effectiveModel && (
+                          <span
+                            className="trp-model-tag"
+                            title={[resolvedAi.provider?.name, resolvedAi.effectiveModel].filter(Boolean).join(" · ")}
+                          >
+                            {resolvedAi.effectiveModel}
                           </span>
                         )}
                         {r?.phonetic && <span className="trp-phonetic-inline">/{r.phonetic}/</span>}
                       </div>
                       <div className="trp-card-tools" onClick={(e) => e.stopPropagation()}>
-                        {p === "ai" && <AiTranslationHeaderControls ai={ai} />}
+                        {isAi && aiCtrl && <AiTranslationHeaderControls ai={aiCtrl} />}
                         {idx < 9 && providers.length > 1 && (
                           <kbd className="trp-alt-kbd row-kbd">Alt+{idx + 1}</kbd>
                         )}
@@ -786,8 +802,12 @@ export default function TranslatePopup() {
                     </div>
 
                     <div className="trp-row-body">
-                      {!st && ai.trigger === "manual" && p !== "ai" && (
-                        <button type="button" className="tr-retry-btn" onClick={() => runProvider(p, text, to)}>
+                      {((!st && ai.trigger === "manual" && !isAi) || aiIdleManual) && (
+                        <button
+                          type="button"
+                          className="tr-retry-btn"
+                          onClick={() => (isAi ? aiCtrl?.run(true) : runProvider(p, text, to))}
+                        >
                           开始翻译
                         </button>
                       )}
@@ -802,7 +822,7 @@ export default function TranslatePopup() {
                           <button
                             type="button"
                             className="tr-retry-btn"
-                            onClick={() => (p === "ai" ? ai.run() : runProvider(p, text, to))}
+                            onClick={() => (isAi ? aiCtrl?.run(true) : runProvider(p, text, to))}
                           >
                             <RefreshIcon size={12} /> 重试
                           </button>
@@ -845,7 +865,7 @@ export default function TranslatePopup() {
                           </>
                         );
                       })()}
-                      {p === "ai" && <AiTranslationFooterMeta ai={ai} />}
+                      {isAi && aiCtrl && <AiTranslationFooterMeta ai={aiCtrl} />}
                     </div>
                   </div>
                 );
@@ -890,7 +910,7 @@ export default function TranslatePopup() {
               onClick={() => copy(fallbackResult)}
             >
               <CopyIcon size={13} />
-              <span>{fallbackProvider && fallbackProvider !== activeProv ? `复制 ${PROVIDER_META[fallbackProvider]?.name ?? fallbackProvider} 译文` : "复制译文"}</span>
+              <span>{fallbackProvider && fallbackProvider !== activeProv ? `复制 ${providerDisplayMeta(fallbackProvider, config).name} 译文` : "复制译文"}</span>
               <kbd>Enter</kbd>
             </button>
           </div>

@@ -1,18 +1,32 @@
 import { useId } from "react";
-import { PROVIDER_META } from "./api";
+import { isAiTranslateId, PROVIDER_META } from "./api";
 
 interface ProviderIconProps {
   provider: string;
   size?: number;
   className?: string;
+  hint?: string;
+}
+
+function aiAccent(hint?: string): string | null {
+  if (!hint) return null;
+  const h = hint.toLowerCase();
+  if (/\bgemini\b|google|generativelanguage/.test(h)) return "#4285F4";
+  if (/\bclaude\b|anthropic/.test(h)) return "#D97757";
+  if (/deepseek/.test(h)) return "#4D6BFE";
+  if (/qwen|dashscope|通义|千问/.test(h)) return "#615CED";
+  if (/ollama|llama|mistral|local/.test(h)) return "#64748B";
+  if (/openai|\bgpt\b|\bo1\b|\bo3\b|\bo4\b/.test(h)) return "var(--brand-chatgpt, #10A37F)";
+  return null;
 }
 
 /** Official vendor brand logo for each translation engine. */
-export function ProviderIcon({ provider, size = 16, className }: ProviderIconProps) {
+export function ProviderIcon({ provider, size = 16, className, hint }: ProviderIconProps) {
   const uid = useId();
   const cls = className ? `provider-icon ${className}` : "provider-icon";
+  const kind = isAiTranslateId(provider) ? "ai" : provider;
 
-  switch (provider) {
+  switch (kind) {
     case "google":
       return (
         <svg
@@ -223,7 +237,32 @@ export function ProviderIcon({ provider, size = 16, className }: ProviderIconPro
         </svg>
       );
 
-    case "ai":
+    case "ai": {
+      const accent = aiAccent(hint);
+      const isOpenAiOrGeneric = !accent || accent.includes("brand-chatgpt");
+      if (!isOpenAiOrGeneric) {
+        return (
+          <svg
+            className={cls}
+            data-provider="ai"
+            width={size}
+            height={size}
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              fill={accent}
+              d="M12 2c.65 4.45 3.55 7.35 8 8-4.45.65-7.35 3.55-8 8-.65-4.45-3.55-7.35-8-8 4.45-.65 7.35-3.55 8-8Z"
+            />
+            <path
+              fill={accent}
+              fillOpacity="0.6"
+              d="M19.2 14.2c.32 1.85 1.45 2.98 3.3 3.3-1.85.32-2.98 1.45-3.3 3.3-.32-1.85-1.45-2.98-3.3-3.3 1.85-.32 2.98-1.45 3.3-3.3Z"
+            />
+          </svg>
+        );
+      }
       return (
         <svg
           className={cls}
@@ -240,6 +279,7 @@ export function ProviderIcon({ provider, size = 16, className }: ProviderIconPro
           />
         </svg>
       );
+    }
 
     default: {
       const meta = PROVIDER_META[provider];

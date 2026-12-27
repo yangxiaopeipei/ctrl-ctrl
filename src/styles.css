@@ -4748,7 +4748,17 @@ html[data-window="translate"] {
 
 .trp-prov-name {
   flex: 1;
+  min-width: 0;
   font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.trp-prov-sub {
+  font-size: 10.5px;
+  color: var(--fg-3);
+  font-family: var(--font-mono, inherit);
+  max-width: 112px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

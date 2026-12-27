@@ -166,6 +166,27 @@ export interface AiProvider {
   model: string;
 }
 
+export interface AiTranslateService {
+  id: string;
+  name: string;
+  provider_id: string;
+  model: string;
+  mode: string;
+  system_prompt: string;
+  custom_prompt: string;
+}
+
+export const AI_ENGINE_PREFIX = "ai:";
+export const BUILTIN_TRANSLATE_PROVIDERS = [
+  "google",
+  "bing",
+  "volcengine",
+  "baidu",
+  "youdao",
+  "deepl",
+  "deeplx",
+] as const;
+
 export const AI_MODES: Record<string, string> = {
   smart: "智能翻译", literal: "精准直译", technical: "专业技术",
   business: "商务办公", polish: "润色改写", custom: "自定义",
@@ -175,7 +196,78 @@ export const magpieBaseUrl = () => invoke<string>("magpie_base_url");
 export const aiModels = (provider: AiProvider) => invoke<string[]>("ai_models", { provider });
 export const aiTest = (provider: AiProvider) => invoke<string>("ai_test", { provider });
 
-export function startAiTranslation(text: string, target: string, mode: string, onDelta: (delta: string) => void) {
+export function isAiTranslateId(id: string): boolean {
+  return id === "ai" || id.startsWith(AI_ENGINE_PREFIX);
+}
+
+export function aiEngineIdFromProviderKey(key: string): string | null {
+  if (key.startsWith(AI_ENGINE_PREFIX)) return key.slice(AI_ENGINE_PREFIX.length);
+  if (key === "ai") return "";
+  return null;
+}
+
+export function aiProviderKey(engineId: string): string {
+  return `${AI_ENGINE_PREFIX}${engineId}`;
+}
+
+export interface ResolvedAiEngine {
+  engine: AiTranslateService | null;
+  provider: AiProvider | null;
+  displayName: string;
+  effectiveModel: string;
+  effectiveMode: string;
+  systemPrompt: string;
+  customPrompt: string;
+  ready: boolean;
+  iconHint: string;
+}
+
+export function resolveAiEngine(key: string, config: Config | null | undefined): ResolvedAiEngine {
+  const services = config?.ai_translate_services ?? [];
+  const providers = config?.ai_providers ?? [];
+  const serviceId = aiEngineIdFromProviderKey(key);
+  let service: AiTranslateService | null = null;
+  if (serviceId) {
+    service = services.find((s) => s.id === serviceId) ?? null;
+  } else if (key === "ai") {
+    service =
+      (config?.ai_translate_provider
+        ? services.find((s) => s.provider_id === config.ai_translate_provider)
+        : undefined) ??
+      services[0] ??
+      null;
+  }
+
+  const providerId = service ? service.provider_id : (key === "ai" ? config?.ai_translate_provider ?? "" : "");
+  const provider = providerId ? providers.find((p) => p.id === providerId) ?? null : null;
+  const effectiveModel = service?.model?.trim() || provider?.model?.trim() || "";
+  const effectiveMode = service?.mode?.trim() || config?.ai_mode || "smart";
+  const systemPrompt = service?.system_prompt ?? "";
+  const customPrompt = service ? (service.custom_prompt ?? "") : (config?.ai_custom_prompt ?? "");
+  const displayName = service?.name?.trim() || effectiveModel || provider?.name?.trim() || "AI 翻译";
+  const ready = Boolean((service || key === "ai") && provider && provider.base_url.trim() && effectiveModel);
+  const iconHint = [service?.name, provider?.name, provider?.base_url, effectiveModel].filter(Boolean).join(" ");
+
+  return {
+    engine: service,
+    provider,
+    displayName,
+    effectiveModel,
+    effectiveMode,
+    systemPrompt,
+    customPrompt,
+    ready,
+    iconHint,
+  };
+}
+
+export function startAiTranslation(
+  text: string,
+  target: string,
+  mode: string,
+  onDelta: (delta: string) => void,
+  engineId?: string | null,
+) {
   const requestId = crypto.randomUUID();
   let cancelled = false;
   let running = false;
@@ -188,7 +280,13 @@ export function startAiTranslation(text: string, target: string, mode: string, o
     try {
       if (cancelled) throw new Error("翻译已取消");
       running = true;
-      return await invoke<string>("ai_translate", { requestId, text, target, mode });
+      return await invoke<string>("ai_translate", {
+        requestId,
+        text,
+        target,
+        mode,
+        engineId: engineId?.trim() || null,
+      });
     } finally {
       running = false;
       unlisten();
@@ -278,6 +376,7 @@ export interface Config {
   shell_cwd: string;
   web_searches: WebSearch[];
   ai_providers: AiProvider[];
+  ai_translate_services?: AiTranslateService[];
   ai_translate_provider: string;
   ai_mode: string;
   ai_trigger: string;
@@ -484,10 +583,55 @@ export function visionReady(c: Config): boolean {
   }
 }
 
+export interface ProviderDisplayMeta extends ProviderMeta {
+  subtitle?: string;
+  iconHint?: string;
+}
+
+export function allTranslateProviderKeys(config: Config | null | undefined): string[] {
+  const aiKeys = (config?.ai_translate_services ?? []).map((s) => aiProviderKey(s.id));
+  const knownKeys: string[] = [
+    ...BUILTIN_TRANSLATE_PROVIDERS,
+    ...(aiKeys.length > 0 ? aiKeys : ["ai"]),
+  ];
+  const knownSet = new Set(knownKeys);
+  const configured = config?.translate_providers ?? ["google", "bing", "baidu", "youdao", "deepl"];
+  const ordered: string[] = [];
+  for (const key of configured) {
+    if (knownSet.has(key) && !ordered.includes(key)) ordered.push(key);
+  }
+  for (const key of knownKeys) {
+    if (!ordered.includes(key)) ordered.push(key);
+  }
+  return ordered;
+}
+
+export function providerDisplayMeta(p: string, config: Config | null | undefined): ProviderDisplayMeta {
+  if (isAiTranslateId(p)) {
+    const resolved = resolveAiEngine(p, config);
+    const short = resolved.displayName.slice(0, 2).toUpperCase() || "AI";
+    const subtitle = [
+      resolved.provider?.name && resolved.provider.name !== resolved.displayName ? resolved.provider.name : "",
+      resolved.effectiveModel,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    return {
+      name: resolved.displayName,
+      short,
+      color: "#10a37f",
+      subtitle: subtitle || undefined,
+      iconHint: resolved.iconHint,
+    };
+  }
+  return PROVIDER_META[p] ?? { name: p, short: p.slice(0, 1).toUpperCase(), color: "#6366f1" };
+}
+
 export function providerReady(p: string, c: Config): boolean {
+  if (isAiTranslateId(p)) {
+    return resolveAiEngine(p, c).ready;
+  }
   switch (p) {
-    case "ai":
-      return c.ai_providers.some((v) => v.id === c.ai_translate_provider && v.base_url.trim() && v.model.trim());
     case "google":
     case "bing":
       return true;

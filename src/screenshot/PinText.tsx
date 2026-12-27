@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { api, errText, PROVIDER_META, providerReady, visionReady, startAiTranslation } from "../api";
+import { aiEngineIdFromProviderKey, api, errText, isAiTranslateId, providerDisplayMeta, providerReady, resolveAiEngine, visionReady, startAiTranslation } from "../api";
 import { ProviderIcon } from "../ProviderIcon";
 import type { Config, TranslateResult } from "../api";
 import { CopyIcon, FloatPinIcon, RefreshIcon, XIcon } from "../ui";
@@ -310,7 +310,7 @@ export default function PinText({
         setProvider((prev) =>
           prev && c.translate_providers.includes(prev) && providerReady(prev, c)
             ? prev
-            : c.translate_providers.find((p) => providerReady(p, c) && (p !== "ai" || c.ai_trigger !== "manual"))
+            : c.translate_providers.find((p) => providerReady(p, c) && (!isAiTranslateId(p) || c.ai_trigger !== "manual"))
               || c.translate_providers.find((p) => providerReady(p, c)) || "",
         );
       })
@@ -412,20 +412,37 @@ export default function PinText({
   }, [ocr, activeBoxes, effectiveText, granularity]);
 
   const effectiveTarget = screenshotTarget(effectiveText, target);
+  const readyAiProviders = useMemo(() => readyProviders.filter(isAiTranslateId), [readyProviders]);
   const [approvedAi, setApprovedAi] = useState("");
   const aiKey = JSON.stringify([pinId, effectiveText, effectiveTarget, compareAll, granularity]);
-  const aiWaiting = config?.ai_trigger === "manual" && readyProviders.includes("ai") &&
-    (compareAll || provider === "ai") && approvedAi !== aiKey;
+  const aiWaiting = config?.ai_trigger === "manual" && readyAiProviders.length > 0 &&
+    (compareAll || isAiTranslateId(provider)) && approvedAi !== aiKey;
   useEffect(() => setApprovedAi(""), [aiKey, mode, provider]);
 
   // Single-engine block-aligned translation.
   const prevTransKey = useRef("");
   const completedBatches = useRef<{ key: string; output: string[] }>({ key: "", output: [] });
-  const aiProvider = config?.ai_providers.find((item) => item.id === config.ai_translate_provider);
-  const aiCredential = provider === "ai" ? aiProvider?.api_key : undefined;
+  const selectedAi = isAiTranslateId(provider) ? resolveAiEngine(provider, config) : null;
+  const aiCredential = selectedAi?.provider?.api_key;
   const previousCredential = useRef(aiCredential);
-  const sourceKey = JSON.stringify([pinId, provider, effectiveTarget, granularity, sources,
-    provider === "ai" ? [config?.ai_translate_provider, config?.ai_mode, config?.ai_custom_prompt, aiProvider?.base_url, aiProvider?.model] : null]);
+  const sourceKey = JSON.stringify([
+    pinId,
+    provider,
+    effectiveTarget,
+    granularity,
+    sources,
+    selectedAi
+      ? [
+          selectedAi.engine?.id ?? "",
+          selectedAi.provider?.id ?? "",
+          selectedAi.provider?.base_url ?? "",
+          selectedAi.effectiveModel,
+          selectedAi.effectiveMode,
+          selectedAi.systemPrompt,
+          selectedAi.customPrompt,
+        ]
+      : null,
+  ]);
   const transKey = JSON.stringify([mode, sourceKey, transRetrySeq]);
   useEffect(() => {
     if (previousCredential.current !== aiCredential) {
@@ -449,13 +466,15 @@ export default function PinText({
     let alive = true;
     let settled = false;
     let requestId: string | null = null;
+    const isAi = isAiTranslateId(provider);
+    const engineId = isAi ? (aiEngineIdFromProviderKey(provider) || null) : null;
     setTranslated(null);
     setTranslationBusy(true);
     setTranslationError("");
     const task = translateInBatches(sources, (blocks) => {
       requestId = crypto.randomUUID();
-      return provider === "ai"
-        ? invoke<string[]>("ai_translate_blocks", { blocks, target: effectiveTarget, requestId })
+      return isAi
+        ? invoke<string[]>("ai_translate_blocks", { blocks, target: effectiveTarget, requestId, engineId })
         : invoke<string[]>("translate_blocks", { blocks, provider, to: effectiveTarget, requestId });
     }, () => !alive, completedBatches.current.output, (output) => {
       if (alive && completedBatches.current.key === sourceKey) completedBatches.current.output = output;
@@ -477,13 +496,14 @@ export default function PinText({
       });
     return () => {
       alive = false;
-      if (!settled && requestId) void invoke(provider === "ai" ? "ai_cancel" : "cancel_translate_blocks", { requestId }).catch(() => {});
+      if (!settled && requestId) void invoke(isAi ? "ai_cancel" : "cancel_translate_blocks", { requestId }).catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transKey, compareAll, mode, ocr, provider, readyProviders, aiWaiting, aiCredential]);
 
   // Multi-engine parallel comparison (HapiGo style).
   const compareControllers = useRef(new Map<string, AbortController>());
+  const compareAiTasks = useRef(new Map<string, { cancel: () => void }>());
   useEffect(() => {
     if (mode !== "translate" || !compareAll || !effectiveText.trim() || readyProviders.length === 0) {
       return;
@@ -492,7 +512,7 @@ export default function PinText({
     const src = effectiveText.trim();
     setCompareResults(Object.fromEntries(readyProviders.map((p) => [p, { loading: true }])));
     for (const p of readyProviders) {
-      if (p === "ai") continue;
+      if (isAiTranslateId(p)) continue;
       const controller = new AbortController();
       compareControllers.current.set(p, controller);
       api
@@ -507,31 +527,55 @@ export default function PinText({
     };
   }, [mode, compareAll, effectiveText, effectiveTarget, readyProviders]);
 
-  const [aiRetry, setAiRetry] = useState(0);
+  const runCompareAiProvider = useCallback(
+    (p: string, src: string, targetLang: string, cfg: Config) => {
+      compareAiTasks.current.get(p)?.cancel();
+      const resolved = resolveAiEngine(p, cfg);
+      const engineId = resolved.engine?.id ?? (aiEngineIdFromProviderKey(p) || null);
+      let active = true;
+      const update = (next: CompareState) => {
+        if (active) setCompareResults((s) => ({ ...s, [p]: next }));
+      };
+      update({ loading: true });
+      let partial = "";
+      const task = startAiTranslation(src, targetLang, resolved.effectiveMode, (delta) => {
+        partial += delta;
+        update({ loading: true, partial });
+      }, engineId);
+      const handle = {
+        cancel() {
+          active = false;
+          task.cancel();
+        },
+      };
+      compareAiTasks.current.set(p, handle);
+      task.result
+        .then((text) => update({ loading: false, result: { provider: p, text, detected: null, phonetic: null, dict: [] } }))
+        .catch((e) => update({ loading: false, error: errText(e), partial }));
+    },
+    [],
+  );
+
   useEffect(() => {
-    if (mode !== "translate" || !compareAll || !effectiveText.trim() || !readyProviders.includes("ai") || !config || aiWaiting) return;
-    let alive = true;
-    const update = (ai: CompareState) => {
-      if (alive) setCompareResults((s) => ({ ...s, ai }));
+    if (mode !== "translate" || !compareAll || !effectiveText.trim() || readyAiProviders.length === 0 || !config || aiWaiting) return;
+    const src = effectiveText.trim();
+    for (const p of readyAiProviders) {
+      runCompareAiProvider(p, src, effectiveTarget, config);
+    }
+    const tasks = compareAiTasks.current;
+    return () => {
+      tasks.forEach((task) => task.cancel());
+      tasks.clear();
     };
-    update({ loading: true });
-    let partial = "";
-    const task = startAiTranslation(effectiveText.trim(), effectiveTarget, config.ai_mode, (delta) => {
-      partial += delta;
-      update({ loading: true, partial });
-    });
-    task.result.then((text) => update({ loading: false, result: { provider: "ai", text, detected: null, phonetic: null, dict: [] } }))
-      .catch((e) => update({ loading: false, error: errText(e), partial }));
-    return () => { alive = false; task.cancel(); };
-  }, [mode, compareAll, effectiveText, effectiveTarget, readyProviders, config, aiWaiting, aiRetry]);
+  }, [mode, compareAll, effectiveText, effectiveTarget, readyAiProviders, config, aiWaiting, runCompareAiProvider]);
 
   const retryCompareProvider = (p: string) => {
-    if (p === "ai") {
-      setAiRetry((n) => n + 1);
-      return;
-    }
     const src = effectiveText.trim();
     if (!src) return;
+    if (isAiTranslateId(p)) {
+      if (config) runCompareAiProvider(p, src, effectiveTarget, config);
+      return;
+    }
     compareControllers.current.get(p)?.abort();
     const controller = new AbortController();
     compareControllers.current.set(p, controller);
@@ -1127,20 +1171,22 @@ export default function PinText({
 
                   <div className="pt-eng-strip">
                     {readyProviders.map((p) => {
-                      const m = PROVIDER_META[p] ?? { name: p, short: p[0], color: "#6366f1" };
+                      const m = providerDisplayMeta(p, config);
+                      const label = isAiTranslateId(p) ? m.name : m.name.replace(/翻译$/, "").trim();
                       return (
                         <button
                           key={p}
                           type="button"
                           className={`pt-eng-pill${!compareAll && provider === p ? " active" : ""}`}
+                          title={m.subtitle ? `${m.name} · ${m.subtitle}` : m.name}
                           onClick={() => {
                             exitVision();
                             setCompareAll(false);
                             setProvider(p);
                           }}
                         >
-                          <ProviderIcon provider={p} size={13} />
-                          <span>{m.name.replace(/翻译$/, "").trim()}</span>
+                          <ProviderIcon provider={p} hint={m.iconHint} size={13} />
+                          <span>{label}</span>
                         </button>
                       );
                     })}
@@ -1148,7 +1194,7 @@ export default function PinText({
                       <button
                         type="button"
                         className={`pt-eng-pill${compareAll ? " active" : ""}`}
-                        title="同时调用全部已配置引擎对比译文（HapiGo 聚合风格）"
+                        title="同时调用全部已配置引擎对比译文"
                         onClick={() => {
                           exitVision();
                           setCompareAll((v) => !v);
@@ -1277,13 +1323,13 @@ export default function PinText({
                   ) : compareAll ? (
                     <div className="pt-compare-list">
                       {readyProviders.map((p) => {
-                        const m = PROVIDER_META[p] ?? { name: p, short: p[0], color: "#6366f1" };
+                        const m = providerDisplayMeta(p, config);
                         const st = compareResults[p];
                         return (
                           <div key={p} className="pt-result-card">
                             <div className="pt-card-label">
-                              <span className="pt-card-eng">
-                                <ProviderIcon provider={p} size={14} />
+                              <span className="pt-card-eng" title={m.subtitle ? `${m.name} · ${m.subtitle}` : m.name}>
+                                <ProviderIcon provider={p} hint={m.iconHint} size={14} />
                                 {m.name}
                               </span>
                               <button
@@ -1294,7 +1340,7 @@ export default function PinText({
                                 <CopyIcon size={12} /> 复制
                               </button>
                             </div>
-                            {p === "ai" && aiWaiting ? (
+                            {isAiTranslateId(p) && aiWaiting ? (
                               <button type="button" onClick={() => setApprovedAi(aiKey)}>开始 AI 翻译</button>
                             ) : st?.partial ? (
                               <div className="pt-result-body">{st.partial}</div>
@@ -1542,7 +1588,7 @@ export default function PinText({
                 </option>
                 {readyProviders.map((p) => (
                   <option key={p} value={p}>
-                    {PROVIDER_META[p]?.name ?? p}
+                    {providerDisplayMeta(p, config).name}
                   </option>
                 ))}
                 <option value="__settings__">+ 配置更多翻译引擎…</option>
