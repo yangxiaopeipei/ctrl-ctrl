@@ -18,4 +18,14 @@ test('anonymous HTTPS vision is ready with safe URL and model', () => {
   assert.equal(visionReady({ ...config, vision_api_base: 'http://127.0.0.1:1234/v1' }), true);
   assert.equal(visionReady({ ...config, ocr_ai_provider: 'missing' }), false);
   assert.equal(visionReady({ ...config, vision_api_model: ' ' }), false);
+  assert.equal(
+    visionReady({
+      ...config,
+      vision_api_base: '',
+      vision_api_model: 'gemini-2.5-flash',
+      ocr_ai_provider: 'p1',
+      ai_providers: [{ id: 'p1', base_url: 'http://127.0.0.1:3425/v1' }],
+    }),
+    true,
+  );
 });

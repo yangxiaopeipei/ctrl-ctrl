@@ -1030,7 +1030,7 @@ export default function PinText({
                   <button
                     type="button"
                     className={`pt-push-right${config?.ocr_silent ? " active" : ""}`}
-                    title="开启后，用快捷键截图 OCR 将静默识别并直接复制，不再弹窗（类似 HapiGo）"
+                    title="开启后，用快捷键截图 OCR 将静默识别并直接复制，不再弹窗"
                     onClick={toggleSilentOcr}
                   >
                     {config?.ocr_silent ? "静默:开" : "静默识别"}

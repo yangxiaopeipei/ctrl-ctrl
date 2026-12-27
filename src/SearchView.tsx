@@ -723,7 +723,7 @@ export default function SearchView({
         id: "capture-ocr",
         title: "截图 OCR",
         subtitle: "图文双栏提取文字 · ocr",
-        detail: "支持左图右文校对编辑、实况划选，以及 HapiGo 风格静默复制模式。",
+        detail: "支持左图右文校对编辑、实况划选与静默复制模式。",
         tone: "emerald",
         section: "截图与贴图",
         keys: ["ocr", "识字", "截图 OCR"],

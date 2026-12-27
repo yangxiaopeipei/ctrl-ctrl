@@ -471,7 +471,7 @@ export function deeplxReady(raw: string | undefined): boolean {
 }
 
 export function visionReady(c: Config): boolean {
-  const shared = c.ai_providers.find((p) => p.id === c.ocr_ai_provider);
+  const shared = (c.ai_providers ?? []).find((p) => p.id === c.ocr_ai_provider);
   if (c.ocr_ai_provider && !shared) return false;
   const base = shared?.base_url ?? c.vision_api_base;
   try {

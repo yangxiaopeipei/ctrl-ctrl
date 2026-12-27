@@ -473,19 +473,23 @@ fn vision_endpoint(base: &str) -> Result<(String, bool), String> {
     Ok((url.to_string(), crate::ai::is_loopback(&url)))
 }
 
-fn vision_settings(cfg: &Config, test: bool) -> Result<(String, bool, &str), String> {
+fn vision_settings(cfg: &Config, test: bool) -> Result<(String, bool, &str, &str), String> {
     let (base, key) = if test || cfg.ocr_ai_provider.is_empty() {
         (&cfg.vision_api_base, &cfg.vision_api_key)
     } else {
-        let service = cfg.ai_providers.iter().find(|p| p.id == cfg.ocr_ai_provider)
+        let service = cfg
+            .ai_providers
+            .iter()
+            .find(|p| p.id == cfg.ocr_ai_provider)
             .ok_or("所选视觉 AI 服务已移除，请重新配置")?;
         (&service.base_url, &service.api_key)
     };
     let (url, local) = vision_endpoint(base)?;
-    if cfg.vision_api_model.trim().is_empty() {
+    let model = cfg.vision_api_model.trim();
+    if model.is_empty() {
         return Err("请配置视觉 API 模型".into());
     }
-    Ok((url, local, key.trim()))
+    Ok((url, local, key.trim(), model))
 }
 
 pub fn vision_ready(cfg: &Config) -> bool {
@@ -500,7 +504,7 @@ async fn vision(
     to: Option<&str>,
     test: bool,
 ) -> Result<String, String> {
-    let (url, local, key) = vision_settings(cfg, test)?;
+    let (url, local, key, model) = vision_settings(cfg, test)?;
     let data = tauri::async_runtime::spawn_blocking(move || {
         let png = icons::encode_png(w, h, &rgba).ok_or("图片编码失败")?;
         drop(rgba);
@@ -523,7 +527,7 @@ async fn vision(
         request = request.bearer_auth(key);
     }
     let mut payload = json!({
-        "model": cfg.vision_api_model.trim(),
+        "model": model,
         "messages": [{"role":"user", "content":[
             {"type":"text", "text":prompt}, {"type":"image_url", "image_url":{"url":null}}
         ]}],
@@ -668,8 +672,8 @@ mod tests {
             id: "local".into(), base_url: "http://127.0.0.1:3425/v1".into(), ..Default::default()
         });
         assert!(vision_ready(&cfg));
-        let (url, local, key) = vision_settings(&cfg, false).unwrap();
-        assert!(local && key.is_empty());
+        let (url, local, key, model) = vision_settings(&cfg, false).unwrap();
+        assert!(local && key.is_empty() && model == "vision");
         assert_eq!(url, "http://127.0.0.1:3425/v1/chat/completions");
         assert_eq!(vision_settings(&cfg, true).unwrap().2, "independent");
         cfg.vision_api_model.clear();
