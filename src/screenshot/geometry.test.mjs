@@ -7,7 +7,11 @@ const source = await readFile(new URL('./geometry.ts', import.meta.url), 'utf8')
 const js = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 }).outputText;
-const { intersect, monitorAt, placeToolbar, placeMagnifier } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+const { intersect, monitorAt, placeToolbar, placeFloatingPanel, placeMagnifier } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
+
+function overlaps(a, b) {
+  return intersect(a, b) !== null;
+}
 
 test('mixed DPI: adjacent negative-origin screens, taskbar offsets and crossing selections', () => {
   const left = { x: -1920, y: -160, width: 1920, height: 1080, scale_factor: 1 };
@@ -33,4 +37,39 @@ test('mixed DPI: adjacent negative-origin screens, taskbar offsets and crossing 
       }
     }
   }
+});
+
+test('toolbar and floating panels stay outside selection when side or top space exists', () => {
+  const work = { x: 0, y: 0, width: 1920, height: 1040 };
+
+  // Tall narrow selection touching top and bottom: toolbar moves to side instead of covering image.
+  const tallSel = { x: 100, y: 0, width: 320, height: 1040 };
+  const sideBar = { ...placeToolbar(tallSel, 560, 44, work), width: 560, height: 44 };
+  assert.equal(overlaps(sideBar, tallSel), false);
+  assert.deepEqual(intersect(sideBar, work), sideBar);
+
+  // Selection near bottom: toolbar sits above selection, floating properties must sit above toolbar (not inside selection).
+  const bottomSel = { x: 300, y: 460, width: 800, height: 570 };
+  const topBar = { ...placeToolbar(bottomSel, 560, 44, work), width: 560, height: 44 };
+  assert.equal(overlaps(topBar, bottomSel), false);
+  const topProps = { ...placeFloatingPanel(topBar, bottomSel, 352, 240, work), width: 352, height: 240 };
+  assert.equal(overlaps(topProps, bottomSel), false);
+  assert.equal(overlaps(topProps, topBar), false);
+  assert.deepEqual(intersect(topProps, work), topProps);
+
+  // Selection near bottom with toolbar below, not enough room below toolbar for tall panel: must move outside selection.
+  const midBottomSel = { x: 300, y: 260, width: 700, height: 580 };
+  const belowBar = { ...placeToolbar(midBottomSel, 560, 44, work), width: 560, height: 44 };
+  assert.equal(overlaps(belowBar, midBottomSel), false);
+  const sideProps = { ...placeFloatingPanel(belowBar, midBottomSel, 352, 240, work), width: 352, height: 240 };
+  assert.equal(overlaps(sideProps, midBottomSel), false);
+  assert.equal(overlaps(sideProps, belowBar), false);
+  assert.deepEqual(intersect(sideProps, work), sideProps);
+
+  // Fullscreen selection with no outside space: still fits work and never covers toolbar.
+  const fullSel = { x: 0, y: 0, width: 1920, height: 1040 };
+  const fullBar = { ...placeToolbar(fullSel, 560, 44, work), width: 560, height: 44 };
+  const fullProps = { ...placeFloatingPanel(fullBar, fullSel, 352, 240, work), width: 352, height: 240 };
+  assert.equal(overlaps(fullProps, fullBar), false);
+  assert.deepEqual(intersect(fullProps, work), fullProps);
 });

@@ -5,7 +5,7 @@ import { ToolIcon } from './screenshot/ToolIcon';
 import { api, type Config } from './api';
 import { useFonts, useTheme } from './ui';
 import { AnnotationEditor, type AnnotationEditorHandle } from './screenshot/AnnotationEditor';
-import { clamp, contains, fitRatio, formatColor, intersect, monitorAt, normalize, placeMagnifier, placeTip, placeToolbar, snapPoint, snapSelection, within, type Monitor, type Point, type Rect } from './screenshot/geometry';
+import { clamp, contains, fitRatio, formatColor, intersect, monitorAt, normalize, placeFloatingPanel, placeMagnifier, placeTip, placeToolbar, snapPoint, snapSelection, within, type Monitor, type Point, type Rect } from './screenshot/geometry';
 import './screenshot/overlay.css';
 import { SelectionSize } from './screenshot/SelectionSize';
 import { ToolbarSettings } from './screenshot/ToolbarSettings';
@@ -691,15 +691,16 @@ export default function ScreenshotOverlay() {
     if (!d.preview) setSelection(region);
     if (immediateIntent) void finish(intent, region, false);
   };
+  const selectionCss = selection ? { x: selection.x * sx, y: selection.y * sy, width: selection.width * sx, height: selection.height * sy } : null;
   const toolbarPos = manualPosition ? {
     x: clamp(manualPosition.x, work.x, Math.max(work.x, work.x + work.width - toolbarSize.width)),
     y: clamp(manualPosition.y, work.y, Math.max(work.y, work.y + work.height - toolbarSize.height)),
-  } : selection ? placeToolbar({ x: selection.x * sx, y: selection.y * sy, width: selection.width * sx, height: selection.height * sy }, toolbarSize.width, toolbarSize.height, work) : { x: 0, y: 0 };
+  } : selectionCss ? placeToolbar(selectionCss, toolbarSize.width, toolbarSize.height, work) : { x: 0, y: 0 };
   const panelWidth = Math.min(panel === 'customize' ? 480 : 190, work.width);
   const panelHeight = Math.min(panel === 'customize' ? 460 : 278, work.height);
   const panelPosition = panel === 'customize'
     ? { x: work.x + (work.width - panelWidth) / 2, y: work.y + (work.height - panelHeight) / 2 }
-    : placeToolbar({ ...toolbarPos, ...toolbarSize }, panelWidth, panelHeight, work);
+    : placeFloatingPanel({ ...toolbarPos, ...toolbarSize }, selectionCss, panelWidth, panelHeight, work);
   const customize = () => setPanel('customize');
   const tipPos = placeTip(cursor.y * sy, 34, work);
   const sizeTopRaw = displayRect.y * sy - 27;
@@ -736,7 +737,7 @@ export default function ScreenshotOverlay() {
       </div>
       {!isColorPick && selection && visibleCanvas.current && <AnnotationEditor
         key={session.id} ref={editor} frame={visibleCanvas.current} rect={selection} toolbarHost={toolbarHost}
-        hybrid={{ work, toolbar: toolbar.current, busy, onLive: kind => void startLive(kind, selection), onCustomize: customize }}
+        hybrid={{ work, selection: selectionCss, toolbar: toolbar.current, busy, onLive: kind => void startLive(kind, selection), onCustomize: customize }}
         onToolChange={() => { setPanel(null); overlayRef.current?.focus(); }} onActiveChange={setAnnotationActive}
       />}
       {!isColorPick && (selection || smartSelect) && <div className={`ss-size${sizePassive ? ' ss-size-passive' : ''}`} style={editingSize ? { left: clamp(sizePos.left, work.x, work.x + work.width - 316), top: clamp(sizePos.top, work.y, work.y + work.height - 244) } : sizePos}>
@@ -797,16 +798,19 @@ export default function ScreenshotOverlay() {
           {!selection && <div className="ss-mag-hint">C 取色 · Shift 格式 · 滚轮/Tab 切层级</div>}
         </>}
       </div>}
-      {!isColorPick && selection && !dragging && !editingSize && <div ref={toolbar} className="ss-toolbar" style={{ left: toolbarPos.x, top: toolbarPos.y, maxWidth: Math.max(1, work.width), maxHeight: Math.max(1, work.height) }} onPointerDown={e => e.stopPropagation()}>
+      {!isColorPick && selection && !dragging && !editingSize && <div ref={toolbar} className="ss-toolbar" style={{ left: toolbarPos.x, top: toolbarPos.y, maxWidth: Math.max(1, work.width), maxHeight: Math.max(1, work.height) }}
+        onPointerDown={e => {
+          e.stopPropagation();
+          if (e.button !== 0) return;
+          if ((e.target as Element).closest('button:not(.ss-grip), input, select, textarea, label, [data-hybrid-slot]')) return;
+          grip.current = { x: e.clientX - toolbarPos.x, y: e.clientY - toolbarPos.y };
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }}
+        onPointerMove={e => { if (grip.current) setManualPosition({ x: e.clientX - grip.current.x, y: e.clientY - grip.current.y }); }}
+        onLostPointerCapture={() => { grip.current = null; }}>
         <div className="ss-toolbar-row">
           <button type="button" className="ss-grip" title="拖动工具栏，双击恢复自动定位" aria-label="移动工具栏"
-            onPointerDown={e => {
-              if (e.button !== 0) return;
-              grip.current = { x: e.clientX - toolbarPos.x, y: e.clientY - toolbarPos.y };
-              e.currentTarget.setPointerCapture(e.pointerId);
-            }}
-            onPointerMove={e => { if (grip.current) setManualPosition({ x: e.clientX - grip.current.x, y: e.clientY - grip.current.y }); }}
-            onLostPointerCapture={() => { grip.current = null; }} onDoubleClick={() => setManualPosition(null)}>
+            onDoubleClick={() => setManualPosition(null)}>
             <ToolIcon name="grip" />
           </button>
           <div ref={setToolbarHost} className="ss-annotation-toolbar"/>

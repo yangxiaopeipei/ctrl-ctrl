@@ -62,6 +62,7 @@ export type AnnotationEditorProps = {
   toolbarHost?: HTMLElement | null;
   hybrid?: {
     work: Rect;
+    selection?: Rect | null;
     onLive: (kind: 'gif' | 'scroll') => void;
     onCustomize: () => void;
     busy: boolean;
@@ -1170,7 +1171,7 @@ export const AnnotationEditor = forwardRef<AnnotationEditorHandle, AnnotationEdi
       {hybrid ? (
         <>
           {toolbarHost && createPortal(hybridToolbar, toolbarHost)}
-          <FloatingProperties toolbar={hybrid.toolbar} work={hybrid.work} drawing={drawing} tool={contextTool}>
+          <FloatingProperties toolbar={hybrid.toolbar} work={hybrid.work} selection={hybrid.selection} drawing={drawing} tool={contextTool}>
             {properties}
           </FloatingProperties>
         </>

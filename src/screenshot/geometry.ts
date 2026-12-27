@@ -36,10 +36,115 @@ export function monitorAt(point: Point, monitors: Monitor[]): Monitor | undefine
   return monitors.find(m => contains(m, point)) ?? monitors[0];
 }
 export function placeToolbar(rect: Rect, width: number, height: number, work: Rect): Point {
-  const x = clamp(rect.x + rect.width - width, work.x, Math.max(work.x, work.x + work.width - width));
-  const below = rect.y + rect.height + 8;
-  const y = below + height <= work.y + work.height ? below : rect.y - height - 8 >= work.y ? rect.y - height - 8 : clamp(rect.y + rect.height - height - 8, work.y, Math.max(work.y, work.y + work.height - height));
-  return { x, y };
+  const gap = 8;
+  const maxX = Math.max(work.x, work.x + work.width - width);
+  const maxY = Math.max(work.y, work.y + work.height - height);
+  const alignedX = clamp(rect.x + rect.width - width, work.x, maxX);
+  const alignedY = clamp(rect.y + rect.height - height, work.y, maxY);
+  if (rect.y + rect.height + gap + height <= work.y + work.height) {
+    return { x: alignedX, y: rect.y + rect.height + gap };
+  }
+  if (rect.y - gap - height >= work.y) {
+    return { x: alignedX, y: rect.y - gap - height };
+  }
+  if (rect.x + rect.width + gap + width <= work.x + work.width) {
+    return { x: rect.x + rect.width + gap, y: alignedY };
+  }
+  if (rect.x - gap - width >= work.x) {
+    return { x: rect.x - gap - width, y: alignedY };
+  }
+  return { x: alignedX, y: clamp(rect.y + rect.height - height - gap, work.y, maxY) };
+}
+function overlapArea(a: Rect, b: Rect): number {
+  const ox = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
+  const oy = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+  return ox * oy;
+}
+export function placeFloatingPanel(
+  anchor: Rect,
+  avoid: Rect | null | undefined,
+  width: number,
+  height: number,
+  work: Rect,
+): Point {
+  const gap = 8;
+  const w = Math.min(width, work.width);
+  const h = Math.min(height, work.height);
+  const maxX = Math.max(work.x, work.x + work.width - w);
+  const maxY = Math.max(work.y, work.y + work.height - h);
+  const clampX = (x: number) => clamp(x, work.x, maxX);
+  const clampY = (y: number) => clamp(y, work.y, maxY);
+  const fitsWork = (p: Point) =>
+    p.x >= work.x && p.y >= work.y && p.x + w <= work.x + work.width && p.y + h <= work.y + work.height;
+
+  const candidates: Point[] = [
+    { x: clampX(anchor.x), y: anchor.y + anchor.height + gap },
+    { x: clampX(anchor.x + anchor.width - w), y: anchor.y + anchor.height + gap },
+    { x: clampX(anchor.x), y: anchor.y - h - gap },
+    { x: clampX(anchor.x + anchor.width - w), y: anchor.y - h - gap },
+    { x: anchor.x + anchor.width + gap, y: clampY(anchor.y) },
+    { x: anchor.x + anchor.width + gap, y: clampY(anchor.y + anchor.height - h) },
+    { x: anchor.x - w - gap, y: clampY(anchor.y) },
+    { x: anchor.x - w - gap, y: clampY(anchor.y + anchor.height - h) },
+  ];
+  if (avoid) {
+    candidates.push(
+      { x: clampX(anchor.x), y: avoid.y + avoid.height + gap },
+      { x: clampX(avoid.x + avoid.width - w), y: avoid.y + avoid.height + gap },
+      { x: clampX(anchor.x), y: avoid.y - h - gap },
+      { x: clampX(avoid.x + avoid.width - w), y: avoid.y - h - gap },
+      { x: avoid.x + avoid.width + gap, y: clampY(anchor.y) },
+      { x: avoid.x + avoid.width + gap, y: clampY(avoid.y + avoid.height - h) },
+      { x: avoid.x + avoid.width + gap, y: clampY(avoid.y) },
+      { x: avoid.x - w - gap, y: clampY(anchor.y) },
+      { x: avoid.x - w - gap, y: clampY(avoid.y + avoid.height - h) },
+      { x: avoid.x - w - gap, y: clampY(avoid.y) },
+    );
+  }
+  const inWork = candidates.filter(fitsWork);
+  if (!inWork.length) {
+    inWork.push(
+      { x: clampX(anchor.x), y: clampY(anchor.y + anchor.height + gap) },
+      { x: clampX(anchor.x), y: clampY(anchor.y - h - gap) },
+    );
+  }
+  const score = (p: Point) => {
+    const r = { x: p.x, y: p.y, width: w, height: h };
+    return {
+      avoidOverlap: avoid ? overlapArea(r, avoid) : 0,
+      anchorOverlap: overlapArea(r, anchor),
+    };
+  };
+  let best = inWork[0];
+  let bestScore = score(best);
+  for (const candidate of inWork.slice(1)) {
+    const s = score(candidate);
+    const bestClear = bestScore.avoidOverlap === 0 && bestScore.anchorOverlap === 0;
+    const candClear = s.avoidOverlap === 0 && s.anchorOverlap === 0;
+    if (candClear && !bestClear) {
+      best = candidate;
+      bestScore = s;
+      continue;
+    }
+    if (bestClear) continue;
+    if (s.avoidOverlap === 0 && bestScore.avoidOverlap > 0) {
+      best = candidate;
+      bestScore = s;
+      continue;
+    }
+    if (bestScore.avoidOverlap === 0 && s.avoidOverlap > 0) continue;
+    if (s.anchorOverlap === 0 && bestScore.anchorOverlap > 0) {
+      best = candidate;
+      bestScore = s;
+      continue;
+    }
+    if (bestScore.anchorOverlap === 0 && s.anchorOverlap > 0) continue;
+    if (s.avoidOverlap < bestScore.avoidOverlap) {
+      best = candidate;
+      bestScore = s;
+    }
+  }
+  return best;
 }
 export function placeMagnifier(point: Point, width: number, height: number, bounds: Rect): Point {
   const x = point.x + 20 + width <= bounds.x + bounds.width ? point.x + 20 : point.x - width - 20;

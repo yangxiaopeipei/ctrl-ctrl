@@ -1,15 +1,15 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { Rect } from './geometry';
+import { placeFloatingPanel, type Rect } from './geometry';
 import { ToolIcon } from './ToolIcon';
 import { labels } from './toolbarLayout';
 import type { Tool } from './annotation';
 import './FloatingProperties.css';
 
-type Props = { toolbar: HTMLElement | null; work: Rect; drawing: boolean; tool: Tool | null; children: ReactNode };
+type Props = { toolbar: HTMLElement | null; work: Rect; selection?: Rect | null; drawing: boolean; tool: Tool | null; children: ReactNode };
 type Position = { x: number; y: number };
 
-export function FloatingProperties({ toolbar, work, drawing, tool, children }: Props) {
+export function FloatingProperties({ toolbar, work, selection, drawing, tool, children }: Props) {
   const visible = tool !== null;
   const panel = useRef<HTMLDivElement>(null);
   const drag = useRef<{ x: number; y: number; origin: Position } | null>(null);
@@ -18,6 +18,11 @@ export function FloatingProperties({ toolbar, work, drawing, tool, children }: P
   const positionRef = useRef(position);
   positionRef.current = position;
 
+  const selX = selection?.x;
+  const selY = selection?.y;
+  const selW = selection?.width;
+  const selH = selection?.height;
+
   const place = useCallback(
     (requested?: Position) => {
       const el = panel.current;
@@ -25,16 +30,25 @@ export function FloatingProperties({ toolbar, work, drawing, tool, children }: P
       const bounds = toolbar?.getBoundingClientRect();
       const width = el.offsetWidth,
         height = el.offsetHeight;
-      const below = (bounds?.bottom ?? work.y) + 8;
-      const above = (bounds?.top ?? work.y) - height - 8;
-      const preferred = requested ?? { x: bounds?.left ?? work.x, y: below + height <= work.y + work.height ? below : above };
-      const next = {
-        x: Math.max(work.x, Math.min(preferred.x, work.x + work.width - width)),
-        y: Math.max(work.y, Math.min(preferred.y, work.y + work.height - height)),
-      };
+      let next: Position;
+      if (requested) {
+        next = {
+          x: Math.max(work.x, Math.min(requested.x, Math.max(work.x, work.x + work.width - width))),
+          y: Math.max(work.y, Math.min(requested.y, Math.max(work.y, work.y + work.height - height))),
+        };
+      } else {
+        const anchor: Rect = bounds
+          ? { x: bounds.left, y: bounds.top, width: bounds.width, height: bounds.height }
+          : { x: work.x, y: work.y, width: 0, height: 0 };
+        const avoid =
+          selX !== undefined && selY !== undefined && selW !== undefined && selH !== undefined
+            ? { x: selX, y: selY, width: selW, height: selH }
+            : null;
+        next = placeFloatingPanel(anchor, avoid, width, height, work);
+      }
       setPosition(old => (old.x === next.x && old.y === next.y ? old : next));
     },
-    [toolbar, visible, work.x, work.y, work.width, work.height],
+    [toolbar, visible, work.x, work.y, work.width, work.height, selX, selY, selW, selH],
   );
 
   useLayoutEffect(() => {
