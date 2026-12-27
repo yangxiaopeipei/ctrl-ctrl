@@ -411,6 +411,174 @@ fn persist(target: &Path, document: &Value) -> Result<(), String> {
     atomic_write(target, &bytes)
 }
 
+fn migrate_ai_services(document: &mut Value, config: &mut Config) -> bool {
+    let mut changed = false;
+    let has_services_field = document.get("ai_translate_services").is_some();
+
+    // 1. Migrate intermediate `ai_providers[*].models` + `ocr_ai_model` (if present) into `ai_translate_services` & `ocr_ai_provider`.
+    let legacy_ocr_model_id = document
+        .get("ocr_ai_model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if let Some(doc_providers) = document.get_mut("ai_providers").and_then(Value::as_array_mut) {
+        for (index, doc_provider) in doc_providers.iter_mut().enumerate() {
+            let Some(obj) = doc_provider.as_object_mut() else { continue };
+            let Some(models_val) = obj.remove("models") else { continue };
+            changed = true;
+            let provider_id = config
+                .ai_providers
+                .get(index)
+                .map(|p| p.id.clone())
+                .unwrap_or_default();
+            let provider_model = config
+                .ai_providers
+                .get(index)
+                .map(|p| p.model.clone())
+                .unwrap_or_default();
+            let Some(models) = models_val.as_array() else { continue };
+            for item in models {
+                let id = item.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                let model = item.get("model").and_then(Value::as_str).unwrap_or("").trim();
+                let mode = item.get("mode").and_then(Value::as_str).unwrap_or("smart").trim();
+                let custom_prompt = item.get("custom_prompt").and_then(Value::as_str).unwrap_or("");
+                let effective_model = if !model.is_empty() { model } else { provider_model.trim() };
+                if !legacy_ocr_model_id.is_empty() && id == legacy_ocr_model_id && !provider_id.is_empty() {
+                    config.ocr_ai_provider = provider_id.clone();
+                    if !effective_model.is_empty() {
+                        config.vision_api_model = effective_model.to_owned();
+                    }
+                }
+                if has_services_field || id.is_empty() || provider_id.is_empty() {
+                    continue;
+                }
+                if !config.ai_translate_services.iter().any(|s| s.id == id) {
+                    config.ai_translate_services.push(AiTranslateService {
+                        id: id.to_owned(),
+                        name: if !name.is_empty() { name.to_owned() } else { effective_model.to_owned() },
+                        provider_id: provider_id.clone(),
+                        model: effective_model.to_owned(),
+                        mode: if mode.is_empty() { "smart".into() } else { mode.to_owned() },
+                        system_prompt: String::new(),
+                        custom_prompt: custom_prompt.to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(object) = document.as_object_mut() {
+        if object.remove("ocr_ai_model").is_some() {
+            changed = true;
+        }
+    }
+
+    // 2. Migrate intermediate `ai_translate_engines` (if present) into `ai_translate_services`.
+    if let Some(engines_val) = document.as_object_mut().and_then(|o| o.remove("ai_translate_engines")) {
+        changed = true;
+        if !has_services_field {
+            if let Some(entries) = engines_val.as_array() {
+                for entry in entries {
+                    let id = entry.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                    let provider_id = entry.get("provider_id").and_then(Value::as_str).unwrap_or("").trim();
+                    let name = entry.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                    let model = entry.get("model").and_then(Value::as_str).unwrap_or("").trim();
+                    let mode = entry.get("mode").and_then(Value::as_str).unwrap_or("smart").trim();
+                    let custom_prompt = entry.get("custom_prompt").and_then(Value::as_str).unwrap_or("");
+                    if id.is_empty() || config.ai_translate_services.iter().any(|s| s.id == id) {
+                        continue;
+                    }
+                    let fallback_model = config
+                        .ai_providers
+                        .iter()
+                        .find(|p| p.id == provider_id)
+                        .map(|p| p.model.trim())
+                        .unwrap_or("");
+                    let effective_model = if !model.is_empty() { model } else { fallback_model };
+                    config.ai_translate_services.push(AiTranslateService {
+                        id: id.to_owned(),
+                        name: if !name.is_empty() { name.to_owned() } else { "AI 翻译".into() },
+                        provider_id: provider_id.to_owned(),
+                        model: effective_model.to_owned(),
+                        mode: if mode.is_empty() { "smart".into() } else { mode.to_owned() },
+                        system_prompt: String::new(),
+                        custom_prompt: custom_prompt.to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Migrate legacy v0.1.3 single-AI translation config (only when `ai_translate_services` was absent and still empty).
+    if !has_services_field && config.ai_translate_services.is_empty() {
+        let has_legacy_provider = !config.ai_translate_provider.trim().is_empty();
+        let has_legacy_entry = config.translate_providers.iter().any(|p| p == "ai");
+        if has_legacy_provider || has_legacy_entry {
+            let service_id = "default".to_owned();
+            let linked_provider = config
+                .ai_providers
+                .iter()
+                .find(|p| p.id == config.ai_translate_provider);
+            let provider_name = linked_provider
+                .map(|p| p.name.trim())
+                .filter(|n| !n.is_empty())
+                .unwrap_or("AI 翻译");
+            let provider_model = linked_provider
+                .map(|p| p.model.trim())
+                .unwrap_or("");
+            config.ai_translate_services.push(AiTranslateService {
+                id: service_id.clone(),
+                name: provider_name.to_owned(),
+                provider_id: config.ai_translate_provider.clone(),
+                model: provider_model.to_owned(),
+                mode: if config.ai_mode.trim().is_empty() {
+                    "smart".into()
+                } else {
+                    config.ai_mode.trim().to_owned()
+                },
+                system_prompt: String::new(),
+                custom_prompt: config.ai_custom_prompt.clone(),
+            });
+            changed = true;
+        }
+    }
+
+    // 4. Replace legacy `"ai"` key in `translate_providers` with `"ai:<service_id>"`.
+    if config.translate_providers.iter().any(|p| p == "ai") {
+        if let Some(first) = config.ai_translate_services.first() {
+            let key = format!("ai:{}", first.id);
+            let mut replaced = Vec::with_capacity(config.translate_providers.len());
+            for item in &config.translate_providers {
+                let mapped = if item == "ai" { key.as_str() } else { item.as_str() };
+                if !replaced.iter().any(|existing| existing == mapped) {
+                    replaced.push(mapped.to_owned());
+                }
+            }
+            config.translate_providers = replaced;
+            changed = true;
+        }
+    }
+
+    if changed {
+        if let Some(object) = document.as_object_mut() {
+            if let Ok(value) = serde_json::to_value(&config.ai_translate_services) {
+                object.insert("ai_translate_services".into(), value);
+            }
+            if let Ok(value) = serde_json::to_value(&config.translate_providers) {
+                object.insert("translate_providers".into(), value);
+            }
+            if !config.ocr_ai_provider.is_empty() {
+                object.insert("ocr_ai_provider".into(), Value::String(config.ocr_ai_provider.clone()));
+            }
+            if !config.vision_api_model.is_empty() {
+                object.insert("vision_api_model".into(), Value::String(config.vision_api_model.clone()));
+            }
+        }
+    }
+    changed
+}
+
 fn read_store(store: &mut Store, target: &Path) -> Result<(), String> {
     let result = (|| {
         let bytes = match std::fs::read(target) {
@@ -423,9 +591,10 @@ fn read_store(store: &mut Store, target: &Path) -> Result<(), String> {
             Err(e) => return Err(format!("cannot read config: {e}")),
         };
         let mut document: Value = serde_json::from_slice(&bytes).map_err(|e| format!("invalid config: {e}"))?;
-        let migrate = transform_secrets(&mut document, false)?;
+        let mut migrate = transform_secrets(&mut document, false)?;
         let mut config: Config = serde_json::from_value(document.clone()).map_err(|e| format!("invalid config: {e}"))?;
         config.clipboard_max = config.clipboard_max.clamp(10, 10_000);
+        migrate |= migrate_ai_services(&mut document, &mut config);
         if migrate { persist(target, &document)?; }
         store.document = document;
         store.config = config;
@@ -593,6 +762,65 @@ mod tests {
         assert_eq!(saved.translate_providers, ["ai", "deepl", "google"]);
         assert_eq!(saved.ai_translate_provider, saved.ai_providers[0].id);
         assert_eq!(saved.ai_providers[0].model, "group/example");
+    }
+
+    #[test]
+    fn migrates_legacy_single_ai_translation_into_services_once() {
+        let dir = TestDir::new();
+        let path = dir.file();
+        let legacy = json!({
+            "ai_providers": [{"id":"p1","name":"Magpie 网关","base_url":"http://127.0.0.1:3425/v1","api_key":"secret","model":"gpt-4o-mini"}],
+            "ai_translate_provider": "p1",
+            "ai_mode": "technical",
+            "ai_custom_prompt": "keep code",
+            "translate_providers": ["ai", "google", "ai"]
+        });
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut store = Store::default();
+        read_store(&mut store, &path).unwrap();
+        assert_eq!(store.config.ai_translate_services.len(), 1);
+        let svc = &store.config.ai_translate_services[0];
+        assert_eq!(svc.id, "default");
+        assert_eq!(svc.name, "Magpie 网关");
+        assert_eq!(svc.provider_id, "p1");
+        assert_eq!(svc.model, "gpt-4o-mini");
+        assert_eq!(svc.mode, "technical");
+        assert_eq!(svc.custom_prompt, "keep code");
+        assert_eq!(store.config.translate_providers, ["ai:default", "google"]);
+
+        // Clearing services persists an explicit empty array and must not re-migrate on next load.
+        update_locked(&mut store, &path, json!({"ai_translate_services": [], "translate_providers": ["google"]})).unwrap();
+        let mut reloaded = Store::default();
+        read_store(&mut reloaded, &path).unwrap();
+        assert!(reloaded.config.ai_translate_services.is_empty());
+        assert_eq!(reloaded.config.translate_providers, ["google"]);
+    }
+
+    #[test]
+    fn migrates_intermediate_provider_models_and_engines_into_services() {
+        let dir = TestDir::new();
+        let path = dir.file();
+        let intermediate = json!({
+            "ai_providers": [{
+                "id":"p1","name":"Magpie","base_url":"http://127.0.0.1:3425/v1","api_key":"","model":"",
+                "models":[
+                    {"id":"m1","name":"Gemini 快译","model":"gemini-2.5-flash","mode":"smart","custom_prompt":""},
+                    {"id":"m2","name":"Claude 精译","model":"claude-sonnet-4","mode":"custom","custom_prompt":"concise"}
+                ]
+            }],
+            "ocr_ai_model": "m1",
+            "translate_providers": ["ai:m1", "ai:m2"]
+        });
+        std::fs::write(&path, serde_json::to_vec(&intermediate).unwrap()).unwrap();
+        let mut store = Store::default();
+        read_store(&mut store, &path).unwrap();
+        assert_eq!(store.config.ai_translate_services.len(), 2);
+        assert_eq!(store.config.ai_translate_services[0].id, "m1");
+        assert_eq!(store.config.ai_translate_services[1].name, "Claude 精译");
+        assert_eq!(store.config.ocr_ai_provider, "p1");
+        assert_eq!(store.config.vision_api_model, "gemini-2.5-flash");
+        assert!(store.document["ai_providers"][0].get("models").is_none());
+        assert!(store.document.get("ocr_ai_model").is_none());
     }
 
     #[test]

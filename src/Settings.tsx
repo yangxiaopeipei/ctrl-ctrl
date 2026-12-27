@@ -3,9 +3,31 @@ import type { KeyboardEvent, ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { version } from "../package.json";
-import { aiModels, aiTest, AI_MODES, api, errText, formatBytes, formatDate, magpieBaseUrl, PROVIDER_META, providerReady, visionReady } from "./api";
+import {
+  aiModels,
+  aiProviderKey,
+  AI_MODES,
+  allTranslateProviderKeys,
+  api,
+  errText,
+  formatBytes,
+  formatDate,
+  isAiTranslateId,
+  magpieBaseUrl,
+  providerDisplayMeta,
+  providerReady,
+  resolveAiEngine,
+  visionReady,
+} from "./api";
 import { ProviderIcon } from "./ProviderIcon";
-import type { AiProvider, ClipStats, Config, EverythingStatus, FontInfo, HotkeyStatus, ShellInfo, UpdateState, WebSearch } from "./api";
+import {
+  AI_PROVIDER_PRESETS,
+  AiProviderModal,
+  AiTranslateModal,
+  TraditionalTranslateModal,
+  VisionOcrModal,
+} from "./SettingsModals";
+import type { AiProvider, AiTranslateService, ClipStats, Config, EverythingStatus, FontInfo, HotkeyStatus, ShellInfo, UpdateState, WebSearch } from "./api";
 import { normalizeThemeId, resolveTheme, THEMES } from "./themes";
 import appIcon from "../src-tauri/icons/128x128.png";
 import { ToolbarSettings } from "./screenshot/ToolbarSettings";
@@ -86,8 +108,8 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "snippets", tab: "clipboard", anchor: "sec-snippets", title: "文本片段自动展开与变量", group: "剪贴板与片段", keywords: "片段 短语 模板 缩写 展开 变量 date uuid snippet" },
   { id: "translate", tab: "translate", anchor: "sec-translate", title: "聚合翻译引擎与 API 密钥", group: "翻译与 OCR", keywords: "翻译 google bing 微软 火山 字节 百度 有道 deepl deeplx 目标语言 密钥 api translate" },
   { id: "ocr", tab: "translate", anchor: "sec-ocr", title: "截图 OCR 与视觉大模型 API", group: "翻译与 OCR", keywords: "ocr 识字 视觉 大模型 openai gemini qwen ollama 静默 语言 vision" },
-  { id: "ai-services", tab: "ai", anchor: "sec-ai-services", title: "AI 服务商与模型", group: "AI 服务", keywords: "ai 服务商 模型 magpie openai gemini deepseek qwen ollama api key provider model" },
-  { id: "ai-translate", tab: "translate", anchor: "sec-ai-translate", title: "AI 翻译设置", group: "翻译与 OCR", keywords: "ai 翻译 模式 提示词 自动 手动 隐私" },
+  { id: "ai-services", tab: "ai", anchor: "sec-ai-services", title: "AI 服务商连接管理", group: "AI 服务", keywords: "ai 服务商 连接 base url magpie openai gemini deepseek qwen ollama api key provider" },
+  { id: "ai-translate", tab: "translate", anchor: "sec-translate", title: "AI 翻译服务与自定义提示词", group: "翻译与 OCR", keywords: "ai 翻译 服务 模型 名称 改名 提示词 prompt system 角色 多引擎 自动 手动" },
   { id: "capture-toolbar", tab: "capture", anchor: "sec-capture-toolbar", title: "截图工具栏布局", group: "截图与录屏", keywords: "截图 标注 分组 固定 预设 排序 toolbar" },
   { id: "screenshot", tab: "capture", anchor: "sec-screenshot", title: "区域截图保存目录与格式", group: "截图与录屏", keywords: "截图 保存 目录 png jpg jpeg 质量 screenshot" },
   { id: "gif", tab: "capture", anchor: "sec-gif", title: "GIF 录屏光标与倒计时", group: "截图与录屏", keywords: "gif 录屏 动图 光标 倒计时 3秒" },
@@ -95,15 +117,14 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "about", tab: "about", anchor: "sec-about", title: "关于与开源项目信息", group: "关于", keywords: "关于 版本 本地 存储 about github 开源 协议 gpl 反馈 issues releases" },
 ];
 
-const AI_PRESETS: { name: string; base_url: string; model: string }[] = [
-  { name: "Magpie 网关", base_url: "http://127.0.0.1:3425/v1", model: "" },
-  { name: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
-  { name: "DeepSeek", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
-  { name: "通义千问", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
-  { name: "Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash" },
-  { name: "Ollama（本地）", base_url: "http://localhost:11434/v1", model: "" },
-  { name: "自定义", base_url: "", model: "" },
-];
+function uniqueName(base: string, existing: string[]): string {
+  const trimmed = base.trim() || "AI 翻译";
+  const taken = new Set(existing.map((n) => n.trim()).filter(Boolean));
+  if (!taken.has(trimmed)) return trimmed;
+  let i = 2;
+  while (taken.has(`${trimmed} ${i}`)) i++;
+  return `${trimmed} ${i}`;
+}
 
 const DOUBLE_TAPS: [string, string][] = [
   ["DoubleCtrl", "双击 Ctrl"],
@@ -265,11 +286,11 @@ function SectionHead({
 }) {
   return (
     <div id={id} className="s-head">
-      <div className="s-head-text">
+      <div className="s-head-top">
         <h2>{title}</h2>
-        <p className="s-lead">{desc}</p>
+        {action && <div className="s-head-action">{action}</div>}
       </div>
-      {action && <div className="s-head-action">{action}</div>}
+      <p className="s-lead">{desc}</p>
     </div>
   );
 }
@@ -297,14 +318,14 @@ function HotkeyJump({
   );
 }
 
-function Row({ label, desc, children }: { label: string; desc?: ReactNode; children: ReactNode }) {
+function Row({ label, desc, wrapCtrl, children }: { label: string; desc?: ReactNode; wrapCtrl?: boolean; children: ReactNode }) {
   return (
     <div className="s-row">
       <div className="s-row-info">
         <div className="s-row-label">{label}</div>
         {desc && <div className="s-row-desc">{desc}</div>}
       </div>
-      <div className="s-row-ctrl">{children}</div>
+      <div className={`s-row-ctrl${wrapCtrl ? " wrap" : ""}`}>{children}</div>
     </div>
   );
 }
@@ -337,10 +358,17 @@ export default function Settings() {
   const [fonts, setFonts] = useState<FontInfo[]>([]);
   const [ocrLanguages, setOcrLanguages] = useState<Awaited<ReturnType<typeof api.ocrLanguages>> | null>(null);
   const [ocrLanguageError, setOcrLanguageError] = useState("");
-  const [testingVision, setTestingVision] = useState(false);
-  const [aiPreset, setAiPreset] = useState("0");
   const [aiModelLists, setAiModelLists] = useState<Record<string, string[]>>({});
   const [aiBusy, setAiBusy] = useState<Record<string, string>>({});
+  const [modal, setModal] = useState<
+    | null
+    | { kind: "ai-provider"; provider: AiProvider | null; preset?: { name: string; base_url: string } | null }
+    | { kind: "ai-translate"; service: AiTranslateService | null }
+    | { kind: "trad-translate"; provider: string }
+    | { kind: "vision-ocr" }
+  >(null);
+  const modalOpenRef = useRef(false);
+  modalOpenRef.current = modal !== null;
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
 
   const mainRef = useRef<HTMLElement>(null);
@@ -533,6 +561,10 @@ export default function Settings() {
       if (e.defaultPrevented || e.isComposing) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        if (modalOpenRef.current) {
+          setModal(null);
+          return;
+        }
         void getCurrentWindow().close().catch(console.error);
         return;
       }
@@ -606,6 +638,32 @@ export default function Settings() {
       window.removeEventListener("focus", refresh);
     };
   }, [tab]);
+
+  const fetchProviderModels = useCallback(
+    async (provider: AiProvider, silent = false) => {
+      if (!provider.base_url.trim()) return undefined;
+      setAiBusy((s) => ({ ...s, [provider.id]: "models" }));
+      try {
+        const raw = await aiModels(provider);
+        const deduped = Array.from(new Set(raw.map((m) => m.trim()).filter(Boolean)));
+        setAiModelLists((s) => ({ ...s, [provider.id]: deduped }));
+        if (!silent) {
+          showNotice(
+            "ok",
+            deduped.length ? `连接成功，发现 ${deduped.length} 个模型` : "连接成功（未返回模型列表，可手动输入模型 ID）",
+            3200,
+          );
+        }
+        return deduped;
+      } catch (e) {
+        if (!silent) showNotice("err", errText(e), 5000);
+        return undefined;
+      } finally {
+        setAiBusy((s) => (s[provider.id] === "models" ? { ...s, [provider.id]: "" } : s));
+      }
+    },
+    [showNotice],
+  );
 
   const searchHits = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -713,25 +771,162 @@ export default function Settings() {
     }, 900);
   };
 
-  const allProviders = [
-    ...cfg.translate_providers,
-    ...Object.keys(PROVIDER_META).filter((p) => !cfg.translate_providers.includes(p)),
-  ];
+  const allProviders = allTranslateProviderKeys(cfg);
 
   const aiProviders = cfg.ai_providers ?? [];
-  const updateAiProvider = (id: string, patch: Partial<AiProvider>) => {
-    setDebounced("ai_providers", (cfgRef.current?.ai_providers ?? []).map((p) => p.id === id ? { ...p, ...patch } : p));
-  };
+  const aiTranslateServices = cfg.ai_translate_services ?? [];
   const sharedVisionProvider = aiProviders.find((p) => p.id === cfg.ocr_ai_provider);
-  const addAiProvider = (preset: typeof AI_PRESETS[number]) => {
-    const current = cfgRef.current;
-    if (!current) return;
-    const provider: AiProvider = { ...preset, id: crypto.randomUUID(), api_key: "" };
-    const next = { ...current, ai_providers: [...(current.ai_providers ?? []), provider] };
+
+  const saveAiProvider = (provider: AiProvider) => {
+    const current = cfgRef.current ?? cfg;
+    const exists = (current.ai_providers ?? []).some((p) => p.id === provider.id);
+    const nextProviders = exists
+      ? (current.ai_providers ?? []).map((p) => (p.id === provider.id ? provider : p))
+      : [...(current.ai_providers ?? []), provider];
+    const next: Config = { ...current, ai_providers: nextProviders };
     cfgRef.current = next;
     setCfg(next);
-    void persistConfig({ ai_providers: next.ai_providers });
+    setModal(null);
+    void persistConfig({ ai_providers: nextProviders });
   };
+
+  const deleteAiProvider = (id: string) => {
+    const current = cfgRef.current ?? cfg;
+    const sharedOcr = current.ocr_ai_provider === id;
+    const currentServices = current.ai_translate_services ?? [];
+    const affected = currentServices.some((s) => s.provider_id === id);
+    const nextServices = affected
+      ? currentServices.map((s) => (s.provider_id === id ? { ...s, provider_id: "" } : s))
+      : currentServices;
+    const next: Config = {
+      ...current,
+      ai_providers: (current.ai_providers ?? []).filter((p) => p.id !== id),
+      ai_translate_services: nextServices,
+      ocr_ai_provider: sharedOcr ? "" : current.ocr_ai_provider,
+      ocr_engine: sharedOcr ? "windows" : current.ocr_engine,
+      ai_translate_provider: current.ai_translate_provider === id ? "" : current.ai_translate_provider,
+    };
+    cfgRef.current = next;
+    setCfg(next);
+    setAiModelLists((s) => {
+      const copy = { ...s };
+      delete copy[id];
+      return copy;
+    });
+    setModal(null);
+    void persistConfig({
+      ai_providers: next.ai_providers,
+      ...(affected ? { ai_translate_services: nextServices } : {}),
+      ...(sharedOcr ? { ocr_ai_provider: "", ocr_engine: "windows" as const } : {}),
+      ...(current.ai_translate_provider === id ? { ai_translate_provider: "" } : {}),
+    });
+  };
+
+  const saveAiTranslateService = (service: AiTranslateService) => {
+    const current = cfgRef.current ?? cfg;
+    const existing = current.ai_translate_services ?? [];
+    const isUpdate = existing.some((s) => s.id === service.id);
+    const nextServices = isUpdate
+      ? existing.map((s) => (s.id === service.id ? service : s))
+      : [...existing, service];
+    const key = aiProviderKey(service.id);
+    const nextProviders = isUpdate
+      ? current.translate_providers
+      : [...current.translate_providers.filter((x) => x !== "ai" && x !== key), key];
+    const next: Config = {
+      ...current,
+      ai_translate_services: nextServices,
+      translate_providers: nextProviders,
+    };
+    cfgRef.current = next;
+    setCfg(next);
+    setModal(null);
+    void persistConfig({
+      ai_translate_services: nextServices,
+      ...(isUpdate ? {} : { translate_providers: nextProviders }),
+    });
+  };
+
+  const duplicateAiTranslateService = (source: AiTranslateService) => {
+    const current = cfgRef.current ?? cfg;
+    const existing = current.ai_translate_services ?? [];
+    const copy: AiTranslateService = {
+      ...source,
+      id: crypto.randomUUID(),
+      name: uniqueName(`${source.name.trim() || "AI 翻译"} 副本`, existing.map((s) => s.name)),
+    };
+    const idx = existing.findIndex((s) => s.id === source.id);
+    const nextServices = idx >= 0
+      ? [...existing.slice(0, idx + 1), copy, ...existing.slice(idx + 1)]
+      : [...existing, copy];
+    const srcKey = aiProviderKey(source.id);
+    const copyKey = aiProviderKey(copy.id);
+    const baseProviders = current.translate_providers.filter((x) => x !== "ai");
+    const pIdx = baseProviders.indexOf(srcKey);
+    const nextProviders = pIdx >= 0
+      ? [...baseProviders.slice(0, pIdx + 1), copyKey, ...baseProviders.slice(pIdx + 1)]
+      : [...baseProviders, copyKey];
+    const next: Config = {
+      ...current,
+      ai_translate_services: nextServices,
+      translate_providers: nextProviders,
+    };
+    cfgRef.current = next;
+    setCfg(next);
+    setModal({ kind: "ai-translate", service: copy });
+    void persistConfig({
+      ai_translate_services: nextServices,
+      translate_providers: nextProviders,
+    });
+  };
+
+  const deleteAiTranslateService = (id: string) => {
+    const current = cfgRef.current ?? cfg;
+    const nextServices = (current.ai_translate_services ?? []).filter((s) => s.id !== id);
+    const key = aiProviderKey(id);
+    const nextProviders = current.translate_providers.filter((x) => x !== key && x !== "ai");
+    const clearLegacy = nextServices.length === 0 && Boolean(current.ai_translate_provider);
+    const next: Config = {
+      ...current,
+      ai_translate_services: nextServices,
+      translate_providers: nextProviders,
+      ...(clearLegacy ? { ai_translate_provider: "" } : {}),
+    };
+    cfgRef.current = next;
+    setCfg(next);
+    setModal(null);
+    void persistConfig({
+      ai_translate_services: nextServices,
+      translate_providers: nextProviders,
+      ...(clearLegacy ? { ai_translate_provider: "" } : {}),
+    });
+  };
+
+  const traditionalSummary = (p: string): string => {
+    switch (p) {
+      case "google":
+        return cfg.google_base?.trim() ? "已配置自定义接口" : "官方默认接口，免费免配置";
+      case "bing":
+        return "内置免费接口，无需配置";
+      case "volcengine":
+        return providerReady(p, cfg) ? "已配置密钥（每月 200 万字符免费）" : "点击配置 AccessKey 密钥";
+      case "baidu":
+        return providerReady(p, cfg) ? "已配置密钥" : "点击配置 APP ID 与密钥";
+      case "youdao":
+        return providerReady(p, cfg) ? "已配置密钥" : "点击配置应用 ID 与密钥";
+      case "deepl":
+        return providerReady(p, cfg)
+          ? cfg.deepl_key.trim().endsWith(":fx")
+            ? "已配置免费版 API Key"
+            : "已配置专业版 API Key"
+          : "点击配置 API Key";
+      case "deeplx":
+        return providerReady(p, cfg) ? "已配置 DeepLX 接口" : "点击配置 DeepLX 接口地址";
+      default:
+        return "";
+    }
+  };
+
   const proxySummary = cfg.proxy.trim() || "跟随系统";
 
   return (
@@ -1537,73 +1732,268 @@ export default function Settings() {
 
           {tab === "ai" && (
             <section className="s-section">
-              <SectionHead id="sec-ai-services" title="AI 服务" desc="管理 OpenAI 兼容服务商，供翻译和视觉 OCR 使用" />
-              <div className="s-card">
-                <Row label="添加服务商" desc="选择预设或添加自定义服务；每个服务商可独立配置名称、地址、密钥和模型">
-                  <select aria-label="服务商预设" value={aiPreset} onChange={(e) => setAiPreset(e.target.value)}>
-                    {AI_PRESETS.map((p, i) => <option key={p.name} value={i}>{p.name}</option>)}
-                  </select>
-                  <button type="button" className="btn" onClick={() => addAiProvider(AI_PRESETS[Number(aiPreset)])}>添加</button>
-                  <button type="button" className="btn" disabled={!!aiBusy.detect} onClick={() => {
-                    setAiBusy((s) => ({ ...s, detect: "detect" }));
-                    magpieBaseUrl().then((base_url) => {
-                      addAiProvider({ ...AI_PRESETS[0], base_url });
-                      showNotice("ok", "已添加本机 Magpie 网关", 3000);
-                    }, (e) => showNotice("err", errText(e), 5000)).finally(() => setAiBusy((s) => ({ ...s, detect: "" })));
-                  }}>{aiBusy.detect ? "检测中…" : "检测本机 Magpie"}</button>
-                </Row>
+              <SectionHead
+                id="sec-ai-services"
+                title="AI 服务"
+                desc="集中管理 OpenAI 兼容服务商的接口地址与密钥，供 AI 翻译与视觉 OCR 按需选模型复用"
+                action={
+                  <>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={!!aiBusy.detect}
+                      onClick={() => {
+                        setAiBusy((s) => ({ ...s, detect: "detect" }));
+                        magpieBaseUrl()
+                          .then(
+                            (base_url) => {
+                              saveAiProvider({
+                                id: crypto.randomUUID(),
+                                name: uniqueName("Magpie 网关", aiProviders.map((p) => p.name)),
+                                base_url,
+                                api_key: "",
+                                model: "",
+                              });
+                              showNotice("ok", "已添加本机 Magpie 网关", 3000);
+                            },
+                            (e) => showNotice("err", errText(e), 5000),
+                          )
+                          .finally(() => setAiBusy((s) => ({ ...s, detect: "" })));
+                      }}
+                    >
+                      {aiBusy.detect ? "检测中…" : "检测本机 Magpie"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() => setModal({ kind: "ai-provider", provider: null, preset: AI_PROVIDER_PRESETS[0] })}
+                    >
+                      + 添加服务商
+                    </button>
+                  </>
+                }
+              />
+
+              <div className="s-card svc-card">
+                {aiProviders.length === 0 ? (
+                  <div className="svc-empty">
+                    <div className="svc-empty-title">尚未配置 AI 服务商</div>
+                    <p className="s-hint">选择一个常用预设快速添加，配置好连接后即可在「翻译与 OCR」中选择模型使用。</p>
+                    <div className="s-chip-row">
+                      {AI_PROVIDER_PRESETS.map((preset) => (
+                        <button
+                          key={preset.name}
+                          type="button"
+                          className="s-chip"
+                          onClick={() => setModal({ kind: "ai-provider", provider: null, preset })}
+                        >
+                          + {preset.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="svc-card-head">
+                      <span className="svc-card-title">已配置服务商（{aiProviders.length}）</span>
+                      <span className="svc-card-tip">双击或点击编辑可修改连接信息</span>
+                    </div>
+                    <div className="svc-list">
+                      {aiProviders.map((provider) => {
+                        const discovered = aiModelLists[provider.id];
+                        const ready = Boolean(provider.base_url.trim());
+                        return (
+                          <div
+                            className="provider-row clickable"
+                            key={provider.id}
+                            title="双击编辑此 AI 服务商"
+                            onDoubleClick={(e) => {
+                              if ((e.target as Element).closest("button, input, select, a")) return;
+                              setModal({ kind: "ai-provider", provider });
+                            }}
+                          >
+                            <ProviderIcon provider="ai" hint={`${provider.name} ${provider.base_url}`} size={20} />
+                            <div className="provider-info grow">
+                              <div className="provider-title-row">
+                                <span className="provider-name">{provider.name || "未命名服务商"}</span>
+                                {discovered && discovered.length > 0 ? (
+                                  <span className="ready-tag ok">{discovered.length} 个模型</span>
+                                ) : !ready ? (
+                                  <span className="ready-tag warn">待完善</span>
+                                ) : null}
+                              </div>
+                              <span className="provider-sub mono">{provider.base_url || "未填写 Base URL"}</span>
+                            </div>
+                            <div className="provider-acts">
+                              <button
+                                type="button"
+                                className="btn ghost"
+                                disabled={!!aiBusy[provider.id] || !ready}
+                                onClick={() => void fetchProviderModels(provider, false)}
+                              >
+                                {aiBusy[provider.id] === "models" ? "检测中…" : "测试"}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn ghost"
+                                onClick={() => setModal({ kind: "ai-provider", provider })}
+                              >
+                                编辑
+                              </button>
+                              <button
+                                type="button"
+                                className="btn ghost danger"
+                                onClick={() => deleteAiProvider(provider.id)}
+                              >
+                                删除
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
               </div>
               <p className="s-hint">Magpie 网关密钥取决于网关设置，允许匿名访问时可留空。通过网关发送的内容可能继续发送给所选上游服务商，请查阅其隐私政策。</p>
-              {aiProviders.map((provider) => (
-                <div className="s-card" key={provider.id}>
-                  <Row label="服务商名称" desc="用于在翻译和 OCR 设置中识别此服务商">
-                    <input className="wide" aria-label="服务商名称" value={provider.name} onChange={(e) => updateAiProvider(provider.id, { name: e.target.value })} onBlur={flushPending} />
-                    <button type="button" className="btn ghost danger" onClick={() => {
-                      const current = cfgRef.current ?? cfg;
-                      const sharedOcr = current.ocr_ai_provider === provider.id;
-                      const next: Config = { ...current, ai_providers: (current.ai_providers ?? []).filter((p) => p.id !== provider.id),
-                        ocr_ai_provider: sharedOcr ? "" : current.ocr_ai_provider,
-                        ocr_engine: sharedOcr ? "windows" : current.ocr_engine,
-                        ai_translate_provider: current.ai_translate_provider === provider.id ? "" : current.ai_translate_provider };
-                      cfgRef.current = next;
-                      setCfg(next);
-                      void persistConfig({ ai_providers: next.ai_providers, ...(sharedOcr ? { ocr_ai_provider: "", ocr_engine: "windows" as const } : {}), ...(current.ai_translate_provider === provider.id ? { ai_translate_provider: "" } : {}) });
-                    }}>删除</button>
-                  </Row>
-                  <Row label="Base URL" desc="OpenAI 兼容接口地址，本地服务允许不填写密钥">
-                    <input className="wide mono" aria-label={`${provider.name} Base URL`} placeholder="https://api.openai.com/v1" value={provider.base_url} onChange={(e) => updateAiProvider(provider.id, { base_url: e.target.value })} onBlur={flushPending} />
-                  </Row>
-                  <Row label="API Key" desc="本地服务或允许匿名访问的 Magpie 网关可留空">
-                    <input className="wide" type="password" aria-label={`${provider.name} API Key`} value={provider.api_key} onChange={(e) => updateAiProvider(provider.id, { api_key: e.target.value })} onBlur={flushPending} />
-                  </Row>
-                  <Row label="模型" desc="可手动输入或获取列表。测试连接会向模型发送“你好”，可能产生费用。">
-                    <input className="wide mono" aria-label={`${provider.name} 模型`} list={`ai-models-${provider.id}`} value={provider.model} onChange={(e) => updateAiProvider(provider.id, { model: e.target.value })} onBlur={flushPending} />
-                    <datalist id={`ai-models-${provider.id}`}>{(aiModelLists[provider.id] ?? []).map((model) => <option key={model} value={model} />)}</datalist>
-                    <button type="button" className="btn" disabled={!!aiBusy[provider.id] || !provider.base_url.trim()} onClick={() => {
-                      flushPending();
-                      setAiBusy((s) => ({ ...s, [provider.id]: "models" }));
-                      aiModels(provider).then((models) => {
-                        setAiModelLists((s) => ({ ...s, [provider.id]: models }));
-                        showNotice("ok", models.length ? `已获取 ${models.length} 个模型` : "未返回模型，可手动输入", 3000);
-                      }, (e) => showNotice("err", errText(e), 5000)).finally(() => setAiBusy((s) => ({ ...s, [provider.id]: "" })));
-                    }}>{aiBusy[provider.id] === "models" ? "获取中…" : "获取模型"}</button>
-                    <button type="button" className="btn" disabled={!!aiBusy[provider.id] || !provider.base_url.trim() || !provider.model.trim()} onClick={() => {
-                      flushPending();
-                      setAiBusy((s) => ({ ...s, [provider.id]: "test" }));
-                      aiTest(provider).then((result) => showNotice("ok", result || "连接成功", 4000), (e) => showNotice("err", errText(e), 5000)).finally(() => setAiBusy((s) => ({ ...s, [provider.id]: "" })));
-                    }}>{aiBusy[provider.id] === "test" ? "测试中…" : "测试连接"}</button>
-                  </Row>
-                </div>
-              ))}
             </section>
           )}
 
-          {tab === "translate" && (
+          {tab === "translate" && (() => {
+            const enabledProviders = allProviders.filter((p) => !(p === "ai" && aiTranslateServices.length === 0) && cfg.translate_providers.includes(p));
+            const disabledProviders = allProviders.filter((p) => (p === "ai" && aiTranslateServices.length === 0) || !cfg.translate_providers.includes(p));
+            const renderTranslateRow = (p: string, showOrder: boolean) => {
+              const isAiPlaceholder = p === "ai" && aiTranslateServices.length === 0;
+              const isAi = isAiTranslateId(p);
+              const meta = providerDisplayMeta(p, cfg);
+              const resolved = isAi && !isAiPlaceholder ? resolveAiEngine(p, cfg) : null;
+              const enabled = cfg.translate_providers.includes(p);
+              const ready = providerReady(p, cfg);
+              const idx = cfg.translate_providers.indexOf(p);
+              const configurable = isAi || p !== "bing";
+
+              if (isAiPlaceholder) {
+                return (
+                  <div
+                    className="provider-row clickable"
+                    key={p}
+                    onDoubleClick={(e) => {
+                      if ((e.target as Element).closest("button, input, select, a")) return;
+                      setModal({ kind: "ai-translate", service: null });
+                    }}
+                  >
+                    <ProviderIcon provider={p} size={20} />
+                    <div className="provider-info grow">
+                      <div className="provider-title-row">
+                        <span className="provider-name">AI 翻译</span>
+                        <span className="ready-tag">未添加</span>
+                      </div>
+                      <span className="provider-sub">支持添加多个自定义名称、模型与提示词的 AI 翻译服务</span>
+                    </div>
+                    <div className="provider-acts">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => setModal({ kind: "ai-translate", service: null })}
+                      >
+                        + 添加
+                      </button>
+                    </div>
+                  </div>
+                );
+              }
+
+              const openEdit = () => {
+                if (isAi && resolved?.engine) {
+                  setModal({ kind: "ai-translate", service: resolved.engine });
+                } else if (!isAi && p !== "bing") {
+                  setModal({ kind: "trad-translate", provider: p });
+                }
+              };
+
+              return (
+                <div
+                  className={`provider-row${configurable ? " clickable" : ""}`}
+                  key={p}
+                  title={configurable ? "双击配置或编辑" : undefined}
+                  onDoubleClick={(e) => {
+                    if ((e.target as Element).closest("button, input, select, a")) return;
+                    openEdit();
+                  }}
+                >
+                  <ProviderIcon provider={p} hint={meta.iconHint} size={20} />
+                  <div className="provider-info grow">
+                    <div className="provider-title-row">
+                      <span className="provider-name">{meta.name}</span>
+                      {!ready && <span className="ready-tag warn">待配置</span>}
+                    </div>
+                    <span className="provider-sub">
+                      {isAi && resolved
+                        ? [
+                            resolved.provider?.name || "未选 AI 服务",
+                            resolved.effectiveModel || "未选模型",
+                            AI_MODES[resolved.effectiveMode] ?? resolved.effectiveMode,
+                          ].join(" · ")
+                        : traditionalSummary(p)}
+                    </span>
+                  </div>
+                  <div className="provider-acts">
+                    {configurable && (
+                      <button type="button" className="btn ghost" onClick={openEdit}>
+                        {isAi ? "编辑" : "配置"}
+                      </button>
+                    )}
+                    {isAi && resolved?.engine && (
+                      <button
+                        type="button"
+                        className="btn ghost danger"
+                        onClick={() => deleteAiTranslateService(resolved.engine!.id)}
+                      >
+                        删除
+                      </button>
+                    )}
+                    {showOrder && (
+                      <div className="order-btns">
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          title="上移"
+                          disabled={idx === 0}
+                          onClick={() => setNow("translate_providers", moveItem(cfg.translate_providers, idx, -1))}
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          title="下移"
+                          disabled={idx === cfg.translate_providers.length - 1}
+                          onClick={() => setNow("translate_providers", moveItem(cfg.translate_providers, idx, 1))}
+                        >
+                          ↓
+                        </button>
+                      </div>
+                    )}
+                    <Switch
+                      checked={enabled}
+                      onChange={(v) =>
+                        setNow(
+                          "translate_providers",
+                          v ? [...cfg.translate_providers, p] : cfg.translate_providers.filter((x) => x !== p),
+                        )
+                      }
+                    />
+                  </div>
+                </div>
+              );
+            };
+
+            return (
             <section className="s-section">
               <SectionHead
                 id="sec-translate"
                 title="翻译与 OCR"
-                desc="配置多引擎并行聚合翻译、平台 API 密钥以及截图 OCR 与视觉识别模型"
+                desc="管理多引擎聚合翻译、AI 自定义翻译与截图 OCR 识别"
                 action={
                   <>
                     <HotkeyJump label="划词翻译" hotkey={cfg.translate_hotkey} onJump={() => navigateTo("hotkeys")} />
@@ -1612,55 +2002,41 @@ export default function Settings() {
                 }
               />
 
-              <h3>聚合翻译引擎</h3>
-              <div className="s-card padded">
-                <p className="s-hint">勾选的引擎会并行翻译并按此顺序展示，尚未填写密钥的引擎会自动跳过。</p>
-                <div className="stack">
-                  {allProviders.map((p) => {
-                    const meta = PROVIDER_META[p];
-                    const enabled = cfg.translate_providers.includes(p);
-                    const ready = providerReady(p, cfg);
-                    const idx = cfg.translate_providers.indexOf(p);
-                    return (
-                      <div className="provider-row" key={p}>
-                        <ProviderIcon provider={p} size={20} />
-                        <span className="provider-name grow">{meta.name}</span>
-                        <span className={`ready-tag${ready ? " ok" : ""}`}>{ready ? "已就绪" : "待配置"}</span>
-                        {enabled && (
-                          <div className="order-btns">
-                            <button
-                              type="button"
-                              className="btn ghost"
-                              disabled={idx === 0}
-                              onClick={() => setNow("translate_providers", moveItem(cfg.translate_providers, idx, -1))}
-                            >
-                              ↑
-                            </button>
-                            <button
-                              type="button"
-                              className="btn ghost"
-                              disabled={idx === cfg.translate_providers.length - 1}
-                              onClick={() => setNow("translate_providers", moveItem(cfg.translate_providers, idx, 1))}
-                            >
-                              ↓
-                            </button>
-                          </div>
-                        )}
-                        <Switch
-                          checked={enabled}
-                          onChange={(v) =>
-                            setNow(
-                              "translate_providers",
-                              v ? [...cfg.translate_providers, p] : cfg.translate_providers.filter((x) => x !== p),
-                            )
-                          }
-                        />
-                      </div>
-                    );
-                  })}
+              <div className="s-card svc-card">
+                <div className="svc-card-head">
+                  <div className="svc-card-head-text">
+                    <span className="svc-card-title">翻译服务</span>
+                    <span className="svc-card-tip">已启用 {enabledProviders.length} 项 · 双击任意服务可配置密钥、模型与提示词</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => setModal({ kind: "ai-translate", service: null })}
+                  >
+                    + 添加 AI 翻译
+                  </button>
                 </div>
+
+                {enabledProviders.length > 0 && (
+                  <>
+                    <div className="svc-group-label">已启用（并行翻译，按展示顺序）</div>
+                    <div className="svc-list">
+                      {enabledProviders.map((p) => renderTranslateRow(p, true))}
+                    </div>
+                  </>
+                )}
+
+                {disabledProviders.length > 0 && (
+                  <>
+                    <div className="svc-group-label">{enabledProviders.length > 0 ? "更多可用服务" : "可用服务"}</div>
+                    <div className="svc-list">
+                      {disabledProviders.map((p) => renderTranslateRow(p, false))}
+                    </div>
+                  </>
+                )}
               </div>
 
+              <h3>常规翻译设置</h3>
               <div className="s-card">
                 <Row label="浮窗翻译触发方式" desc="手动模式等待你点击翻译全部，再向已启用的引擎发送文本。截图翻译中的 AI 也需手动触发。">
                   <select aria-label="浮窗翻译触发方式" value={cfg.ai_trigger} onChange={(e) => setNow("ai_trigger", e.target.value)}>
@@ -1679,158 +2055,6 @@ export default function Settings() {
                     <option value="es">西语</option>
                     <option value="ru">俄语</option>
                   </select>
-                </Row>
-              </div>
-
-              <h3 id="sec-ai-translate">AI 翻译</h3>
-              <div className="s-card">
-                <Row label="AI 服务商" desc="在 AI 服务中管理服务商和模型">
-                  <select aria-label="AI 翻译服务商" value={cfg.ai_translate_provider} onChange={(e) => setNow("ai_translate_provider", e.target.value)}>
-                    <option value="">请选择服务商</option>
-                    {cfg.ai_translate_provider && !aiProviders.some((p) => p.id === cfg.ai_translate_provider) && <option value={cfg.ai_translate_provider}>服务商不可用</option>}
-                    {aiProviders.map((p) => <option key={p.id} value={p.id}>{p.name || "未命名服务商"}</option>)}
-                  </select>
-                  <button type="button" className="btn" onClick={() => navigateTo("ai")}>管理服务商</button>
-                </Row>
-                <Row label="翻译模式">
-                  <select aria-label="AI 翻译模式" value={cfg.ai_mode} onChange={(e) => setNow("ai_mode", e.target.value)}>
-                    {Object.entries(AI_MODES).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-                  </select>
-                </Row>
-                {cfg.ai_mode === "custom" && <Row label="自定义提示词" desc="输入翻译时使用的自定义指令">
-                  <textarea className="wide" aria-label="自定义翻译提示词" value={cfg.ai_custom_prompt} onChange={(e) => setDebounced("ai_custom_prompt", e.target.value)} onBlur={flushPending} />
-                </Row>}
-                <Row label="隐私提示" desc="启用 AI 翻译后，待翻译文本会发送给所选服务商；通过 Magpie 网关时也可能发送给其上游服务商。请勿提交不愿共享的敏感内容。"><span /></Row>
-              </div>
-
-              <h3>翻译接口与密钥</h3>
-              <div className="s-card">
-                <Row label="Google 接口地址" desc="留空使用 translate.googleapis.com。远程反代必须使用 HTTPS，不得含凭据、查询参数或片段">
-                  <input
-                    className="wide"
-                    placeholder="https://translate.googleapis.com"
-                    value={cfg.google_base}
-                    onChange={(e) => setDebounced("google_base", e.target.value)}
-                    onBlur={flushPending}
-                  />
-                </Row>
-                <Row
-                  label="百度翻译 APP ID"
-                  desc={
-                    <a
-                      href="https://fanyi-api.baidu.com/"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        api.openUrl("https://fanyi-api.baidu.com/");
-                      }}
-                    >
-                      前往百度翻译开放平台申请
-                    </a>
-                  }
-                >
-                  <input
-                    className="wide"
-                    value={cfg.baidu_appid}
-                    onChange={(e) => setDebounced("baidu_appid", e.target.value)}
-                    onBlur={flushPending}
-                  />
-                </Row>
-                <Row label="百度翻译密钥">
-                  <input
-                    className="wide"
-                    type="password"
-                    value={cfg.baidu_key}
-                    onChange={(e) => setDebounced("baidu_key", e.target.value)}
-                    onBlur={flushPending}
-                  />
-                </Row>
-                <Row
-                  label="有道翻译应用 ID"
-                  desc={
-                    <a
-                      href="https://ai.youdao.com/"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        api.openUrl("https://ai.youdao.com/");
-                      }}
-                    >
-                      前往有道智云申请
-                    </a>
-                  }
-                >
-                  <input
-                    className="wide"
-                    value={cfg.youdao_key}
-                    onChange={(e) => setDebounced("youdao_key", e.target.value)}
-                    onBlur={flushPending}
-                  />
-                </Row>
-                <Row label="有道翻译应用密钥">
-                  <input
-                    className="wide"
-                    type="password"
-                    value={cfg.youdao_secret}
-                    onChange={(e) => setDebounced("youdao_secret", e.target.value)}
-                    onBlur={flushPending}
-                  />
-                </Row>
-                <Row label="DeepL API Key" desc="免费版 Key 以 :fx 结尾，自动匹配免费端点">
-                  <input
-                    className="wide"
-                    type="password"
-                    value={cfg.deepl_key}
-                    onChange={(e) => setDebounced("deepl_key", e.target.value)}
-                    onBlur={flushPending}
-                  />
-                </Row>
-                <Row label="DeepLX 接口地址" desc="自建或第三方 DeepLX 的 /translate 地址，远程需使用 HTTPS（本地地址可用 HTTP）">
-                  <input
-                    className="wide"
-                    placeholder="http://127.0.0.1:1188/translate"
-                    value={cfg.deeplx_url ?? ""}
-                    onChange={(e) => setDebounced("deeplx_url", e.target.value)}
-                    onBlur={flushPending}
-                  />
-                </Row>
-                <Row label="DeepLX 访问令牌" desc="可选；填写后通过 Authorization: Bearer 发送">
-                  <input
-                    className="wide"
-                    type="password"
-                    placeholder="留空则不发送 Bearer 令牌"
-                    value={cfg.deeplx_token ?? ""}
-                    onChange={(e) => setDebounced("deeplx_token", e.target.value)}
-                    onBlur={flushPending}
-                  />
-                </Row>
-                <Row
-                  label="火山翻译 AccessKey ID"
-                  desc={
-                    <a
-                      href="https://console.volcengine.com/iam/keymanage/"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        api.openUrl("https://console.volcengine.com/iam/keymanage/");
-                      }}
-                    >
-                      前往火山引擎控制台获取密钥（每月 200 万字符免费）
-                    </a>
-                  }
-                >
-                  <input
-                    className="wide"
-                    value={cfg.volcengine_access_key ?? ""}
-                    onChange={(e) => setDebounced("volcengine_access_key", e.target.value)}
-                    onBlur={flushPending}
-                  />
-                </Row>
-                <Row label="火山翻译 Secret Access Key">
-                  <input
-                    className="wide"
-                    type="password"
-                    value={cfg.volcengine_secret_key ?? ""}
-                    onChange={(e) => setDebounced("volcengine_secret_key", e.target.value)}
-                    onBlur={flushPending}
-                  />
                 </Row>
                 <Row label="网络代理" desc={`当前使用：${proxySummary}（与翻译、视觉 API 与汇率共用全局代理）`}>
                   <button type="button" className="btn" onClick={() => navigateTo("general")}>
@@ -1880,73 +2104,25 @@ export default function Settings() {
                     系统语言设置
                   </button>
                 </Row>
-              </div>
-
-              <h3>OpenAI 兼容视觉 API</h3>
-              <div className="s-card">
-                <Row label="OCR 服务商" desc="共享服务商的地址和密钥，视觉模型仍单独设置">
-                  <select aria-label="OCR AI 服务商" value={cfg.ocr_ai_provider} onChange={(e) => setNow("ocr_ai_provider", e.target.value)}>
-                    <option value="">使用独立视觉 API 配置</option>
-                    {cfg.ocr_ai_provider && !sharedVisionProvider && <option value={cfg.ocr_ai_provider}>服务商不可用</option>}
-                    {aiProviders.map((p) => <option key={p.id} value={p.id}>{p.name || "未命名服务商"}</option>)}
-                  </select>
-                  <button type="button" className="btn" onClick={() => navigateTo("ai")}>管理服务商</button>
-                </Row>
-                {!cfg.ocr_ai_provider && <>
-                <Row label="Base URL" desc="兼容 OpenAI / Gemini / Qwen-VL / 本地 Ollama 等接口">
-                  <input
-                    className="wide mono"
-                    aria-label="视觉 API Base URL"
-                    placeholder="https://api.openai.com/v1"
-                    value={cfg.vision_api_base}
-                    onChange={(e) => setDebounced("vision_api_base", e.target.value)}
-                    onBlur={flushPending}
-                  />
-                </Row>
-                <Row label="API Key" desc="服务允许匿名访问时可留空">
-                  <input
-                    className="wide"
-                    aria-label="视觉 API Key"
-                    type="password"
-                    placeholder="sk-…"
-                    value={cfg.vision_api_key}
-                    onChange={(e) => setDebounced("vision_api_key", e.target.value)}
-                    onBlur={flushPending}
-                  />
-                </Row>
-                </>}
-                <Row label="视觉模型及连通性测试" desc="使用生成的测试图片验证当前配置">
-
-                  <input
-                    className="wide mono"
-                    aria-label="视觉模型"
-                    placeholder="gpt-4o-mini"
-                    value={cfg.vision_api_model}
-                    onChange={(e) => setDebounced("vision_api_model", e.target.value)}
-                    onBlur={flushPending}
-                  />
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={testingVision || !visionReady(cfg)}
-                    onClick={() => {
-                      flushPending();
-                      setTestingVision(true);
-                      api
-                        .testVision(sharedVisionProvider?.base_url ?? cfg.vision_api_base, sharedVisionProvider?.api_key ?? cfg.vision_api_key, cfg.vision_api_model)
-                        .then(
-                          () => showNotice("ok", "视觉 API 连接成功", 3000),
-                          (e) => showNotice("err", errText(e), 5000),
-                        )
-                        .finally(() => setTestingVision(false));
-                    }}
-                  >
-                    {testingVision ? "测试中…" : "测试连接"}
+                <Row
+                  label="视觉识别模型（OpenAI 兼容 API）"
+                  desc={
+                    visionReady(cfg)
+                      ? `${sharedVisionProvider ? sharedVisionProvider.name || "未命名服务商" : "独立接口"} · ${cfg.vision_api_model.trim()}`
+                      : "可选用「AI 服务」中的连接并指定多模态模型，或填写独立视觉 API"
+                  }
+                >
+                  <span className={`ready-tag${visionReady(cfg) ? " ok" : ""}`}>
+                    {visionReady(cfg) ? "已就绪" : "待配置"}
+                  </span>
+                  <button type="button" className="btn" onClick={() => setModal({ kind: "vision-ocr" })}>
+                    配置模型
                   </button>
                 </Row>
               </div>
             </section>
-          )}
+            );
+          })()}
 
           {tab === "capture" && (
             <section className="s-section">
@@ -2332,6 +2508,72 @@ export default function Settings() {
           })()}
         </main>
       </div>
+
+      {modal?.kind === "ai-provider" && (
+        <AiProviderModal
+          initial={modal.provider}
+          preset={modal.preset}
+          onClose={() => setModal(null)}
+          onSave={saveAiProvider}
+          onDelete={modal.provider ? deleteAiProvider : undefined}
+          onCacheModels={(providerId, models) => setAiModelLists((s) => ({ ...s, [providerId]: models }))}
+        />
+      )}
+
+      {modal?.kind === "ai-translate" && (
+        <AiTranslateModal
+          key={modal.service?.id ?? "new"}
+          initial={modal.service}
+          providers={aiProviders}
+          modelLists={aiModelLists}
+          defaultName={uniqueName(aiProviders[0]?.name || "AI 翻译", aiTranslateServices.map((s) => s.name))}
+          onFetchModels={fetchProviderModels}
+          onClose={() => setModal(null)}
+          onSave={saveAiTranslateService}
+          onDuplicate={modal.service ? duplicateAiTranslateService : undefined}
+          onDelete={modal.service ? deleteAiTranslateService : undefined}
+          onManageProviders={() => {
+            setModal(null);
+            navigateTo("ai");
+          }}
+        />
+      )}
+
+      {modal?.kind === "trad-translate" && (
+        <TraditionalTranslateModal
+          provider={modal.provider}
+          cfg={cfg}
+          onClose={() => setModal(null)}
+          onSave={(patch) => {
+            const next: Config = { ...(cfgRef.current ?? cfg), ...patch };
+            cfgRef.current = next;
+            setCfg(next);
+            setModal(null);
+            void persistConfig(patch);
+          }}
+        />
+      )}
+
+      {modal?.kind === "vision-ocr" && (
+        <VisionOcrModal
+          cfg={cfg}
+          providers={aiProviders}
+          modelLists={aiModelLists}
+          onFetchModels={fetchProviderModels}
+          onClose={() => setModal(null)}
+          onSave={(patch) => {
+            const next: Config = { ...(cfgRef.current ?? cfg), ...patch };
+            cfgRef.current = next;
+            setCfg(next);
+            setModal(null);
+            void persistConfig(patch);
+          }}
+          onManageProviders={() => {
+            setModal(null);
+            navigateTo("ai");
+          }}
+        />
+      )}
     </div>
   );
 }
