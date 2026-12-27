@@ -1006,6 +1006,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
                     initialNextStep={annotationNextStep.current}
                     rect={{ x: 0, y: 0, width: image.width, height: image.height }}
                     toolbarHost={host}
+                    pinWidth={viewSize.width}
                     onActiveChange={setAnnotationActive}
                   />
                 )}

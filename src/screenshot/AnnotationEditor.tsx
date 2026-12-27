@@ -60,6 +60,7 @@ export type AnnotationEditorProps = {
   initialAnnotations?: Annotation[];
   initialNextStep?: number | null;
   toolbarHost?: HTMLElement | null;
+  pinWidth?: number;
   hybrid?: {
     work: Rect;
     selection?: Rect | null;
@@ -123,7 +124,7 @@ const clone = (items: Annotation[]) =>
   }));
 
 export const AnnotationEditor = forwardRef<AnnotationEditorHandle, AnnotationEditorProps>(function AnnotationEditor(
-  { frame, rect, initialAnnotations, initialNextStep, toolbarHost, hybrid, onActiveChange, onToolChange },
+  { frame, rect, initialAnnotations, initialNextStep, toolbarHost, pinWidth, hybrid, onActiveChange, onToolChange },
   ref,
 ) {
   const [mode, setMode] = useState<Mode>(null);
@@ -451,7 +452,7 @@ export const AnnotationEditor = forwardRef<AnnotationEditorHandle, AnnotationEdi
       const mod = e.ctrlKey || e.metaKey,
         k = e.key.toLowerCase();
       let action: (() => void) | undefined;
-      if (document.querySelector('[data-hybrid-popup], .ss-precision')) return;
+      if (document.querySelector('[data-hybrid-popup], .ss-precision, .ann-more-panel')) return;
       if (e.key === 'Escape' && (menu || drag.current || selected.length || mode !== null))
         action = () => {
           void invoke('screenshot_ack_escape').catch(() => {});
@@ -931,7 +932,7 @@ export const AnnotationEditor = forwardRef<AnnotationEditorHandle, AnnotationEdi
       className={`ann-btn${mode === value ? ' active' : ''}`}
       onClick={() => {
         if (draft) commitDraft(draft);
-        setMode(value);
+        setMode(mode === value && value !== null ? null : value);
         setSelected([]);
         setMenu(null);
         onToolChange?.();
@@ -949,8 +950,10 @@ export const AnnotationEditor = forwardRef<AnnotationEditorHandle, AnnotationEdi
     : {};
   const properties = contextTool && (
     <AnnotationProperties
+      key={pinWidth !== undefined ? contextTool : undefined}
       tool={contextTool}
       floating={Boolean(hybrid)}
+      pinWidth={pinWidth}
       value={propValue}
       onChange={value => patch(contextTool, value)}
       remember={preferences.remember}
@@ -983,7 +986,9 @@ export const AnnotationEditor = forwardRef<AnnotationEditorHandle, AnnotationEdi
       onClick={e => e.stopPropagation()}
     >
       {toolLabels.filter(t => primary.includes(t[0])).map(toolButton)}
-      <div className="ann-options">{properties}</div>
+      <div className="ann-options">
+        {properties || (pinWidth !== undefined && <span className="ann-options-hint">选择上方工具开始标注</span>)}
+      </div>
     </div>
   );
   const historyButtons = (

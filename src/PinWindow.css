@@ -215,6 +215,283 @@ body:has(.pin-window),
   height: 30px;
 }
 
+.pin-toolbar-editing .ann-options {
+  display: flex;
+  align-items: center;
+  flex: 1 0 100%;
+  order: 10;
+  height: 36px;
+  min-width: 0;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control, 6px);
+  background: var(--surface-2);
+}
+
+.ann-options-hint {
+  color: var(--fg-3, var(--fg-2));
+  font-size: var(--text-caption, 12px);
+}
+
+.pin-toolbar-editing .ann-properties {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+  width: 100%;
+  border-top: 0;
+  padding: 0;
+  cursor: default;
+}
+
+.pin-toolbar-editing :is(.ann-quick-palette, .ann-quick-controls, .ann-format-row, .ann-segments, .ann-more-trigger) {
+  display: flex;
+  align-items: center;
+}
+
+.pin-toolbar-editing .ann-quick-controls {
+  gap: 10px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border-strong);
+}
+
+.pin-toolbar-editing .ann-quick-controls:empty {
+  border: 0;
+}
+
+.pin-toolbar-editing .ann-prop-swatches {
+  gap: 5px;
+}
+
+.pin-toolbar-editing .ann-prop-swatch {
+  width: 16px;
+  height: 16px;
+  min-height: 16px;
+}
+
+.pin-toolbar-editing .ann-prop-swatch:hover {
+  outline: 1px solid var(--fg-2);
+  outline-offset: 1px;
+}
+
+.pin-toolbar-editing .ann-prop-swatches .ann-prop-color span,
+.pin-toolbar-editing .ann-quick-controls :is([data-field="fontFamily"], [data-field="fillOpacity"]) > span {
+  display: none;
+}
+
+.pin-toolbar-editing .ann-properties input[type="color"] {
+  height: 23px;
+  min-height: 23px;
+  width: 23px;
+  padding: 2px;
+}
+
+.pin-toolbar-editing input[type="color"]::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.pin-toolbar-editing input[type="color"]::-webkit-color-swatch {
+  border-radius: 3px;
+  border: 1px solid var(--border);
+}
+
+.pin-toolbar-editing .ann-prop-swatches input[type="color"] {
+  background: conic-gradient(#ef4444, #eab308, #22c55e, #3b82f6, #8b5cf6, #ef4444);
+  border: 0;
+  border-radius: 50%;
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
+}
+
+.pin-toolbar-editing .ann-prop-swatches input[type="color"]::-webkit-color-swatch {
+  border-radius: 50%;
+  border: 2px solid var(--surface-solid, var(--surface));
+}
+
+.pin-toolbar-editing .ann-prop-field :is(input, select) {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.pin-toolbar-editing .ann-properties input[type="number"] {
+  width: 47px;
+  padding-inline: 4px;
+}
+
+.pin-toolbar-editing .ann-quick-controls :is(.ann-slider, [data-field="fontFamily"]) {
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.pin-toolbar-editing .ann-slider input[type="range"] {
+  width: 88px;
+  min-width: 52px;
+}
+
+.pin-toolbar-editing .ann-properties .ann-prop-text {
+  width: 84px;
+}
+
+.pin-toolbar-editing .ann-properties select {
+  max-width: 100px;
+  padding-inline: 3px;
+  cursor: pointer;
+}
+
+.pin-toolbar-editing .ann-slider input[type="number"] {
+  flex-shrink: 0;
+}
+
+.pin-toolbar-editing .ann-quick-controls .ann-prop-field > span {
+  flex-shrink: 0;
+}
+
+.pin-toolbar-editing .ann-quick-controls [data-field="fillOpacity"] {
+  margin-left: -6px;
+}
+
+.pin-toolbar-editing :is(.ann-format-row, .ann-segments) {
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.pin-toolbar-editing :is(.ann-format-row, .ann-segments) button,
+.pin-toolbar-editing .ann-more-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 5px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--fg-2);
+}
+
+.pin-toolbar-editing .ann-segments svg,
+.pin-toolbar-editing .ann-more-trigger svg {
+  width: 16px;
+}
+
+.pin-toolbar-editing .ann-segments-dash svg {
+  width: 29px;
+}
+
+.pin-toolbar-editing .ann-segments-dash button {
+  width: 32px;
+  padding-inline: 0;
+}
+
+.pin-toolbar-editing .ann-format-row button {
+  width: 24px;
+  font: 14px Georgia, serif;
+}
+
+.pin-toolbar-editing button.ann-format-bold { font-weight: 700; }
+.pin-toolbar-editing button.ann-format-italic { font-style: italic; }
+.pin-toolbar-editing button.ann-format-underline { text-decoration: underline; }
+.pin-toolbar-editing button.ann-format-strike { text-decoration: line-through; }
+
+.pin-toolbar-editing :is(.ann-segments, .ann-format-row) button[aria-pressed="true"],
+.pin-toolbar-editing .ann-more-trigger[aria-expanded="true"] {
+  background: var(--surface-solid, var(--surface));
+  color: var(--accent);
+  border-color: var(--border);
+  box-shadow: 0 1px 2px #0001;
+}
+
+.pin-toolbar-editing .ann-more-panel {
+  position: absolute;
+  right: 7px;
+  top: calc(100% + 2px);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  gap: 5px 14px;
+  width: min(368px, 100% - 14px);
+  max-height: calc(100cqh - 100% - 8px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius, 10px);
+  background: var(--surface-solid, var(--surface));
+  box-shadow: var(--elev-shadow-md);
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+
+.pin-toolbar-editing .ann-more-panel .ann-prop-field {
+  min-width: 0;
+  justify-content: space-between;
+}
+
+.pin-toolbar-editing .ann-more-panel .ann-prop-field > span {
+  margin-right: auto;
+}
+
+.pin-toolbar-editing .ann-more-panel .ann-prop-footer {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.pin-toolbar-editing .ann-more-panel .ann-prop-footer:not(:only-child) {
+  padding-top: 5px;
+  border-top: 1px solid var(--border);
+}
+
+@container (width < 748px) {
+  .pin-toolbar.pin-toolbar-editing {
+    column-gap: 0;
+  }
+
+  .pin-toolbar-editing .ann-btn {
+    /* Keep all 19 tools and history buttons beside the grip and actions. */
+    flex-basis: clamp(24px, (100cqw - 136px) / 19, 30px);
+  }
+
+  .pin-toolbar-editing .ann-quick-controls {
+    gap: 6px;
+    padding-left: 6px;
+  }
+
+  .pin-toolbar-editing .ann-prop-swatches {
+    gap: 4px;
+  }
+
+  .pin-toolbar-editing .ann-quick-controls [data-field="fillOpacity"] {
+    margin-left: -2px;
+  }
+
+  .pin-toolbar-editing .ann-quick-controls [data-field="stepFormat"] > span {
+    display: none;
+  }
+
+  .pin-toolbar-editing .ann-quick-controls .ann-prop-text {
+    width: 68px;
+  }
+}
+
+@container (width < 600px) {
+  .pin-toolbar-editing .ann-options {
+    height: 64px;
+  }
+
+  .pin-toolbar-editing .ann-properties {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 5px;
+  }
+
+  .pin-toolbar-editing .ann-quick-controls {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    border: 0;
+    padding-left: 0;
+  }
+}
+
 .pin-toolbar > button,
 .pin-editing-actions > button,
 .pin-menu button {

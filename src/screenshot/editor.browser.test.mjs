@@ -502,6 +502,343 @@ async function exerciseTranslation({ createElement, createRoot, PinText }) {
   root.unmount();
 }
 
+async function exerciseOutsidePlacement({ createElement, createRoot, ScreenshotOverlay, PinWindow, PinToolbar }, cssText) {
+  const tick = () => new Promise(resolve => setTimeout(resolve, 45));
+  const check = (ok, reason) => {
+    if (!ok) throw new Error(reason);
+  };
+  const style = document.createElement('style');
+  style.textContent = cssText;
+  document.head.append(style);
+  const prevMainStyle = document.querySelector('main').style.cssText;
+  const barMount = document.createElement('div');
+  barMount.style.cssText = 'position:fixed;left:0;top:420px;width:300px;height:36px';
+  document.body.append(barMount);
+  try {
+    // 1. ScreenshotOverlay: selection near bottom forces toolbar above selection; floating properties must also stay outside selection.
+    document.querySelector('main').style.cssText = 'position:fixed;inset:0';
+    const w = innerWidth,
+      h = innerHeight;
+    let pinGeom = { x: 100, y: 80, width: 420, height: 220 };
+    let cbId = 0;
+    const callbacks = new Map();
+    const listeners = new Map();
+    const emit = (event, payload) => {
+      for (const fn of listeners.get(event) || []) fn({ event, payload });
+    };
+    let pinBarShown = 0;
+    let pinDragCalls = 0;
+    let simulateMoveOnDrag = false;
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: cb => {
+        const id = ++cbId;
+        callbacks.set(id, cb);
+        return id;
+      },
+      invoke: async (cmd, args = {}) => {
+        if (cmd === 'plugin:event|listen') {
+          const list = listeners.get(args.event) || [];
+          const fn = callbacks.get(args.handler);
+          if (fn) list.push(fn);
+          listeners.set(args.event, list);
+          return ++cbId;
+        }
+        if (cmd === 'get_config') return { screenshot_snap_distance: 10, theme: 'light' };
+        if (cmd === 'screenshot_pending')
+          return {
+            id: 99,
+            intent: 'capture',
+            width: w,
+            height: h,
+            origin_x: 0,
+            origin_y: 0,
+            cursor_x: 10,
+            cursor_y: 10,
+            monitors: [{ x: 0, y: 0, width: w, height: h, work_x: 0, work_y: 0, work_w: w, work_h: h, scale_factor: 1 }],
+            windows: [],
+          };
+        if (cmd === 'screenshot_frame') return new ArrayBuffer(w * h * 4);
+        if (cmd === 'pin_get_init')
+          return {
+            kind: 'image',
+            mode: 'pin',
+            text: null,
+            image_width: 420,
+            image_height: 220,
+            ...pinGeom,
+            work_x: 0,
+            work_y: 0,
+            work_w: 1920,
+            work_h: 1040,
+            scale_factor: 1,
+            opacity: 1,
+            locked: false,
+            dock: false,
+            view: { rotation: 0, flip_x: false, flip_y: false, gray: false, invert: false, previous: null },
+          };
+        if (cmd === 'pin_get_image') return new ArrayBuffer(420 * 220 * 4);
+        if (cmd === 'pin_fit_geometry' || cmd === 'pin_set_geometry') {
+          pinGeom = {
+            x: args.x ?? pinGeom.x,
+            y: args.y ?? pinGeom.y,
+            width: args.width,
+            height: args.height,
+          };
+          return pinGeom;
+        }
+        if (cmd === 'pin_bar_show') {
+          pinBarShown++;
+          return null;
+        }
+        if (cmd === 'pin_bar_get_state') {
+          return { pin_id: 'pin-test', kind: 'image', has_text: false, locked: false };
+        }
+        if (cmd === 'pin_bar_action') {
+          emit('pin-bar-command', args.action);
+          return null;
+        }
+        if (cmd === 'pin_start_drag') {
+          pinDragCalls++;
+          if (simulateMoveOnDrag) {
+            pinGeom = { ...pinGeom, x: 340, y: 260 };
+            emit('pin-moved', { x: 340, y: 260 });
+            return true;
+          }
+          return false;
+        }
+        if (cmd === 'pin_snap') return [pinGeom.x, pinGeom.y];
+        return [];
+      },
+    };
+    const root = createRoot(document.querySelector('main'));
+    root.render(createElement(ScreenshotOverlay));
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const surface = document.querySelector('.ss-input');
+    surface.setPointerCapture = () => {};
+    const selTop = Math.max(360, Math.floor(h * 0.45));
+    const selBottom = h - 4;
+    for (const [type, x, y] of [
+      ['pointerdown', 80, selTop],
+      ['pointermove', Math.min(w - 420, 680), selBottom],
+      ['pointerup', Math.min(w - 420, 680), selBottom],
+    ]) {
+      surface.dispatchEvent(new PointerEvent(type, { bubbles: true, clientX: x, clientY: y }));
+      await tick();
+    }
+    document.querySelector('[data-hybrid-slot="rect"] .hybrid-tool-button').click();
+    await tick();
+    const selRight = Math.min(w - 420, 680);
+    const selBox = { x: 80, y: selTop, width: selRight - 80, height: selBottom - selTop };
+    const tbRect = document.querySelector('.ss-toolbar').getBoundingClientRect();
+    const propRect = document.querySelector('.floating-properties').getBoundingClientRect();
+    const boxOverlaps = (r, s) =>
+      Math.min(r.right, s.x + s.width) > Math.max(r.left, s.x) &&
+      Math.min(r.bottom, s.y + s.height) > Math.max(r.top, s.y);
+    check(tbRect.bottom <= selBox.y, `ss-toolbar overlapped selection: tb.bottom=${tbRect.bottom} sel.y=${selBox.y}`);
+    check(!boxOverlaps(propRect, selBox), `floating-properties overlapped selection: ${JSON.stringify(propRect)} vs ${JSON.stringify(selBox)}`);
+
+    // 1b. Selection with toolbar below but insufficient room below toolbar: floating properties moves outside selection instead of flipping into selection.
+    root.render(createElement(ScreenshotOverlay, { key: 'second' }));
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const surface2 = document.querySelector('.ss-input');
+    surface2.setPointerCapture = () => {};
+    const sel2Bottom = h - 80;
+    for (const [type, x, y] of [
+      ['pointerdown', 80, 120],
+      ['pointermove', selRight, sel2Bottom],
+      ['pointerup', selRight, sel2Bottom],
+    ]) {
+      surface2.dispatchEvent(new PointerEvent(type, { bubbles: true, clientX: x, clientY: y }));
+      await tick();
+    }
+    document.querySelector('[data-hybrid-slot="rect"] .hybrid-tool-button').click();
+    await tick();
+    const sel2Box = { x: 80, y: 120, width: selRight - 80, height: sel2Bottom - 120 };
+    const tb2Rect = document.querySelector('.ss-toolbar').getBoundingClientRect();
+    const prop2Rect = document.querySelector('.floating-properties').getBoundingClientRect();
+    check(tb2Rect.top >= sel2Box.y + sel2Box.height, `ss-toolbar2 overlapped selection: tb.top=${tb2Rect.top} sel.bottom=${sel2Box.y + sel2Box.height}`);
+    check(!boxOverlaps(prop2Rect, sel2Box), `floating-properties2 overlapped selection: ${JSON.stringify(prop2Rect)} vs ${JSON.stringify(sel2Box)}`);
+    root.unmount();
+    await tick();
+
+    // 2. PinWindow + external PinToolbar: normal pin has NO in-frame toolbar; external PinToolbar triggers annotation mode; annotation window is draggable and preserves moved position.
+    document.querySelector('main').style.cssText = 'position:fixed;left:0;top:0;width:880px;height:360px';
+    const pinRoot = createRoot(document.querySelector('main'));
+    const barRoot = createRoot(barMount);
+    pinRoot.render(createElement(PinWindow, { pinId: 'pin-test' }));
+    barRoot.render(createElement(PinToolbar));
+    await new Promise(resolve => setTimeout(resolve, 150));
+    check(!document.querySelector('main .pin-toolbar'), 'normal pin window still rendered .pin-toolbar inside frame');
+    document.querySelector('.pin-window').dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
+    await tick();
+    check(pinBarShown >= 1, 'hovering pin window did not request external pin-bar');
+
+    const editBtn = barMount.querySelector('button[title*="原地补标注"]');
+    check(Boolean(editBtn), 'external PinToolbar did not render annotation button');
+    editBtn.click();
+    await tick();
+    const main = document.querySelector('main');
+    const barEl = main.querySelector('.pin-toolbar-editing');
+    const imageFrame = main.querySelector('.pin-image-frame');
+    const tools = [...barEl.querySelectorAll('button.ann-btn[aria-pressed]')];
+    const setControlValue = (input, value) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const directFields = {
+      矩形: ['边框宽', '填充', '填充不透明度'],
+      文字: ['字体', '字号', '粗体', '斜体'],
+      画笔: ['粗细', '不透明度'],
+      标注气泡: ['字号', '边框', '填充'],
+      马赛克: ['马赛克', '模糊', '纯色', '矩形', '自由'],
+      水印: ['文字', '字号', '角度'],
+    };
+    for (const width of [760, 750, 602, 599, 320, 880]) {
+      main.style.width = `${width}px`;
+      main.style.height = width === 750 ? '200px' : '360px';
+      const selectTool = tools.find(button => button.getAttribute('aria-label') === '调整选区');
+      selectTool.click();
+      await tick();
+      const baseImgRect = imageFrame.getBoundingClientRect();
+      const baseBarRect = barEl.getBoundingClientRect();
+      check(baseImgRect.height > 0, `toolbar exhausted the canvas at ${width}px (toolbar ${baseBarRect.height}px)`);
+      if (width >= 602) check(baseBarRect.height <= 84, `toolbar wrapped at ${width}px`);
+      check(barEl.querySelector('.ann-options').offsetHeight <= (width >= 602 ? 36 : 64), `properties left too much space at ${width}px`);
+      const checkLayout = label => {
+        const barRect = barEl.getBoundingClientRect();
+        const imageRect = imageFrame.getBoundingClientRect();
+        check(Math.abs(barRect.height - baseBarRect.height) < 0.5, `toolbar height changed for ${label}`);
+        check(barRect.bottom <= imageRect.top + 0.5, `toolbar overlapped image for ${label}`);
+        check(['x', 'y', 'width', 'height'].every(key => Math.abs(imageRect[key] - baseImgRect[key]) < 0.5),
+          `image shifted or resized for ${label}: ${JSON.stringify(imageRect)} vs ${JSON.stringify(baseImgRect)}`);
+      };
+      for (const button of tools.filter(button => button !== selectTool)) {
+        button.click();
+        await tick();
+        const label = `${button.getAttribute('aria-label')} at ${width}px`;
+        const props = barEl.querySelector('.ann-properties');
+        checkLayout(label);
+        const name = button.getAttribute('aria-label');
+        if (name === '选择标注') continue;
+        check(props, `missing property bar for ${label}`);
+        check(!props.querySelector('select[aria-label="样式分组"]'), `extra group selection for ${label}`);
+        for (const field of directFields[name] || []) {
+          const control = props.querySelector(`[aria-label="${field}"]`);
+          check(control?.offsetWidth > 0, `missing direct control ${field} for ${label}`);
+        }
+        const checkRow = () => {
+          const row = props.querySelector('.ann-quick-controls');
+          check(row.scrollWidth <= row.clientWidth + 1, `properties overflowed for ${label}: ${row.scrollWidth} > ${row.clientWidth}`);
+          check(props.scrollWidth <= props.clientWidth + 1, `palette overflowed for ${label}`);
+          check(row.offsetHeight <= 27 && props.offsetHeight <= (width >= 602 ? 27 : 58), `properties wrapped for ${label}`);
+          for (const select of row.querySelectorAll('select')) {
+            check(select.offsetWidth >= 40, `unusable ${select.getAttribute('aria-label')} for ${label}: ${select.offsetWidth}px`);
+          }
+          checkLayout(label);
+        };
+        checkRow();
+        if (name === '画笔' && width === 760) {
+          const range = props.querySelector('input[aria-label="粗细滑杆"]');
+          const number = props.querySelector('input[aria-label="粗细"]');
+          setControlValue(range, '13');
+          await tick();
+          range.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+          await tick();
+          check(number.value === '13', 'brush slider and numeric value diverged');
+          number.focus();
+          setControlValue(number, '7');
+          await tick();
+          number.blur();
+          await tick();
+          check(range.value === '7', 'typing a width did not update the slider');
+        }
+        if (name === '马赛克') {
+          for (const option of ['自由', '纯色', '模糊', '马赛克']) {
+            props.querySelector(`button[aria-label="${option}"]`).click();
+            await Promise.resolve();
+            checkRow();
+          }
+        }
+        if (name === '标注气泡' && width === 760) {
+          const fill = props.querySelector('input[aria-label="填充"]');
+          const before = fill.value;
+          props.querySelector('[aria-label="预设颜色 #3b82f6"]').click();
+          await Promise.resolve();
+          check(props.querySelector('input[aria-label="自定义颜色"]').value === '#3b82f6' && fill.value === before, 'palette changed the wrong property');
+        }
+        const more = props.querySelector('.ann-more-trigger');
+        more.click();
+        await Promise.resolve();
+        const panel = props.querySelector('.ann-more-panel');
+        const bounds = panel.getBoundingClientRect();
+        check(bounds.height > 36 && bounds.left >= 0 && bounds.right <= width && bounds.bottom <= main.clientHeight, `panel outside window for ${label}: ${JSON.stringify(bounds)}`);
+        check(panel.scrollWidth <= panel.clientWidth + 1, `panel overflowed for ${label}: ${panel.scrollWidth} > ${panel.clientWidth}`);
+        check(panel.querySelector('.ann-prop-footer'), `missing reset and remember options for ${label}`);
+        checkLayout(label + ' with more settings');
+        if (name === '文字' && width === 760) {
+          const outline = panel.querySelector('input[aria-label="描边宽"]');
+          outline.focus();
+          setControlValue(outline, '3');
+          await tick();
+          imageFrame.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+          await tick();
+          more.click();
+          await tick();
+          check(props.querySelector('input[aria-label="描边宽"]').value === '3', 'outside dismissal lost a numeric edit');
+          more.click();
+        } else if (name === '文字') {
+          const outline = panel.querySelector('input[aria-label="描边宽"]');
+          check(outline, 'more settings missing text outline');
+          outline.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        } else if (name === '画笔') {
+          const click = new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 });
+          imageFrame.dispatchEvent(click);
+          check(click.defaultPrevented, 'outside press also reached the drawing surface');
+        } else {
+          more.click();
+        }
+        await Promise.resolve();
+        check(!props.querySelector('.ann-more-panel') && button.getAttribute('aria-pressed') === 'true', `dismissal changed the tool for ${label}`);
+        checkLayout(label + ' after closing settings');
+      }
+    }
+    const pinBar = document.querySelector('.pin-toolbar-editing').getBoundingClientRect();
+    const pinSurf = document.querySelector('.pin-surface').getBoundingClientRect();
+    const pinImg = document.querySelector('.pin-image-frame').getBoundingClientRect();
+    check(pinBar.height > 40, 'pin annotation toolbar did not render');
+    check(pinBar.bottom <= pinSurf.top + 0.5, `pin toolbar overlapped surface: bar.bottom=${pinBar.bottom} surface.top=${pinSurf.top}`);
+    check(pinBar.bottom <= pinImg.top + 0.5, `pin toolbar overlapped image: bar.bottom=${pinBar.bottom} img.top=${pinImg.top}`);
+
+    // Dragging grip, toolbar blank space, and surface backdrop while a drawing tool is active must all drag the window.
+    const beforeDrags = pinDragCalls;
+    document.querySelector('.pin-edit-grip').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+    await tick();
+    check(pinDragCalls === beforeDrags + 1, 'dragging .pin-edit-grip did not invoke pin_start_drag');
+
+    document.querySelector('.pin-toolbar-editing').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+    await tick();
+    check(pinDragCalls === beforeDrags + 2, 'dragging blank space on .pin-toolbar-editing did not invoke pin_start_drag');
+
+    simulateMoveOnDrag = true;
+    document.querySelector('.pin-surface').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+    await tick();
+    check(pinDragCalls === beforeDrags + 3, 'dragging .pin-surface backdrop did not invoke pin_start_drag');
+
+    // Exiting annotation mode after dragging must keep the new (x, y) while restoring original image dimensions.
+    Array.from(document.querySelectorAll('.pin-editing-actions button')).find(b => b.textContent === '取消').click();
+    await tick();
+    check(pinGeom.x === 340 && pinGeom.y === 260, `exiting annotation snapped back to old coords: ${JSON.stringify(pinGeom)}`);
+    check(pinGeom.width === 420 && pinGeom.height === 220, `exiting annotation did not restore pin size: ${JSON.stringify(pinGeom)}`);
+
+    barRoot.unmount();
+    pinRoot.unmount();
+  } finally {
+    barMount.remove();
+    document.querySelector('main').style.cssText = prevMainStyle;
+    style.remove();
+  }
+}
+
 test(
   'screenshot editor, precision selection, live transition and translation regressions',
   {
@@ -522,19 +859,25 @@ test(
             resolveId: id => (id.endsWith('editor-test-entry.js') ? entry : null),
             load: id =>
               id === entry
-                ? `export {createElement} from 'react'; export {createRoot} from 'react-dom/client'; export {AnnotationEditor} from './AnnotationEditor'; export {default as ScreenshotOverlay} from '../ScreenshotOverlay'; export {default as PinText} from './PinText';`
+                ? `import '../styles.css'; export {createElement} from 'react'; export {createRoot} from 'react-dom/client'; export {AnnotationEditor} from './AnnotationEditor'; export {default as ScreenshotOverlay} from '../ScreenshotOverlay'; export {default as PinText} from './PinText'; export {default as PinWindow} from '../PinWindow'; export {default as PinToolbar} from '../PinToolbar';`
                 : null,
           },
         ],
         build: { write: false, lib: { entry, name: 'EditorTest', formats: ['iife'] } },
       });
-      const chunk = [result].flat()[0].output.find(item => item.type === 'chunk');
+      const outputs = [result].flat()[0].output;
+      const chunk = outputs.find(item => item.type === 'chunk');
+      const cssText = outputs
+        .filter(item => item.type === 'asset' && item.fileName.endsWith('.css'))
+        .map(item => String(item.source))
+        .join('\n');
       await writeFile(join(dir, 'bundle.js'), chunk.code);
+      await writeFile(join(dir, 'styles.js'), `window.__TEST_CSS__ = ${JSON.stringify(cssText)};`);
       const page = join(dir, 'test.html');
       await writeFile(
         page,
-        `<main style="position:absolute;inset:0;width:400px;height:300px"></main><div class="ss-toolbar"></div>
-      <script src="bundle.js"></script><script>(${exercise})(EditorTest).then(()=>(${exerciseTranslation})(EditorTest)).then(()=>document.body.textContent='PASSED', e=>document.body.textContent=e.stack)</script>`,
+        `<!doctype html><meta charset="utf-8"><main style="position:absolute;inset:0;width:400px;height:300px"></main><div class="ss-toolbar"></div>
+      <script src="styles.js"></script><script src="bundle.js"></script><script>(${exercise})(EditorTest).then(()=>(${exerciseTranslation})(EditorTest)).then(()=>(${exerciseOutsidePlacement})(EditorTest,window.__TEST_CSS__)).then(()=>document.body.textContent='PASSED', e=>document.body.textContent=e.stack)</script>`,
       );
       const { stdout } = await promisify(execFile)(
         browser,
@@ -542,14 +885,15 @@ test(
           '--headless',
           '--disable-gpu',
           '--no-first-run',
+          '--window-size=1280,800',
           `--user-data-dir=${join(dir, 'profile')}`,
-          '--virtual-time-budget=10000',
+          '--virtual-time-budget=20000',
           '--dump-dom',
           pathToFileURL(page).href,
         ],
         { timeout: 30000 },
       );
-      assert.match(stdout, /<body>PASSED<\/body>/, stdout.slice(0, 600));
+      assert.match(stdout, /<body>PASSED<\/body>/, stdout.match(/<body>[\s\S]*<\/body>/)?.[0] ?? stdout.slice(-600));
     } finally {
       await rm(dir, { recursive: true, force: true, maxRetries: 5 });
     }

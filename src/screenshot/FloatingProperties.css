@@ -74,28 +74,7 @@ body:not(:has(.ss-toolbar)) .floating-properties { visibility: hidden; pointer-e
 }
 .floating-properties .ann-prop-field input:has(+ small) { padding-right: 22px; }
 .floating-properties .ann-slider { grid-column: 1 / -1; gap: 12px; }
-.floating-properties .ann-slider input[type=range] {
-  flex: 1;
-  cursor: pointer;
-  appearance: none;
-  min-height: 0;
-  height: 24px;
-  padding: 10px 0;
-  border: 0;
-  margin: 0 4px;
-  background: linear-gradient(var(--accent),var(--accent)) no-repeat var(--border-strong);
-  background-origin: content-box;
-  background-clip: content-box;
-}
-.floating-properties .ann-slider input[type=range]::-webkit-slider-thumb {
-  appearance: none;
-  width: 13px;
-  height: 13px;
-  border-radius: 50%;
-  background: var(--surface-solid, var(--surface));
-  border: 2px solid var(--accent);
-  box-shadow: 0 1px 3px #0002;
-}
+.floating-properties .ann-slider input[type=range] { flex: 1; }
 .floating-properties .ann-segments {
   display: flex;
   align-items: center;
