@@ -297,7 +297,7 @@ fn resolved_skin(theme: &str, dark: bool) -> &'static str {
 fn supports_glass_backdrop(label: &str) -> bool {
     matches!(
         label,
-        "main" | "clipboard" | "translate" | "settings" | "capture-bar" | "capture-toast"
+        "main" | "clipboard" | "translate" | "settings" | "capture-bar" | "capture-toast" | "pin-bar"
     )
 }
 

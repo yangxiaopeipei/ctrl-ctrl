@@ -1266,6 +1266,12 @@ fn start_capture_inner(app: &tauri::AppHandle, intent: &str, hide_main: bool) ->
                 hid_any = true;
             }
         }
+        if let Some(pbar) = app.get_webview_window("pin-bar") {
+            if pbar.is_visible().unwrap_or(false) {
+                crate::pin::hide_pin_bar(app);
+                hid_any = true;
+            }
+        }
         if hide_main {
             if let Some(main_win) = app.get_webview_window("main") {
                 if main_win.is_visible().map_err(|e| e.to_string())? {

@@ -135,6 +135,13 @@ fn main() {
                 }
                 return;
             }
+            if label == "pin-bar" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    pin::hide_pin_bar(w.app_handle());
+                }
+                return;
+            }
             if !matches!(label, "main" | "clipboard" | "translate") {
                 return;
             }
@@ -285,6 +292,12 @@ fn main() {
             pin::pin_save,
             pin::pin_start_drag,
             pin::pin_set_docked,
+            pin::pin_bar_get_state,
+            pin::pin_bar_show,
+            pin::pin_bar_leave,
+            pin::pin_bar_hover,
+            pin::pin_bar_resize,
+            pin::pin_bar_action,
             commands::snippet_list,
             commands::snippet_save,
             commands::snippet_delete,

@@ -1,0 +1,80 @@
+html[data-window="pin-bar"],
+html[data-window="pin-bar"] body,
+html[data-window="pin-bar"] #root {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--surface);
+  color: var(--fg);
+  user-select: none;
+}
+
+html[data-glass="true"][data-window="pin-bar"],
+html[data-glass="true"][data-window="pin-bar"] body,
+html[data-glass="true"][data-window="pin-bar"] #root {
+  background: transparent;
+}
+
+html[data-glass="true"] .pin-bar-shell {
+  background: var(--bg);
+  background-image: var(--lg-shell-sheen);
+  box-shadow: var(--lg-shell-rim);
+}
+
+.pin-bar-shell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--fg);
+  font: 12px/1 var(--font-sans, "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif);
+}
+
+.pin-bar-inner {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  width: max-content;
+  gap: 2px;
+  padding: 3px 4px;
+}
+
+.pin-bar-inner > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-control, 6px);
+  background: transparent;
+  color: var(--fg);
+  font: 500 var(--text-caption, 12px)/1 var(--font-sans, "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--motion-fast, 120ms) ease, color var(--motion-fast, 120ms) ease;
+}
+
+.pin-bar-inner > button:hover {
+  background: var(--surface-3);
+  color: var(--fg);
+}
+
+.pin-bar-inner > button.pin-bar-close {
+  padding: 0 7px;
+}
+
+.pin-bar-inner > button.pin-bar-close:hover {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+
+.pin-bar-inner > button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}

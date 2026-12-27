@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { api, type Config } from "./api";
-import { useFonts, useTheme, XIcon } from "./ui";
+import { useFonts, useTheme } from "./ui";
 import { AnnotationEditor, type AnnotationEditorHandle } from "./screenshot/AnnotationEditor";
 import type { Annotation } from "./screenshot/annotation";
+import { ToolIcon } from "./screenshot/ToolIcon";
 import PinText, { type PinTextCache } from "./screenshot/PinText";
 import "./PinWindow.css";
 
@@ -111,7 +112,6 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   const [config, setConfig] = useState<Config | null>(null);
   const [init, setInit] = useState<Init | null>(null);
   const [image, setImage] = useState<HTMLCanvasElement | null>(null);
-  const [geometry, setGeometry] = useState<Geometry>({ x: 0, y: 0, width: 1, height: 1 });
   const [mode, setMode] = useState<Mode>("pin");
   const [panelOpen, setPanelOpen] = useState<boolean>(loadPanelPref);
   const [appearance, setAppearance] = useState<Appearance>(loadAppearance);
@@ -124,6 +124,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   const [dockHidden, setDockHidden] = useState(false);
   const [through, setThrough] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [annotationActive, setAnnotationActive] = useState(false);
   const [rotation, setRotation] = useState(0);
   const [flipX, setFlipX] = useState(false);
   const [flipY, setFlipY] = useState(false);
@@ -136,9 +137,14 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   const [toast, setToast] = useState("");
   const [host, setHost] = useState<HTMLDivElement | null>(null);
   const [viewSize, setViewSize] = useState({ width: 1, height: 1 });
+  const geometryRef = useRef<Geometry>({ x: 0, y: 0, width: 1, height: 1 });
+  const geometrySeq = useRef(0);
   const previous = useRef<Geometry | null>(null);
-  const editGeometry = useRef<Geometry | null>(null);
+  const editGeometry = useRef<{ before: Geometry; fitted: Geometry } | null>(null);
   const pinGeometry = useRef<Geometry | null>(null);
+  const hoveredRef = useRef(false);
+  const canShowBarRef = useRef(false);
+  const barCmdRef = useRef<(cmd: string) => void>(() => {});
   const textCacheRef = useRef<PinTextCache | null>(null);
   const imageCanvas = useRef<HTMLCanvasElement | null>(null);
   const originalImage = useRef<HTMLCanvasElement | null>(null);
@@ -148,6 +154,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   const toastTimer = useRef(0);
   const editor = useRef<AnnotationEditorHandle>(null);
   const surface = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const hidden = useRef(false);
   const report = (e: unknown) => setError(String(e));
 
@@ -217,7 +224,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
       annotationNextStep.current = null;
       setInit(data);
       setImage(canvas);
-      setGeometry(nextGeom);
+      geometryRef.current = nextGeom;
       setMode(data.mode);
       setOpacity(data.opacity);
       setLocked(data.locked);
@@ -232,6 +239,9 @@ export default function PinWindow({ pinId }: { pinId: string }) {
       if (data.opacity < 1) await invoke("pin_set_opacity", { opacity: data.opacity });
       await invoke("pin_ready");
       readyRef.current = true;
+      if (hoveredRef.current && canShowBarRef.current) {
+        void invoke("pin_bar_show").catch(() => {});
+      }
     })().catch((e) => {
       if (!alive) return;
       if (!readyRef.current) {
@@ -259,6 +269,8 @@ export default function PinWindow({ pinId }: { pinId: string }) {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     let unlistenBlocked: (() => void) | undefined;
+    let unlistenMoved: (() => void) | undefined;
+    let unlistenBarCmd: (() => void) | undefined;
     listen<boolean>("pin-click-through-changed", (e) => {
       setThrough((prev) => {
         if (prev && !e.payload) notify("已退出鼠标穿透");
@@ -278,10 +290,28 @@ export default function PinWindow({ pinId }: { pinId: string }) {
         else unlistenBlocked = fn;
       })
       .catch(report);
+    listen<{ x: number; y: number }>("pin-moved", (e) => {
+      geometryRef.current = { ...geometryRef.current, x: e.payload.x, y: e.payload.y };
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenMoved = fn;
+      })
+      .catch(report);
+    listen<string>("pin-bar-command", (e) => {
+      barCmdRef.current(e.payload);
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenBarCmd = fn;
+      })
+      .catch(report);
     return () => {
       disposed = true;
       unlisten?.();
       unlistenBlocked?.();
+      unlistenMoved?.();
+      unlistenBarCmd?.();
     };
   }, [notify]);
 
@@ -301,11 +331,25 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   useEffect(() => {
     const el = surface.current;
     if (!el) return;
-    const observer = new ResizeObserver(() =>
-      setViewSize({ width: el.clientWidth, height: el.clientHeight }),
-    );
+    const sync = () =>
+      setViewSize((prev) =>
+        prev.width === el.clientWidth && prev.height === el.clientHeight
+          ? prev
+          : { width: el.clientWidth, height: el.clientHeight },
+      );
+    sync();
+    const observer = new ResizeObserver(sync);
     observer.observe(el);
-    return () => observer.disconnect();
+    const bar = toolbarRef.current;
+    let mutation: MutationObserver | null = null;
+    if (bar) {
+      mutation = new MutationObserver(sync);
+      mutation.observe(bar, { childList: true, subtree: true, attributes: true });
+    }
+    return () => {
+      observer.disconnect();
+      mutation?.disconnect();
+    };
   }, [init, mode, editing]);
 
   // Sync window geometry into Rust whenever the user resizes a dual-pane text window.
@@ -315,7 +359,11 @@ export default function PinWindow({ pinId }: { pinId: string }) {
     const onResize = () => {
       clearTimeout(timer);
       timer = window.setTimeout(() => {
-        invoke<Geometry>("pin_sync_geometry").then(setGeometry).catch(() => {});
+        invoke<Geometry>("pin_sync_geometry")
+          .then((g) => {
+            geometryRef.current = g;
+          })
+          .catch(() => {});
       }, 150);
     };
     window.addEventListener("resize", onResize);
@@ -326,31 +374,53 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   }, [mode]);
 
   const move = useCallback(async (next: Geometry) => {
+    const seq = ++geometrySeq.current;
     const safe = {
-      ...next,
       x: Math.round(next.x),
       y: Math.round(next.y),
       width: Math.max(1, Math.round(next.width)),
       height: Math.max(1, Math.round(next.height)),
     };
-    await invoke("pin_set_geometry", safe);
-    setGeometry(safe);
+    geometryRef.current = safe;
+    const applied = await invoke<Geometry>("pin_set_geometry", safe);
+    if (seq === geometrySeq.current) {
+      geometryRef.current = applied;
+    }
+    return applied;
   }, []);
 
-  const fitMove = useCallback(async (next: Geometry) => {
+  const resize = useCallback(async (width: number, height: number) => {
+    const seq = ++geometrySeq.current;
+    const safeW = Math.max(1, Math.round(width));
+    const safeH = Math.max(1, Math.round(height));
+    geometryRef.current = { ...geometryRef.current, width: safeW, height: safeH };
+    const applied = await invoke<Geometry>("pin_set_geometry", {
+      width: safeW,
+      height: safeH,
+    });
+    if (seq === geometrySeq.current) {
+      geometryRef.current = applied;
+    }
+    return applied;
+  }, []);
+
+  const fitMove = useCallback(async (next: { x?: number; y?: number; width: number; height: number }) => {
+    const seq = ++geometrySeq.current;
     const applied = await invoke<Geometry>("pin_fit_geometry", {
-      x: Math.round(next.x),
-      y: Math.round(next.y),
+      x: next.x !== undefined ? Math.round(next.x) : undefined,
+      y: next.y !== undefined ? Math.round(next.y) : undefined,
       width: Math.max(1, Math.round(next.width)),
       height: Math.max(1, Math.round(next.height)),
     });
-    setGeometry(applied);
+    if (seq === geometrySeq.current) {
+      geometryRef.current = applied;
+    }
     return applied;
   }, []);
 
   const snap = useCallback(async () => {
     const [x, y] = await invoke<[number, number]>("pin_snap");
-    setGeometry((g) => ({ ...g, x, y }));
+    geometryRef.current = { ...geometryRef.current, x, y };
   }, []);
 
   const options = useCallback((l: boolean, d: boolean) => {
@@ -365,18 +435,17 @@ export default function PinWindow({ pinId }: { pinId: string }) {
 
   const fold = useCallback(() => {
     if (collapsed && previous.current) {
-      move({ ...previous.current, x: geometry.x, y: geometry.y }).catch(report);
+      resize(previous.current.width, previous.current.height).catch(report);
       previous.current = null;
       setCollapsed(false);
     } else if (!collapsed) {
-      previous.current = geometry;
-      const factor = Math.min(1, 120 / Math.max(geometry.width, geometry.height));
-      move({ ...geometry, width: geometry.width * factor, height: geometry.height * factor }).catch(
-        report,
-      );
+      const cur = geometryRef.current;
+      previous.current = cur;
+      const factor = Math.min(1, 120 / Math.max(cur.width, cur.height));
+      resize(cur.width * factor, cur.height * factor).catch(report);
       setCollapsed(true);
     }
-  }, [collapsed, geometry, move]);
+  }, [collapsed, resize]);
 
   const toggleThrough = useCallback(() => {
     const next = !through;
@@ -431,27 +500,45 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   }, []);
 
   const beginEdit = useCallback(async () => {
+    if (editing || !image) return;
     setMode("pin");
+    setMenu(false);
+    setAnnotationActive(false);
+    hidden.current = false;
+    setDockHidden(false);
+    void invoke("pin_bar_leave").catch(() => {});
     await invoke("pin_set_resizable", { resizable: false }).catch(() => {});
-    editGeometry.current = geometry;
-    const minWidth = Math.round(560 * window.devicePixelRatio);
-    const minHeight = Math.round(240 * window.devicePixelRatio);
-    if (geometry.width < minWidth || geometry.height < minHeight) {
-      await fitMove({
-        ...geometry,
-        width: Math.max(minWidth, geometry.width),
-        height: Math.max(minHeight, geometry.height),
-      });
-    }
+    const cur = geometryRef.current;
+    const dpr = Math.max(1, init?.scale_factor || window.devicePixelRatio || 1);
+    const minWidth = Math.round(760 * dpr);
+    const extraH = Math.round(84 * dpr);
+    const minHeight = Math.round(200 * dpr);
+    const fitted = await fitMove({
+      width: Math.max(minWidth, cur.width),
+      height: Math.max(minHeight, cur.height + extraH),
+    });
+    editGeometry.current = { before: cur, fitted };
     setEditing(true);
-  }, [geometry, fitMove]);
+  }, [editing, image, fitMove, init]);
 
   const endEdit = useCallback(async () => {
     setEditing(false);
+    setAnnotationActive(false);
     if (editGeometry.current) {
-      const original = editGeometry.current;
+      const { before, fitted } = editGeometry.current;
       editGeometry.current = null;
-      await move(original);
+      const cur = geometryRef.current;
+      const userMoved = cur.x !== fitted.x || cur.y !== fitted.y;
+      if (userMoved) {
+        await move({
+          x: cur.x,
+          y: cur.y,
+          width: before.width,
+          height: before.height,
+        });
+      } else {
+        await move(before);
+      }
     }
   }, [move]);
 
@@ -478,13 +565,18 @@ export default function PinWindow({ pinId }: { pinId: string }) {
   const switchMode = useCallback(
     async (m: Mode) => {
       setEditing(false);
+      setAnnotationActive(false);
       setMenu(false);
       hidden.current = false;
       setDockHidden(false);
+      if (m !== "pin") {
+        void invoke("pin_bar_leave").catch(() => {});
+      }
+      const cur = geometryRef.current;
       if (m !== "pin" && mode === "pin" && init && image) {
-        pinGeometry.current = geometry;
+        pinGeometry.current = cur;
         const want = computeTextWindowGeom(
-          geometry,
+          cur,
           image.width,
           image.height,
           init.work_w,
@@ -492,19 +584,19 @@ export default function PinWindow({ pinId }: { pinId: string }) {
           init.scale_factor,
           panelOpen,
         );
-        await fitMove(want).catch(report);
+        await fitMove({ width: want.width, height: want.height }).catch(report);
         await invoke("pin_set_resizable", { resizable: true }).catch(() => {});
       } else if (m === "pin" && mode !== "pin") {
         await invoke("pin_set_resizable", { resizable: false }).catch(() => {});
-        const orig = pinGeometry.current ?? (init ? { x: geometry.x, y: geometry.y, width: init.width, height: init.height } : null);
+        const orig = pinGeometry.current ?? (init ? { x: cur.x, y: cur.y, width: init.width, height: init.height } : null);
         pinGeometry.current = null;
         if (orig) {
-          await fitMove({ ...orig, x: geometry.x, y: geometry.y }).catch(report);
+          await fitMove({ width: orig.width, height: orig.height }).catch(report);
         }
       }
       setMode(m);
     },
-    [mode, init, image, geometry, panelOpen, fitMove],
+    [mode, init, image, panelOpen, fitMove],
   );
 
   const togglePanel = useCallback(() => {
@@ -515,7 +607,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
     } catch {}
     if (mode !== "pin" && init && image) {
       const want = computeTextWindowGeom(
-        geometry,
+        geometryRef.current,
         image.width,
         image.height,
         init.work_w,
@@ -523,9 +615,9 @@ export default function PinWindow({ pinId }: { pinId: string }) {
         init.scale_factor,
         next,
       );
-      void fitMove(want).catch(report);
+      void fitMove({ width: want.width, height: want.height }).catch(report);
     }
-  }, [panelOpen, mode, init, image, geometry, fitMove]);
+  }, [panelOpen, mode, init, image, fitMove]);
 
   const copyPin = useCallback(() => {
     invoke("pin_copy").then(() => notify(image ? "已复制原图" : "已复制文本"), report);
@@ -557,7 +649,19 @@ export default function PinWindow({ pinId }: { pinId: string }) {
       }
       if (inEditable) return;
       if (e.target instanceof HTMLElement && e.target.closest("button") && e.key === " ") return;
-      if (editing) return;
+      if (editing) {
+        if (!annotationActive && e.key.startsWith("Arrow")) {
+          e.preventDefault();
+          const d = e.shiftKey ? 10 : 1;
+          const cur = geometryRef.current;
+          move({
+            ...cur,
+            x: cur.x + (e.key === "ArrowRight" ? d : e.key === "ArrowLeft" ? -d : 0),
+            y: cur.y + (e.key === "ArrowDown" ? d : e.key === "ArrowUp" ? -d : 0),
+          }).catch(report);
+        }
+        return;
+      }
       const k = e.key.toLowerCase();
       if (e.ctrlKey && k === "3") {
         e.preventDefault();
@@ -645,10 +749,11 @@ export default function PinWindow({ pinId }: { pinId: string }) {
       if (!locked && e.key.startsWith("Arrow")) {
         e.preventDefault();
         const d = e.shiftKey ? 10 : 1;
+        const cur = geometryRef.current;
         move({
-          ...geometry,
-          x: geometry.x + (e.key === "ArrowRight" ? d : e.key === "ArrowLeft" ? -d : 0),
-          y: geometry.y + (e.key === "ArrowDown" ? d : e.key === "ArrowUp" ? -d : 0),
+          ...cur,
+          x: cur.x + (e.key === "ArrowRight" ? d : e.key === "ArrowLeft" ? -d : 0),
+          y: cur.y + (e.key === "ArrowDown" ? d : e.key === "ArrowUp" ? -d : 0),
         }).catch(report);
       }
     };
@@ -656,6 +761,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
     return () => window.removeEventListener("keydown", key);
   }, [
     editing,
+    annotationActive,
     toggleThrough,
     close,
     locked,
@@ -664,7 +770,6 @@ export default function PinWindow({ pinId }: { pinId: string }) {
     fold,
     image,
     mode,
-    geometry,
     move,
     collapsed,
     rotation,
@@ -698,37 +803,97 @@ export default function PinWindow({ pinId }: { pinId: string }) {
       const next = Math.max(0.2, Math.min(1, opacity + (e.deltaY < 0 ? 0.05 : -0.05)));
       setOpacity(next);
       invoke("pin_set_opacity", { opacity: next }).catch(report);
-    } else if (!locked && !collapsed) {
+    } else if (!locked && !collapsed && !editing) {
       const step = e.altKey ? 1.025 : appearance.zoomStep;
       const factor = e.deltaY < 0 ? step : 1 / step;
-      const baseW = init?.width || geometry.width;
-      const nextW = Math.max(baseW * 0.25, Math.min(baseW * 4, geometry.width * factor));
-      const ratio = nextW / geometry.width;
-      move({ ...geometry, width: nextW, height: geometry.height * ratio }).catch(report);
+      const cur = geometryRef.current;
+      const baseW = init?.width || cur.width;
+      const baseH = init?.height || cur.height;
+      const nextW = Math.max(baseW * 0.25, Math.min(baseW * 4, cur.width * factor));
+      const nextH = nextW * (baseH / Math.max(1, baseW));
+      resize(nextW, nextH).catch(report);
     }
   };
 
+  const canShowExternalBar = Boolean(
+    init && mode === "pin" && !editing && !menu && !dockHidden && !through,
+  );
+  canShowBarRef.current = canShowExternalBar;
+
+  useEffect(() => {
+    if (!readyRef.current) return;
+    if (!canShowExternalBar) {
+      void invoke("pin_bar_leave").catch(() => {});
+    } else if (hoveredRef.current) {
+      void invoke("pin_bar_show").catch(() => {});
+    }
+  }, [canShowExternalBar]);
+
+  barCmdRef.current = (cmd: string) => {
+    switch (cmd) {
+      case "copy":
+        copyPin();
+        break;
+      case "ocr":
+        void switchMode("ocr");
+        break;
+      case "translate":
+        void switchMode("translate");
+        break;
+      case "translate_text":
+        if (init?.text) api.openTranslate(init.text, true).catch(report);
+        break;
+      case "edit":
+        beginEdit().catch(report);
+        break;
+      case "toggle_lock":
+        options(!locked, dock);
+        notify(!locked ? "贴图已锁定" : "已解锁贴图");
+        break;
+      case "close":
+        close();
+        break;
+    }
+  };
+
+  const runWindowDrag = useCallback(() => {
+    if (locked && !editing) return;
+    invoke<boolean>("pin_start_drag")
+      .then((moved) => (moved ? snap() : undefined))
+      .then(() => {
+        if (hoveredRef.current && canShowBarRef.current) {
+          void invoke("pin_bar_show").catch(() => {});
+        }
+      })
+      .catch(report);
+  }, [locked, editing, snap]);
+
   const startWindowDrag = useCallback(
     (e: React.MouseEvent) => {
-      if (e.button !== 0 || locked || editing) return;
-      if ((e.target as HTMLElement).closest("button,textarea,input,select")) return;
-      invoke("pin_start_drag").then(snap).catch(report);
+      if (e.button !== 0 || (locked && !editing)) return;
+      if ((e.target as HTMLElement).closest("button,textarea,input,select,label")) return;
+      runWindowDrag();
     },
-    [locked, editing, snap],
+    [locked, editing, runWindowDrag],
   );
 
   const drag = (e: React.MouseEvent) => {
     if (mode !== "pin") return;
     if (e.button === 1 && init && !locked && !editing) e.preventDefault();
-    if (
-      e.button !== 0 ||
-      locked ||
-      editing ||
-      (e.target as HTMLElement).closest("button,textarea,input,select,.pin-note-text")
-    ) {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (target.closest("button,textarea,input,select,label,.pin-note-text,.pin-menu")) {
       return;
     }
-    invoke("pin_start_drag").then(snap).catch(report);
+    if (editing) {
+      if (annotationActive && target.closest(".pin-image-frame")) {
+        return;
+      }
+      runWindowDrag();
+      return;
+    }
+    if (locked) return;
+    runWindowDrag();
   };
 
   const dockHide = () => {
@@ -758,14 +923,14 @@ export default function PinWindow({ pinId }: { pinId: string }) {
 
   return (
     <div
-      className={`pin-window${!appearance.border ? " pin-no-border" : ""}${appearance.shadow ? " pin-shadow" : ""}${through ? " pin-through" : ""}${locked ? " pin-locked" : ""}${dockHidden ? " pin-docked-hidden" : ""}${!image ? " pin-kind-text" : ""}${isTextWorkspace ? " pin-text-mode" : ""}`}
+      className={`pin-window${!appearance.border ? " pin-no-border" : ""}${appearance.shadow ? " pin-shadow" : ""}${through ? " pin-through" : ""}${locked ? " pin-locked" : ""}${dockHidden ? " pin-docked-hidden" : ""}${!image ? " pin-kind-text" : ""}${isTextWorkspace ? " pin-text-mode" : ""}${editing ? " pin-editing" : ""}`}
       onWheel={wheel}
       onMouseDown={drag}
       onAuxClick={(e) => {
         if (e.button !== 1 || !init || locked || editing || mode !== "pin") return;
         if ((e.target as HTMLElement).closest("button, input, textarea, select, .pin-menu")) return;
         e.preventDefault();
-        move({ ...geometry, width: init.width, height: init.height })
+        resize(init.width, init.height)
           .then(() => {
             previous.current = null;
             setCollapsed(false);
@@ -773,15 +938,32 @@ export default function PinWindow({ pinId }: { pinId: string }) {
           })
           .catch(report);
       }}
-      onMouseEnter={dockShow}
-      onMouseLeave={dockHide}
+      onMouseEnter={() => {
+        hoveredRef.current = true;
+        dockShow();
+        if (canShowBarRef.current) {
+          void invoke("pin_bar_show").catch(() => {});
+        }
+      }}
+      onMouseMove={() => {
+        if (!hoveredRef.current) {
+          hoveredRef.current = true;
+          if (canShowBarRef.current) {
+            void invoke("pin_bar_show").catch(() => {});
+          }
+        }
+      }}
+      onMouseLeave={() => {
+        hoveredRef.current = false;
+        dockHide();
+      }}
       onContextMenu={(e) => {
         if (isTextWorkspace) return;
         e.preventDefault();
         setMenu((v) => !v);
       }}
       onDoubleClick={(e) => {
-        if (mode === "pin" && e.shiftKey && !locked) fold();
+        if (mode === "pin" && e.shiftKey && !locked && !editing) fold();
       }}
     >
       {isTextWorkspace && image ? (
@@ -824,6 +1006,7 @@ export default function PinWindow({ pinId }: { pinId: string }) {
                     initialNextStep={annotationNextStep.current}
                     rect={{ x: 0, y: 0, width: image.width, height: image.height }}
                     toolbarHost={host}
+                    onActiveChange={setAnnotationActive}
                   />
                 )}
               </div>
@@ -834,13 +1017,31 @@ export default function PinWindow({ pinId }: { pinId: string }) {
             )}
           </div>
 
-          <div
-            className={`pin-toolbar${editing ? " pin-toolbar-editing" : ""}`}
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            {editing ? (
-              <>
-                <div ref={setHost} />
+          {editing && (
+            <div
+              ref={toolbarRef}
+              className="pin-toolbar pin-toolbar-editing"
+              onMouseDownCapture={(e) => {
+                if (e.button !== 0) return;
+                const target = e.target as HTMLElement;
+                if (
+                  target.closest(
+                    "button, input, textarea, select, label, a, [role='menuitem'], [role='slider'], .ann-prop-field, .ann-prop-toggle, .ann-more-panel",
+                  )
+                ) {
+                  return;
+                }
+                e.preventDefault();
+                e.stopPropagation();
+                runWindowDrag();
+              }}
+              onMouseDown={(e) => e.stopPropagation()}
+            >
+              <span className="pin-edit-grip" title="按住拖动窗口">
+                <ToolIcon name="grip" />
+              </span>
+              <div ref={setHost} className="pin-editing-tools" />
+              <div className="pin-editing-actions">
                 <button
                   type="button"
                   className="pin-btn-primary"
@@ -851,72 +1052,9 @@ export default function PinWindow({ pinId }: { pinId: string }) {
                 <button type="button" onClick={() => endEdit().catch(report)}>
                   取消
                 </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  title={image ? "复制原图 (Ctrl+C)" : "复制文本 (Ctrl+C)"}
-                  onClick={copyPin}
-                >
-                  复制
-                </button>
-                {image ? (
-                  <>
-                    <button
-                      type="button"
-                      title="OCR 提取文字 (O)"
-                      onClick={() => void switchMode("ocr")}
-                    >
-                      OCR
-                    </button>
-                    <button
-                      type="button"
-                      title="截图翻译 (T)"
-                      onClick={() => void switchMode("translate")}
-                    >
-                      翻译
-                    </button>
-                    <button
-                      type="button"
-                      title="原地补标注 (Space)"
-                      onClick={() => beginEdit().catch(report)}
-                    >
-                      标注
-                    </button>
-                  </>
-                ) : (
-                  init?.text && (
-                    <button
-                      type="button"
-                      title="送入 Ctrl Ctrl 翻译面板"
-                      onClick={() => api.openTranslate(init.text!, true).catch(report)}
-                    >
-                      翻译
-                    </button>
-                  )
-                )}
-                <button
-                  type="button"
-                  title={locked ? "解锁贴图 (L)" : "锁定贴图防误触 (L)"}
-                  onClick={() => {
-                    options(!locked, dock);
-                    notify(!locked ? "贴图已锁定" : "已解锁贴图");
-                  }}
-                >
-                  {locked ? "解锁" : "锁定"}
-                </button>
-                <button
-                  type="button"
-                  title={locked ? "贴图已锁定，请先解锁再关闭" : "关闭贴图 (Esc)"}
-                  aria-label="关闭贴图"
-                  onClick={close}
-                >
-                  <XIcon size={12} />
-                </button>
-              </>
-            )}
-          </div>
+              </div>
+            </div>
+          )}
 
           {menu && (
             <div className="pin-menu" onMouseDown={(e) => e.stopPropagation()}>
@@ -924,6 +1062,9 @@ export default function PinWindow({ pinId }: { pinId: string }) {
                 [image ? "复制原图 (Ctrl+C)" : "复制文本 (Ctrl+C)", copyPin],
                 ...(image
                   ? [
+                      ["原地补标注 (Space)", () => beginEdit()],
+                      ["OCR 提取文字 (O)", () => switchMode("ocr")],
+                      ["截图翻译 (T)", () => switchMode("translate")],
                       ["快速保存原图 (Ctrl+S)", () => savePin(false)],
                       ["原图另存为… (Ctrl+Shift+S)", () => savePin(true)],
                     ]

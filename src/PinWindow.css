@@ -43,7 +43,7 @@ body:has(.pin-window),
   border-color: transparent;
 }
 
-.pin-window.pin-shadow:not(.pin-text-mode)::before {
+.pin-window.pin-shadow:not(.pin-text-mode):not(.pin-editing)::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -63,10 +63,28 @@ body:has(.pin-window),
   background: color-mix(in srgb, var(--accent) 16%, transparent);
 }
 
+.pin-window.pin-editing {
+  display: flex;
+  flex-direction: column;
+  container-type: size;
+}
+
 .pin-surface {
   position: absolute;
   inset: 0;
   overflow: hidden;
+}
+
+.pin-window.pin-editing .pin-surface {
+  position: relative;
+  inset: auto;
+  flex: 1 1 0;
+  min-height: 0;
+  cursor: move;
+}
+
+.pin-window.pin-editing .pin-image-frame {
+  cursor: default;
 }
 
 .pin-image-frame {
@@ -124,19 +142,81 @@ body:has(.pin-window),
   opacity: 1;
 }
 
-.pin-toolbar-editing {
-  left: 6px;
-  right: 6px;
+.pin-toolbar.pin-toolbar-editing {
+  position: relative;
+  inset: auto;
+  order: -1;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+  box-sizing: border-box;
+  gap: 4px 2px;
+  padding: 5px 7px;
+  border: 0;
+  border-bottom: 1px solid var(--border-strong);
+  border-radius: 0;
+  background: var(--surface-overlay, var(--surface));
+  backdrop-filter: var(--lg-backdrop, none);
+  box-shadow: none;
+  opacity: 1;
+  cursor: move;
+  user-select: none;
+}
+
+.pin-edit-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 30px;
+  margin-right: 2px;
+  color: var(--fg-3, var(--fg-2));
+  cursor: grab;
+}
+
+.pin-edit-grip:hover {
+  color: var(--fg);
+}
+
+.pin-edit-grip:active {
+  cursor: grabbing;
+}
+
+.pin-editing-tools {
+  display: contents;
+}
+
+.pin-editing-actions {
+  display: flex;
+  align-items: center;
   gap: 4px;
-  max-height: 60%;
+  flex-shrink: 0;
+  margin-left: auto;
+  padding-left: 6px;
+  min-height: 30px;
 }
 
-.pin-toolbar-editing > div {
-  min-width: 0;
-  max-width: 100%;
+.pin-toolbar-editing .ann-standalone,
+.pin-toolbar-editing .ann-bar,
+.pin-toolbar-editing .ann-more-tools {
+  display: contents;
 }
 
-.pin-toolbar button:not(.ann-btn, .hybrid-tool-button, .hybrid-tool-expand),
+.pin-toolbar-editing .ann-btn {
+  flex: 0 1 30px;
+  width: 30px;
+  min-width: 24px;
+  height: 30px;
+}
+
+.pin-toolbar > button,
+.pin-editing-actions > button,
 .pin-menu button {
   color: var(--fg);
   background: transparent;
@@ -150,7 +230,8 @@ body:has(.pin-window),
   transition: background var(--motion-fast, 120ms) ease, color var(--motion-fast, 120ms) ease;
 }
 
-.pin-toolbar button:not(.ann-btn, .hybrid-tool-button, .hybrid-tool-expand, .pin-btn-primary):hover:not(:disabled),
+.pin-toolbar > button:not(.pin-btn-primary):hover:not(:disabled),
+.pin-editing-actions > button:not(.pin-btn-primary):hover:not(:disabled),
 .pin-menu button:hover:not(:disabled) {
   background: var(--surface-3);
   color: var(--fg);
@@ -176,7 +257,7 @@ body:has(.pin-window),
 
 .pin-menu {
   position: absolute;
-  top: min(38px, 10%);
+  top: 6px;
   right: 6px;
   z-index: 10;
   display: flex;

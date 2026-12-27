@@ -13,6 +13,7 @@ const CaptureToast = lazy(() => import("./CaptureToast"));
 const GifPreview = lazy(() => import("./GifPreview"));
 const ScrollPreview = lazy(() => import("./ScrollPreview"));
 const PinWindow = lazy(() => import("./PinWindow"));
+const PinToolbar = lazy(() => import("./PinToolbar"));
 
 const label = getCurrentWindow().label;
 document.documentElement.dataset.window = label;
@@ -34,6 +35,8 @@ const rootEl =
     <GifPreview />
   ) : label === "scroll-preview" ? (
     <ScrollPreview />
+  ) : label === "pin-bar" ? (
+    <PinToolbar />
   ) : label.startsWith("pin-") ? (
     <PinWindow pinId={label} />
   ) : (
