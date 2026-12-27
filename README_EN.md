@@ -55,10 +55,17 @@ Featuring 3 theme families — Retro Keycap, Windows 11 Pro, and Liquid Glass ac
   - **Scrolling Screenshot**: Manual wheel or auto-scroll stitching with top/bottom crop preview.
   - `Alt+Shift+G`: Region GIF recording with cursor capture, countdown, trim handles, and size presets.
   - `Alt+Shift+P`: Screen color picker.
-  - `Alt+Shift+W`: Pin clipboard images or text on screen (zoom, opacity, thumbnail fold, edge auto-hide, click-through, re-annotate).
+  - `Alt+Shift+W` pins clipboard images or text on screen. Hover over a pin to open its floating toolbar. Move a pin while annotating it and it keeps the new position when you finish. Pins also support zoom, opacity, thumbnail mode, edge auto-hide and click-through.
   - `Alt+Shift+S` / `Alt+Shift+D`: In-place Live OCR & screenshot translation using offline Windows WinRT OCR by default, with optional OpenAI-compatible Vision API support.
-- **Multi-Engine Translator** supports Google, Microsoft (Bing), Volcengine, Baidu, Youdao, DeepL, DeepLX and optional streaming AI translation. Press `Alt+Shift+E` to translate selected text (UIA direct selection read first with hardware scan-code fallback), `Ctrl+Tab` to cycle target languages, and `Ctrl+Enter` to replace the selection. In Settings → AI Services, detect the local Magpie gateway or add an OpenAI-compatible endpoint, then select a model. In Translation & OCR, choose the service and enable AI translation. In the translation popup, manual mode waits for an explicit request across enabled engines. Screenshot translation is triggered separately. Text, including OCR output, may reach the gateway’s upstream provider.
+- **Multi-Engine Translator** supports Google, Microsoft (Bing), Volcengine, Baidu, Youdao, DeepL, DeepLX and multiple streaming AI services. Compare results in the popup or in screenshot translation. Press `Alt+Shift+E` to translate selected text, `Ctrl+Tab` to cycle target languages, and `Ctrl+Enter` to replace the selection. Ctrl Ctrl reads the selection through Windows UI Automation first and falls back to a simulated copy shortcut.
 - **Built-in Developer & Network Tools**: Local DevTools (`dev `: JSON, Base64/URL, JWT, MD5/SHA-256/SHA-512, UUID, Password), Timestamp calculator (`ts `), multi-shell runner (`>` / `sh `: Git Bash, PowerShell, pwsh 7, CMD, WSL), IP & CIDR toolkit (`ip `), and system actions / process killer (`kill `).
+
+## Configure AI translation
+
+1. In Settings → AI Services, add an OpenAI-compatible provider or detect the local Magpie gateway. Enter an API key if required and save the connection.
+2. In Translation & OCR, select **Add AI translation**, choose the provider, model and translation mode, then save to enable the service. Version 0.1.4 migrates existing AI translation settings automatically.
+3. Add or duplicate a service to compare models or prompts. Custom prompts can use `{text}`, `{fromLang}` and `{toLang}`. Changing the mode on one result in the popup reruns only that service.
+4. In manual mode, select **Translate all** to send text from the popup. Screenshot translation runs separately. Vision OCR can reuse a provider with a different model. The gateway may forward text, including OCR output, to upstream providers.
 
 ## Upgrading to v0.1.1
 
