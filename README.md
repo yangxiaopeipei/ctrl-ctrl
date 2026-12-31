@@ -11,7 +11,7 @@
 
 [![CI](https://github.com/yangxiaopeipei/ctrl-ctrl/actions/workflows/ci.yml/badge.svg)](https://github.com/yangxiaopeipei/ctrl-ctrl/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yangxiaopeipei/ctrl-ctrl?include_prereleases&label=Release)](https://github.com/yangxiaopeipei/ctrl-ctrl/releases)
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#安装与使用)
 
 简体中文 | [English](README_EN.md)
@@ -77,7 +77,7 @@
 - **安装版（推荐）**：`CtrlCtrl_<version>_x64-setup.exe`，NSIS 中文/英文安装向导，默认当前用户目录安装（无需管理员权限）。
 - **便携版**：`CtrlCtrl_<version>_x64-portable.zip`，解压后直接运行 `CtrlCtrl.exe`。
 
-> **Windows SmartScreen 提示**：由于开源个人项目暂未购买商业代码签名证书，首次运行安装包或可执行文件时 Windows 可能弹出「Windows 已保护你的电脑」提示。所有正式版本均由本仓库 [GitHub Actions](https://github.com/yangxiaopeipei/ctrl-ctrl/actions/workflows/release.yml) 从公开源码自动编译，你可以核对发行页附带的 `SHA256SUMS.txt` 后点击「更多信息 → 仍要运行」，或直接按下方步骤从源码自行编译：
+> **Windows SmartScreen 提示**：由于本项目暂未购买商业代码签名证书，首次运行安装包或可执行文件时 Windows 可能弹出「Windows 已保护你的电脑」提示。所有正式版本均由本仓库 [GitHub Actions](https://github.com/yangxiaopeipei/ctrl-ctrl/actions/workflows/release.yml) 从公开源码自动编译，你可以核对发行页附带的 `SHA256SUMS.txt` 后点击「更多信息 → 仍要运行」，或直接按下方步骤从源码自行编译：
 >
 > ```powershell
 > Get-FileHash .\CtrlCtrl_0.1.4_x64-setup.exe -Algorithm SHA256
@@ -158,4 +158,4 @@ npm run tauri -- build   # 打包 NSIS 安装包
 
 ## License
 
-本项目遵循 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源协议。
+本项目按 [MIT + No Capture License (MITNC-1.1)](LICENSE) 提供源码。除协议定义的排除方外，任何人均可在遵守协议条款的前提下商用。

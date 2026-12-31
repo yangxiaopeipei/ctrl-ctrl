@@ -1245,7 +1245,7 @@ mod tests {
         let mut fake_exe = vec![b'M', b'Z'];
         fake_exe.extend_from_slice(&[0x90; 128]);
         let zip = build_test_zip(&[
-            ("LICENSE", b"GPL-3.0", true),
+            ("LICENSE", b"MITNC-1.1", true),
             ("../CtrlCtrl.exe", b"MZevil", true),
             ("CtrlCtrl.exe", &fake_exe, true),
         ]);

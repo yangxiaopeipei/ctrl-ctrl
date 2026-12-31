@@ -114,7 +114,7 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "screenshot", tab: "capture", anchor: "sec-screenshot", title: "区域截图保存目录与格式", group: "截图与录屏", keywords: "截图 保存 目录 png jpg jpeg 质量 screenshot" },
   { id: "gif", tab: "capture", anchor: "sec-gif", title: "GIF 录屏光标与倒计时", group: "截图与录屏", keywords: "gif 录屏 动图 光标 倒计时 3秒" },
   { id: "updates", tab: "about", anchor: "sec-updates", title: "版本更新与自动检查", group: "关于", keywords: "更新 升级 新版本 自动检查 检查更新 update upgrade release sha256 便携 安装" },
-  { id: "about", tab: "about", anchor: "sec-about", title: "关于与开源项目信息", group: "关于", keywords: "关于 版本 本地 存储 about github 开源 协议 gpl 反馈 issues releases" },
+  { id: "about", tab: "about", anchor: "sec-about", title: "项目信息与许可证", group: "关于", keywords: "关于 版本 本地 存储 about github 源码 协议 许可证 license mitnc-1.1 no capture 反馈 issues releases" },
 ];
 
 function uniqueName(base: string, existing: string[]): string {
@@ -2478,7 +2478,7 @@ export default function Settings() {
               </div>
 
               <div className="s-card">
-                <Row label="开源项目与版本发布" desc="基于 GNU GPL-3.0 协议开源 · 查看最新版本或提交 Bug / 功能建议">
+                <Row label="项目与版本发布" desc="采用 MITNC-1.1 协议 · 查看最新版本或提交 Bug / 功能建议">
                   <button
                     type="button"
                     className="btn"

@@ -56,6 +56,6 @@ npm run tauri -- build   # 生成 NSIS 安装包
 - 涉及核心算法、解析器或安全性边界的后端改动，请同步补充 Rust 单元测试（`#[test]`）。
 - 如需调整版本号，请确保 `package.json`、`src-tauri/Cargo.toml` 与 `src-tauri/tauri.conf.json` 三处版本号保持一致。
 
-## 开源协议
+## 许可证
 
-本项目基于 [GNU GPL-3.0](LICENSE) 发布。你提交的贡献将遵循相同协议开源。
+本项目采用 [MIT + No Capture License (MITNC-1.1)](LICENSE)。你提交的贡献也将按此协议发布。

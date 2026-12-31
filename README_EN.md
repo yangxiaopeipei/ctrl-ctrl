@@ -11,7 +11,7 @@ Featuring 3 theme families — Retro Keycap, Windows 11 Pro, and Liquid Glass ac
 
 [![CI](https://github.com/yangxiaopeipei/ctrl-ctrl/actions/workflows/ci.yml/badge.svg)](https://github.com/yangxiaopeipei/ctrl-ctrl/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yangxiaopeipei/ctrl-ctrl?include_prereleases&label=Release)](https://github.com/yangxiaopeipei/ctrl-ctrl/releases)
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#installation)
 
 [简体中文](README.md) | English
@@ -106,4 +106,4 @@ npm run tauri -- build   # NSIS installer
 
 ## License
 
-Licensed under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE).
+Ctrl Ctrl is source-available under the [MIT + No Capture License (MITNC-1.1)](LICENSE). The license permits commercial use by anyone who is not an Excluded Party, subject to its terms.

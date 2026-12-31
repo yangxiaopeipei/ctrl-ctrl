@@ -93,7 +93,7 @@
     "copyright": "Copyright (c) 2026 yangxiaopeipei",
     "category": "Utility",
     "shortDescription": "Double-tap Ctrl productivity launcher for Windows",
-    "license": "GPL-3.0-only",
+    "license": "LicenseRef-MITNC-1.1",
     "licenseFile": "../LICENSE",
     "icon": [
       "icons/32x32.png",
