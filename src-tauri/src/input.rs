@@ -31,7 +31,9 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationTextPattern, UIA_TextPatternId,
+    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+    IUIAutomationTextChildPattern, IUIAutomationTextPattern, UIA_TextChildPatternId,
+    UIA_TextPatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MapVirtualKeyW, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD,
@@ -933,6 +935,43 @@ enum UiaSelection {
     Unavailable,
 }
 
+unsafe fn read_uia_text_pattern(element: &IUIAutomationElement) -> Option<UiaSelection> {
+    let pattern = element
+        .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+        .ok()?;
+    let ranges = pattern.GetSelection().ok()?;
+    let count = ranges.Length().ok()?;
+    if count <= 0 {
+        return Some(UiaSelection::EmptyCaret);
+    }
+    let mut out = String::new();
+    let mut any_error = false;
+    for i in 0..count.min(32) {
+        let Ok(range) = ranges.GetElement(i) else {
+            any_error = true;
+            continue;
+        };
+        let Ok(bstr) = range.GetText(MAX_UIA_SELECTION_CHARS) else {
+            any_error = true;
+            continue;
+        };
+        let piece = bstr.to_string();
+        if !piece.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&piece);
+        }
+    }
+    if !out.trim().is_empty() {
+        Some(UiaSelection::Text(out))
+    } else if !any_error {
+        Some(UiaSelection::EmptyCaret)
+    } else {
+        None
+    }
+}
+
 /// Attempts to read the focused control's text selection directly via Windows UI Automation
 /// without touching the clipboard or sending synthetic keystrokes.
 fn try_read_selection_uia(owner: HWND, source_pid: u32) -> Result<UiaSelection, SelectionCopyError> {
@@ -944,8 +983,8 @@ fn try_read_selection_uia(owner: HWND, source_pid: u32) -> Result<UiaSelection, 
             return Ok(UiaSelection::Unavailable);
         };
         if let Ok(uia2) = automation.cast::<IUIAutomation2>() {
-            let _ = uia2.SetConnectionTimeout(200);
-            let _ = uia2.SetTransactionTimeout(250);
+            let _ = uia2.SetConnectionTimeout(150);
+            let _ = uia2.SetTransactionTimeout(200);
         }
         let Ok(focused) = automation.GetFocusedElement() else {
             return Ok(UiaSelection::Unavailable);
@@ -960,45 +999,53 @@ fn try_read_selection_uia(owner: HWND, source_pid: u32) -> Result<UiaSelection, 
         if focused.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
             return Err(SelectionCopyError::ProtectedSelection);
         }
-        let Ok(pattern) = focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-        else {
-            return Ok(UiaSelection::Unavailable);
-        };
-        let Ok(ranges) = pattern.GetSelection() else {
-            return Ok(UiaSelection::Unavailable);
-        };
-        let Ok(count) = ranges.Length() else {
-            return Ok(UiaSelection::Unavailable);
-        };
-        if count <= 0 {
-            return Ok(UiaSelection::EmptyCaret);
+        if let Some(selection) = read_uia_text_pattern(&focused) {
+            return Ok(selection);
         }
-        let mut out = String::new();
-        let mut any_error = false;
-        for i in 0..count.min(32) {
-            let Ok(range) = ranges.GetElement(i) else {
-                any_error = true;
-                continue;
-            };
-            let Ok(bstr) = range.GetText(MAX_UIA_SELECTION_CHARS) else {
-                any_error = true;
-                continue;
-            };
-            let piece = bstr.to_string();
-            if !piece.is_empty() {
-                if !out.is_empty() {
-                    out.push('\n');
+
+        // Some rich controls (browsers, WebView2, Word, WPF) focus a child node while exposing
+        // `TextPattern` on its text container or an enclosing ancestor.
+        if let Ok(child_pattern) =
+            focused.GetCurrentPatternAs::<IUIAutomationTextChildPattern>(UIA_TextChildPatternId)
+        {
+            if let Ok(container) = child_pattern.TextContainer() {
+                let container_pid = container.CurrentProcessId().unwrap_or(0).max(0) as u32;
+                if container_pid != 0 && is_allowed_copy_source(owner, source_pid, container_pid) {
+                    if container.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
+                        return Err(SelectionCopyError::ProtectedSelection);
+                    }
+                    if let Some(UiaSelection::Text(text)) = read_uia_text_pattern(&container) {
+                        return Ok(UiaSelection::Text(text));
+                    }
                 }
-                out.push_str(&piece);
             }
         }
-        if !out.trim().is_empty() {
-            Ok(UiaSelection::Text(out))
-        } else if !any_error {
-            Ok(UiaSelection::EmptyCaret)
-        } else {
-            Ok(UiaSelection::Unavailable)
+
+        if let Ok(walker) = automation.ControlViewWalker() {
+            let mut current = focused;
+            for _ in 0..6 {
+                let Ok(parent) = walker.GetParentElement(&current) else {
+                    break;
+                };
+                let parent_pid = parent.CurrentProcessId().unwrap_or(0).max(0) as u32;
+                if parent_pid == 0 || !is_allowed_copy_source(owner, source_pid, parent_pid) {
+                    break;
+                }
+                if parent.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
+                    return Err(SelectionCopyError::ProtectedSelection);
+                }
+                match read_uia_text_pattern(&parent) {
+                    Some(UiaSelection::Text(text)) => return Ok(UiaSelection::Text(text)),
+                    // Don't treat an ancestor's empty caret as authoritative EmptyCaret for a
+                    // custom child widget; fall back to Ctrl+C cleanly.
+                    Some(UiaSelection::EmptyCaret) => return Ok(UiaSelection::Unavailable),
+                    _ => {}
+                }
+                current = parent;
+            }
         }
+
+        Ok(UiaSelection::Unavailable)
     }
 }
 
