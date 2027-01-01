@@ -1,6 +1,6 @@
 [package]
 name = "ctrl-ctrl"
-version = "0.1.4"
+version = "0.1.5"
 description = "Ctrl Ctrl — Double-tap Ctrl productivity launcher for Windows"
 authors = ["yangxiaopeipei"]
 license-file = "../LICENSE"
