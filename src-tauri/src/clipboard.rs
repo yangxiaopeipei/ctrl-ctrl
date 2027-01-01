@@ -448,6 +448,31 @@ pub(crate) unsafe fn open_clipboard_has_privacy_restriction(formats: Option<Priv
     privacy_restricted(true, exclude_present, viewer_ignore_present, history_flag, cloud_flag)
 }
 
+/// Evaluates whether an unreadable/locked clipboard is confirmed free of privacy markers and
+/// excluded sources without calling `OpenClipboard`. Fails closed whenever any marker is present,
+/// format registration failed, or the owner/holder is excluded.
+pub(crate) fn unlocked_privacy_clear(
+    formats_valid: bool,
+    any_marker_present: bool,
+    owner_excluded: bool,
+    holder_excluded: bool,
+) -> bool {
+    formats_valid && !any_marker_present && !owner_excluded && !holder_excluded
+}
+
+/// Checks via unlocked `IsClipboardFormatAvailable` that none of the four Windows clipboard
+/// privacy formats is present. Fails closed if format registration failed.
+pub(crate) unsafe fn unlocked_privacy_markers_absent(formats: Option<PrivacyFormats>) -> bool {
+    let Some(formats) = formats else {
+        return false;
+    };
+    let any_present = IsClipboardFormatAvailable(formats.exclude).is_ok()
+        || IsClipboardFormatAvailable(formats.viewer_ignore).is_ok()
+        || IsClipboardFormatAvailable(formats.history).is_ok()
+        || IsClipboardFormatAvailable(formats.cloud).is_ok();
+    !any_present
+}
+
 fn history_permission(formats: PrivacyFormats) -> Option<bool> {
     unsafe {
         if !open_clipboard_watcher(None) {
@@ -2465,6 +2490,15 @@ mod tests {
         let mut bad_height = dib32_xrgb.clone();
         bad_height[8..12].copy_from_slice(&i32::MIN.to_le_bytes());
         assert_eq!(decode_dib(&bad_height), None);
+    }
+
+    #[test]
+    fn unlocked_privacy_clear_fails_closed_on_any_marker_or_exclusion() {
+        assert!(unlocked_privacy_clear(true, false, false, false));
+        assert!(!unlocked_privacy_clear(false, false, false, false));
+        assert!(!unlocked_privacy_clear(true, true, false, false));
+        assert!(!unlocked_privacy_clear(true, false, true, false));
+        assert!(!unlocked_privacy_clear(true, false, false, true));
     }
 
     #[test]

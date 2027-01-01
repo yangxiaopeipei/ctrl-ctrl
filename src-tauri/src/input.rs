@@ -475,20 +475,75 @@ const MAX_UIA_SELECTION_CHARS: i32 = 100_000;
 // An open clipboard serializes the sequence check with other writers.
 struct ClipboardGuard;
 impl ClipboardGuard {
-    fn open(owner: Option<HWND>) -> Option<Self> {
-        for _ in 0..25 {
+    fn open_for(owner: Option<HWND>, timeout: Duration) -> Option<Self> {
+        let start = Instant::now();
+        let mut attempt = 0u32;
+        loop {
             if unsafe { OpenClipboard(owner) }.is_ok() {
                 return Some(Self);
             }
-            thread::sleep(Duration::from_millis(15));
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                return None;
+            }
+            // Start with tight 4ms polling to win brief contention races before other listeners.
+            let step = match attempt {
+                0..=5 => Duration::from_millis(4),
+                6..=15 => Duration::from_millis(10),
+                _ => Duration::from_millis(20),
+            };
+            thread::sleep(step.min(timeout.saturating_sub(elapsed)));
+            attempt = attempt.saturating_add(1);
         }
-        None
+    }
+
+    fn open(owner: Option<HWND>) -> Option<Self> {
+        Self::open_for(owner, Duration::from_millis(600))
     }
 }
 impl Drop for ClipboardGuard {
     fn drop(&mut self) {
         unsafe {
             let _ = CloseClipboard();
+        }
+    }
+}
+
+/// Temporary message-only HWND owned by our process so `OpenClipboard` + `EmptyClipboard`
+/// can atomically read and restore the clipboard in one lock without leaking a window.
+struct MessageWindowGuard(Option<HWND>);
+impl MessageWindowGuard {
+    fn create() -> Self {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .ok()
+        };
+        Self(hwnd)
+    }
+
+    fn hwnd(&self) -> Option<HWND> {
+        self.0
+    }
+}
+impl Drop for MessageWindowGuard {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.0.take() {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
         }
     }
 }
@@ -658,6 +713,58 @@ unsafe fn snapshot_clipboard() -> Result<ClipboardSnapshot, SelectionCopyError> 
     }
 }
 
+unsafe fn allocate_snapshot_blocks(entries: &[(u32, Vec<u8>)]) -> Option<Vec<(u32, HGLOBAL)>> {
+    let mut blocks = Vec::with_capacity(entries.len());
+    for (format, bytes) in entries {
+        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
+            for (_, mem) in blocks {
+                let _ = GlobalFree(Some(mem));
+            }
+            return None;
+        };
+        let ptr = GlobalLock(memory) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(memory));
+            for (_, mem) in blocks {
+                let _ = GlobalFree(Some(mem));
+            }
+            return None;
+        }
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        }
+        let _ = GlobalUnlock(memory);
+        blocks.push((*format, memory));
+    }
+    Some(blocks)
+}
+
+/// Restores `snapshot` while the caller ALREADY holds `OpenClipboard(Some(msg_hwnd))`.
+/// Allocates all HGLOBAL blocks before calling `EmptyClipboard` so OOM leaves the clipboard intact.
+unsafe fn restore_snapshot_while_open(snapshot: &ClipboardSnapshot) -> bool {
+    let ClipboardSnapshot::Restore(entries) = snapshot else {
+        return false;
+    };
+    let Some(mut blocks) = allocate_snapshot_blocks(entries) else {
+        return false;
+    };
+    let mut restored = false;
+    if EmptyClipboard().is_ok() {
+        for (format, memory) in &mut blocks {
+            if SetClipboardData(*format, Some(HANDLE(memory.0))).is_ok() {
+                *memory = HGLOBAL(std::ptr::null_mut());
+            }
+        }
+        restored = true;
+    }
+    for (_, memory) in blocks {
+        if !memory.0.is_null() {
+            let _ = GlobalFree(Some(memory));
+        }
+    }
+    restored
+}
+
 fn restore_snapshot(
     snapshot: &ClipboardSnapshot,
     expected: u32,
@@ -666,58 +773,32 @@ fn restore_snapshot(
     let ClipboardSnapshot::Restore(entries) = snapshot else {
         return;
     };
-    // Allocate everything before emptying the clipboard, so allocation failure leaves it intact.
-    let mut blocks = Vec::with_capacity(entries.len());
     unsafe {
-        for (format, bytes) in entries {
-            let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
-                break;
-            };
-            let ptr = GlobalLock(memory) as *mut u8;
-            if ptr.is_null() {
-                let _ = GlobalFree(Some(memory));
-                break;
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-            let _ = GlobalUnlock(memory);
-            blocks.push((*format, memory));
-        }
-        if blocks.len() == entries.len() {
-            // Always use a temporary message window owned by our own process for EmptyClipboard.
-            let msg_hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!(""),
-                WINDOW_STYLE(0),
-                0,
-                0,
-                0,
-                0,
-                Some(HWND_MESSAGE),
-                None,
-                None,
-                None,
-            )
-            .ok();
-            let mut restored = false;
-            if let Some(guard) = ClipboardGuard::open(msg_hwnd) {
-                if can_restore(expected, GetClipboardSequenceNumber()) && EmptyClipboard().is_ok() {
-                    for (format, memory) in &mut blocks {
-                        if SetClipboardData(*format, Some(HANDLE(memory.0))).is_ok() {
-                            *memory = HGLOBAL(std::ptr::null_mut());
-                        }
+        // Allocate everything before emptying the clipboard, so allocation failure leaves it intact.
+        let Some(mut blocks) = allocate_snapshot_blocks(entries) else {
+            return;
+        };
+        // Always use a temporary message window owned by our own process for EmptyClipboard.
+        let msg_window = MessageWindowGuard::create();
+        let mut restored = false;
+        if let Some(guard) = ClipboardGuard::open(msg_window.hwnd()) {
+            if can_restore(expected, GetClipboardSequenceNumber()) && EmptyClipboard().is_ok() {
+                for (format, memory) in &mut blocks {
+                    if SetClipboardData(*format, Some(HANDLE(memory.0))).is_ok() {
+                        *memory = HGLOBAL(std::ptr::null_mut());
                     }
-                    restored = true;
                 }
-                drop(guard);
+                restored = true;
             }
-            if restored {
-                // Capture sequence after CloseClipboard() so synthesized formats are included.
-                suppress.ignore_sequence(GetClipboardSequenceNumber());
-            }
-            if let Some(hwnd) = msg_hwnd {
-                let _ = DestroyWindow(hwnd);
-            }
+            drop(guard);
+        }
+        if restored {
+            // Capture sequence after CloseClipboard() so synthesized formats are included.
+            suppress.ignore_sequence(GetClipboardSequenceNumber());
+        }
+        drop(msg_window);
+        if restored {
+            suppress.ignore_sequence(GetClipboardSequenceNumber());
         }
         for (_, memory) in blocks {
             if !memory.0.is_null() {
@@ -1065,18 +1146,57 @@ fn resolve_fallback_error(
     }
 }
 
+struct PreCopyState {
+    snapshot: ClipboardSnapshot,
+    before: u32,
+    /// Set when `OpenClipboard` failed before Ctrl+C and we safely proceeded with `SkipRestore`.
+    pre_copy_busy_holder: Option<Option<String>>,
+}
+
+/// Returns true only when an unreadable/locked clipboard is confirmed free of all Windows
+/// privacy formats and excluded apps, so proceeding without snapshotting cannot clobber a secret.
+fn can_skip_pre_copy_snapshot(holder: &Option<String>) -> bool {
+    let formats = crate::clipboard::PrivacyFormats::register();
+    let markers_absent = unsafe { crate::clipboard::unlocked_privacy_markers_absent(formats) };
+    let owner_name = process_name_by_pid(clipboard_owner_pid());
+    let owner_excluded = crate::clipboard::is_source_excluded(owner_name.as_deref());
+    let holder_excluded = crate::clipboard::is_source_excluded(holder.as_deref());
+    crate::clipboard::unlocked_privacy_clear(
+        formats.is_some(),
+        !markers_absent,
+        owner_excluded,
+        holder_excluded,
+    )
+}
+
+fn fallback_skip_restore_when_busy() -> Result<PreCopyState, SelectionCopyError> {
+    let holder = clipboard_lock_holder();
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if seq != 0 && can_skip_pre_copy_snapshot(&holder) {
+        eprintln!(
+            "copy_selection: OpenClipboard busy before Ctrl+C (holder={holder:?}); proceeding without snapshot"
+        );
+        Ok(PreCopyState {
+            snapshot: ClipboardSnapshot::SkipRestore,
+            before: seq,
+            pre_copy_busy_holder: Some(holder),
+        })
+    } else {
+        eprintln!("copy_selection: OpenClipboard failed before Ctrl+C (holder={holder:?})");
+        Err(SelectionCopyError::ClipboardBusy(holder))
+    }
+}
+
 fn capture_pre_copy_snapshot(
     owner: HWND,
     suppress: &crate::clipboard::SelectionSuppressGuard,
-) -> Result<(ClipboardSnapshot, u32), SelectionCopyError> {
-    for attempt in 0..3 {
+) -> Result<PreCopyState, SelectionCopyError> {
+    for _ in 0..2 {
         if unsafe { GetForegroundWindow() } != owner {
             return Err(SelectionCopyError::NoSelection);
         }
-        let Some(guard) = ClipboardGuard::open(None) else {
-            let holder = clipboard_lock_holder();
-            eprintln!("copy_selection: OpenClipboard failed before Ctrl+C (holder={holder:?})");
-            return Err(SelectionCopyError::ClipboardBusy(holder));
+        let Some(guard) = ClipboardGuard::open_for(None, Duration::from_millis(650)) else {
+            return fallback_skip_restore_when_busy();
         };
         let initial = unsafe { GetClipboardSequenceNumber() };
         let snapshot = unsafe { snapshot_clipboard() }?;
@@ -1088,27 +1208,54 @@ fn capture_pre_copy_snapshot(
         }
         drop(guard);
 
+        let after_close = unsafe { GetClipboardSequenceNumber() };
+        if after_close != initial {
+            suppress.ignore_sequence(after_close);
+        }
         if unsafe { GetForegroundWindow() } != owner {
             return Err(SelectionCopyError::NoSelection);
         }
-        let after_close = unsafe { GetClipboardSequenceNumber() };
         if before != 0 && after_close == before {
-            return Ok((snapshot, before));
+            return Ok(PreCopyState {
+                snapshot,
+                before,
+                pre_copy_busy_holder: None,
+            });
         }
         // Delayed rendering materialized on CloseClipboard or a concurrent update settled.
         // Wait briefly and retry so the second snapshot reads already-materialized data cleanly.
-        if attempt < 2 {
-            let settled = wait_sequence_settled(after_close, Duration::from_millis(90));
-            suppress.ignore_sequence(settled);
-        } else {
-            let holder = clipboard_lock_holder();
-            eprintln!(
-                "copy_selection: clipboard sequence unstable before Ctrl+C (before={before}, after={after_close}, holder={holder:?})"
-            );
-            return Err(SelectionCopyError::ClipboardBusy(holder));
-        }
+        let settled = wait_sequence_settled(after_close, Duration::from_millis(90));
+        suppress.ignore_sequence(settled);
     }
-    Err(SelectionCopyError::ClipboardBusy(clipboard_lock_holder()))
+
+    // Full snapshot kept triggering format synthesis or sequence churn; fall back to a
+    // lightweight privacy-only check (no content reads, zero delayed rendering) with SkipRestore
+    // so selection translation still works cleanly.
+    if unsafe { GetForegroundWindow() } != owner {
+        return Err(SelectionCopyError::NoSelection);
+    }
+    let Some(guard) = ClipboardGuard::open_for(None, Duration::from_millis(450)) else {
+        return fallback_skip_restore_when_busy();
+    };
+    if unsafe { clipboard_has_privacy_restriction() } {
+        return Err(SelectionCopyError::ProtectedClipboard);
+    }
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    drop(guard);
+    if unsafe { GetForegroundWindow() } != owner {
+        return Err(SelectionCopyError::NoSelection);
+    }
+    let settled = wait_sequence_settled(unsafe { GetClipboardSequenceNumber() }, Duration::from_millis(80));
+    suppress.ignore_sequence(settled);
+    let before = if settled != 0 { settled } else { seq };
+    if before == 0 {
+        return Err(SelectionCopyError::ClipboardBusy(clipboard_lock_holder()));
+    }
+    Ok(PreCopyState {
+        snapshot: ClipboardSnapshot::SkipRestore,
+        before,
+        pre_copy_busy_holder: None,
+    })
 }
 
 /// Waits briefly until `GetClipboardSequenceNumber()` stops incrementing across
@@ -1127,6 +1274,26 @@ fn wait_sequence_settled(mut seq: u32, max_wait: Duration) -> u32 {
         }
     }
     seq
+}
+
+fn post_copy_deadline_reached(
+    elapsed_since_copy: Duration,
+    elapsed_since_change: Option<Duration>,
+    saw_busy: bool,
+    change_timeout: Duration,
+    busy_read_timeout: Duration,
+) -> bool {
+    match elapsed_since_change {
+        None => elapsed_since_copy >= change_timeout,
+        Some(since_change) => {
+            if saw_busy {
+                since_change >= busy_read_timeout
+            } else {
+                elapsed_since_copy >= change_timeout
+                    && since_change >= Duration::from_millis(250)
+            }
+        }
+    }
 }
 
 /// Captures the current selection of the foreground application:
@@ -1164,28 +1331,63 @@ pub fn copy_selection() -> Result<String, SelectionCopyError> {
     }
 
     let suppress = crate::clipboard::begin_selection_suppress();
-    let (snapshot, before) = match capture_pre_copy_snapshot(owner, &suppress) {
-        Ok(pair) => pair,
+    let PreCopyState {
+        snapshot,
+        before,
+        pre_copy_busy_holder,
+    } = match capture_pre_copy_snapshot(owner, &suppress) {
+        Ok(state) => state,
         Err(err) => return Err(resolve_fallback_error(uia_empty_caret, err)),
     };
 
+    let msg_window = MessageWindowGuard::create();
     send_ctrl_copy();
 
     let start = Instant::now();
+    let change_timeout = Duration::from_millis(700);
+    let busy_read_timeout = Duration::from_millis(1200);
     let mut last_seen = before;
+    let mut change_seen_at: Option<Instant> = None;
     let mut saw_busy = false;
-    while start.elapsed() < Duration::from_millis(650) {
-        thread::sleep(Duration::from_millis(15));
+    let mut busy_holder: Option<String> = None;
+
+    loop {
+        if unsafe { GetForegroundWindow() } != owner {
+            drop(msg_window);
+            if last_seen != before {
+                restore_snapshot(&snapshot, last_seen, &suppress);
+            }
+            return Err(SelectionCopyError::NoSelection);
+        }
+        if post_copy_deadline_reached(
+            start.elapsed(),
+            change_seen_at.map(|t| t.elapsed()),
+            saw_busy,
+            change_timeout,
+            busy_read_timeout,
+        ) {
+            break;
+        }
+
+        thread::sleep(Duration::from_millis(8));
         let current = unsafe { GetClipboardSequenceNumber() };
         if current == 0 || current == last_seen {
             continue;
         }
-        let _ = wait_sequence_settled(current, Duration::from_millis(120));
-        let Some(guard) = ClipboardGuard::open(None) else {
+        let seen_at = *change_seen_at.get_or_insert_with(Instant::now);
+
+        // Open immediately (without sleeping first) so we win the lock as soon as the target app
+        // closes the clipboard, before external clipboard listeners grab it.
+        let open_budget = busy_read_timeout
+            .saturating_sub(seen_at.elapsed())
+            .min(Duration::from_millis(450));
+        let Some(guard) = ClipboardGuard::open_for(msg_window.hwnd(), open_budget) else {
             saw_busy = true;
+            busy_holder = clipboard_lock_holder().or(busy_holder);
             continue;
         };
         saw_busy = false;
+
         let locked_seq = unsafe { GetClipboardSequenceNumber() };
         if locked_seq == 0 || locked_seq == before {
             drop(guard);
@@ -1204,33 +1406,76 @@ pub fn copy_selection() -> Result<String, SelectionCopyError> {
         let protected = unsafe { clipboard_has_privacy_restriction() };
         if protected {
             suppress.ignore_sequence(locked_seq);
-            drop(guard);
-            restore_snapshot(&snapshot, locked_seq, &suppress);
+            if msg_window.hwnd().is_some() {
+                let restored = unsafe { restore_snapshot_while_open(&snapshot) };
+                drop(guard);
+                if restored {
+                    suppress.ignore_sequence(unsafe { GetClipboardSequenceNumber() });
+                }
+                drop(msg_window);
+                if restored {
+                    suppress.ignore_sequence(unsafe { GetClipboardSequenceNumber() });
+                }
+            } else {
+                drop(guard);
+                drop(msg_window);
+                restore_snapshot(&snapshot, locked_seq, &suppress);
+            }
             return Err(SelectionCopyError::ProtectedSelection);
         }
         let parsed = unsafe { clipboard_bytes(CF_UNICODETEXT.0 as u32) }
             .and_then(|bytes| decode_utf16_clipboard(&bytes));
         suppress.ignore_sequence(locked_seq);
-        drop(guard);
         if let Some(text) = parsed {
-            restore_snapshot(&snapshot, locked_seq, &suppress);
+            let post_read_seq = unsafe { GetClipboardSequenceNumber() };
+            if post_read_seq != locked_seq {
+                suppress.ignore_sequence(post_read_seq);
+            }
+            if msg_window.hwnd().is_some() {
+                let restored = unsafe { restore_snapshot_while_open(&snapshot) };
+                drop(guard);
+                if restored {
+                    suppress.ignore_sequence(unsafe { GetClipboardSequenceNumber() });
+                }
+                drop(msg_window);
+                if restored {
+                    suppress.ignore_sequence(unsafe { GetClipboardSequenceNumber() });
+                }
+            } else {
+                drop(guard);
+                drop(msg_window);
+                restore_snapshot(&snapshot, post_read_seq, &suppress);
+            }
             return Ok(text);
         }
+        drop(guard);
         // Two-phase writers may EmptyClipboard + CloseClipboard before writing text.
     }
 
+    drop(msg_window);
     if last_seen != before {
         restore_snapshot(&snapshot, last_seen, &suppress);
     }
     if saw_busy {
-        let holder = clipboard_lock_holder();
+        let holder = clipboard_lock_holder().or(busy_holder);
         eprintln!("copy_selection: OpenClipboard failed after Ctrl+C (holder={holder:?})");
         Err(resolve_fallback_error(
             uia_empty_caret,
             SelectionCopyError::ClipboardBusy(holder),
         ))
-    } else if last_seen == before && is_target_elevated_mismatch(source_pid) {
-        Err(SelectionCopyError::ElevatedWindow)
+    } else if last_seen == before {
+        if let Some(pre_holder) = pre_copy_busy_holder {
+            let holder = clipboard_lock_holder().or(pre_holder);
+            eprintln!("copy_selection: clipboard remained busy through Ctrl+C (holder={holder:?})");
+            Err(resolve_fallback_error(
+                uia_empty_caret,
+                SelectionCopyError::ClipboardBusy(holder),
+            ))
+        } else if is_target_elevated_mismatch(source_pid) {
+            Err(SelectionCopyError::ElevatedWindow)
+        } else {
+            Err(SelectionCopyError::NoSelection)
+        }
     } else {
         Err(SelectionCopyError::NoSelection)
     }
@@ -1360,5 +1605,48 @@ mod clipboard_restore_tests {
             SelectionCopyError::ClipboardBusy(Some("Excel".into())).message(),
             "剪贴板正被 Excel 占用，请稍后重试。"
         );
+    }
+
+    #[test]
+    fn post_copy_deadline_extends_budget_after_clipboard_changes() {
+        let change = Duration::from_millis(700);
+        let busy = Duration::from_millis(1200);
+
+        // Before any clipboard change: stop at change_timeout.
+        assert!(!post_copy_deadline_reached(Duration::from_millis(699), None, false, change, busy));
+        assert!(post_copy_deadline_reached(Duration::from_millis(700), None, false, change, busy));
+
+        // After change when OpenClipboard is contended: keep waiting up to busy_read_timeout
+        // even past change_timeout.
+        assert!(!post_copy_deadline_reached(
+            Duration::from_millis(900),
+            Some(Duration::from_millis(600)),
+            true,
+            change,
+            busy,
+        ));
+        assert!(post_copy_deadline_reached(
+            Duration::from_millis(1400),
+            Some(Duration::from_millis(1200)),
+            true,
+            change,
+            busy,
+        ));
+
+        // Two-phase writer that changed near change_timeout still gets 250ms grace for phase 2.
+        assert!(!post_copy_deadline_reached(
+            Duration::from_millis(750),
+            Some(Duration::from_millis(100)),
+            false,
+            change,
+            busy,
+        ));
+        assert!(post_copy_deadline_reached(
+            Duration::from_millis(950),
+            Some(Duration::from_millis(250)),
+            false,
+            change,
+            busy,
+        ));
     }
 }
