@@ -6,14 +6,15 @@ use std::{
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, MutexGuard, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, GetOpenClipboardWindow, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
@@ -49,9 +50,29 @@ static OWN_FILE_SEQUENCE: Mutex<u32> = Mutex::new(0);
 // Coordinates with input::copy_selection so transient Ctrl+C and clipboard restore
 // neither contend for OpenClipboard nor pollute clipboard history.
 static SELECTION_SUPPRESS_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+// Coordinates foreground clipboard operations (screenshot copy, pin read/write, OCR copy, etc.)
+// so the background history watcher yields immediately without skipping history recording later.
+static CLIPBOARD_PRIORITY_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static WATCHER_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
 static IGNORED_SEQUENCES: LazyLock<Mutex<std::collections::VecDeque<u32>>> =
     LazyLock::new(|| Mutex::new(std::collections::VecDeque::new()));
+
+struct ClipboardPriorityGuard;
+impl Drop for ClipboardPriorityGuard {
+    fn drop(&mut self) {
+        CLIPBOARD_PRIORITY_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn begin_clipboard_priority() -> ClipboardPriorityGuard {
+    CLIPBOARD_PRIORITY_DEPTH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    ClipboardPriorityGuard
+}
+
+fn watcher_should_yield() -> bool {
+    SELECTION_SUPPRESS_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0
+        || CLIPBOARD_PRIORITY_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0
+}
 
 pub struct SelectionSuppressGuard {
     _private: (),
@@ -282,7 +303,7 @@ pub fn start_watcher(app: AppHandle) {
             if matches!(notifications.recv_timeout(Duration::from_millis(350)), Err(mpsc::RecvTimeoutError::Disconnected)) {
                 thread::sleep(Duration::from_millis(350));
             }
-            if SELECTION_SUPPRESS_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            if watcher_should_yield() {
                 thread::sleep(Duration::from_millis(40));
                 continue;
             }
@@ -303,7 +324,7 @@ pub fn start_watcher(app: AppHandle) {
                 continue;
             }
             thread::sleep(Duration::from_millis(60));
-            if SELECTION_SUPPRESS_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            if watcher_should_yield() {
                 continue;
             }
             if unsafe { GetClipboardSequenceNumber() } != seq {
@@ -315,7 +336,7 @@ pub fn start_watcher(app: AppHandle) {
             }
             // A locked clipboard is retried on the next poll, including its privacy check.
             let _capture_guard = WATCHER_CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if SELECTION_SUPPRESS_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            if watcher_should_yield() {
                 continue;
             }
             if unsafe { GetClipboardSequenceNumber() } != seq {
@@ -429,7 +450,7 @@ pub(crate) unsafe fn open_clipboard_has_privacy_restriction(formats: Option<Priv
 
 fn history_permission(formats: PrivacyFormats) -> Option<bool> {
     unsafe {
-        if !open_clipboard(None) {
+        if !open_clipboard_watcher(None) {
             return None;
         }
         let restricted = open_clipboard_has_privacy_restriction(Some(formats));
@@ -438,31 +459,82 @@ fn history_permission(formats: PrivacyFormats) -> Option<bool> {
     }
 }
 
-/// Checks Win32 CF_UNICODETEXT byte length before allocating text on the Rust heap.
-fn clipboard_unicode_bytes() -> Option<usize> {
+enum ReadTextResult {
+    Text(String),
+    TooLarge,
+    Unavailable,
+    Occupied,
+}
+
+fn decode_utf16le_clipboard(bytes: &[u8]) -> Option<String> {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+/// Reads CF_UNICODETEXT in a single `OpenClipboard` lock, enforcing `max_utf8_bytes` before
+/// copying large buffers onto the Rust heap.
+fn read_clipboard_text_inner(max_utf8_bytes: usize, yield_to_selection: bool) -> ReadTextResult {
     unsafe {
-        IsClipboardFormatAvailable(CF_UNICODETEXT).ok()?;
-        if !open_clipboard(None) {
-            return None;
+        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+            return ReadTextResult::Unavailable;
         }
-        let size = GetClipboardData(CF_UNICODETEXT)
-            .ok()
-            .map(|h| GlobalSize(HGLOBAL(h.0)));
+        let opened = if yield_to_selection {
+            open_clipboard_watcher(None)
+        } else {
+            open_clipboard(None)
+        };
+        if !opened {
+            return ReadTextResult::Occupied;
+        }
+        let max_utf16_bytes = max_utf8_bytes.saturating_mul(2).saturating_add(2);
+        let raw = match GetClipboardData(CF_UNICODETEXT) {
+            Ok(handle) => {
+                let memory = HGLOBAL(handle.0);
+                let size = GlobalSize(memory);
+                if size == 0 {
+                    Ok(None)
+                } else if size > max_utf16_bytes {
+                    Err(())
+                } else {
+                    let ptr = GlobalLock(memory) as *const u8;
+                    if ptr.is_null() {
+                        Ok(None)
+                    } else {
+                        let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+                        let _ = GlobalUnlock(memory);
+                        Ok(Some(bytes))
+                    }
+                }
+            }
+            Err(_) => Ok(None),
+        };
         let _ = CloseClipboard();
-        size
+        match raw {
+            Err(()) => ReadTextResult::TooLarge,
+            Ok(None) => ReadTextResult::Unavailable,
+            Ok(Some(bytes)) => match decode_utf16le_clipboard(&bytes) {
+                Some(text) if text.len() > max_utf8_bytes => ReadTextResult::TooLarge,
+                Some(text) => ReadTextResult::Text(text),
+                None => ReadTextResult::Unavailable,
+            },
+        }
     }
 }
 
 /// Safely reads clipboard text only when its size is within `max_utf8_bytes`.
 pub fn read_text_bounded(max_utf8_bytes: usize) -> Option<String> {
-    if let Some(utf16_bytes) = clipboard_unicode_bytes() {
-        // UTF-16LE is ~2 bytes/char; reject obviously oversized buffers before copying.
-        if utf16_bytes > max_utf8_bytes.saturating_mul(2) {
-            return None;
-        }
+    let _priority = begin_clipboard_priority();
+    match read_clipboard_text_inner(max_utf8_bytes, false) {
+        ReadTextResult::Text(text) => Some(text),
+        _ => None,
     }
-    let text = arboard::Clipboard::new().ok()?.get_text().ok()?;
-    (text.len() <= max_utf8_bytes).then_some(text)
 }
 
 fn thumb_path(img_path: &str) -> PathBuf {
@@ -639,15 +711,20 @@ fn md5_image_hex(w: usize, h: usize, rgba: &[u8]) -> String {
     format!("i{:x}", ctx.compute())
 }
 
-fn clipboard_owner_process() -> Option<String> {
+fn process_name_by_hwnd(hwnd: HWND) -> Option<String> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    if hwnd.0.is_null() {
+        return None;
+    }
     unsafe {
-        let owner = GetClipboardOwner().ok()?;
         let mut pid = 0;
-        GetWindowThreadProcessId(owner, Some(&mut pid));
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
@@ -657,6 +734,27 @@ fn clipboard_owner_process() -> Option<String> {
         let path = String::from_utf16_lossy(&buf[..len as usize]);
         Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned())
     }
+}
+
+fn clipboard_owner_process() -> Option<String> {
+    let owner = unsafe { GetClipboardOwner().ok()? };
+    process_name_by_hwnd(owner)
+}
+
+fn clipboard_lock_holder() -> Option<String> {
+    let hwnd = unsafe { GetOpenClipboardWindow().ok()? };
+    process_name_by_hwnd(hwnd)
+}
+
+fn format_clipboard_busy_error(holder: Option<String>) -> String {
+    match holder {
+        Some(name) if !name.trim().is_empty() => format!("剪贴板正被 {name} 占用，请稍后重试"),
+        _ => "剪贴板正被其他程序占用，请稍后重试".into(),
+    }
+}
+
+fn clipboard_busy_error() -> String {
+    format_clipboard_busy_error(clipboard_lock_holder())
 }
 
 fn attributed_owner(expected_seq: u32, own_seq: u32, owner: Option<String>, own_process: impl FnOnce() -> Option<String>) -> Option<String> {
@@ -736,32 +834,22 @@ fn capture(expected_seq: u32) -> Result<Option<bool>, String> {
                 return store("files", &content, &hash, source, None, None).map(Some);
             }
         }
-        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok() {
-            let Some(utf16_bytes) = clipboard_unicode_bytes() else { return Ok(None) };
-            if utf16_bytes > MAX_TEXT_BYTES.saturating_mul(2) {
-                return Ok(Some(false));
-            }
-        }
-        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-        let text = match cb.get_text() {
-            Ok(text) => Some(text),
-            Err(arboard::Error::ClipboardOccupied) => return Ok(None),
-            Err(_) => None,
-        };
-        if let Some(text) = text {
-            if !text.trim().is_empty() {
-                if text.len() > MAX_TEXT_BYTES {
-                    return Ok(Some(false));
+        match read_clipboard_text_inner(MAX_TEXT_BYTES, true) {
+            ReadTextResult::Occupied => return Ok(None),
+            ReadTextResult::TooLarge => return Ok(Some(false)),
+            ReadTextResult::Text(text) => {
+                if !text.trim().is_empty() {
+                    if unsafe { GetClipboardSequenceNumber() } != expected_seq {
+                        return Ok(Some(false));
+                    }
+                    let hash = md5_hex("t", &text);
+                    return store("text", &text, &hash, source, None, None).map(Some);
                 }
-                if unsafe { GetClipboardSequenceNumber() } != expected_seq {
-                    return Ok(Some(false));
-                }
-                let hash = md5_hex("t", &text);
-                return store("text", &text, &hash, source, None, None).map(Some);
             }
+            ReadTextResult::Unavailable => {}
         }
     }
-    let image = match read_clipboard_image() {
+    let image = match read_clipboard_image(true) {
         Ok(image) => Some(image),
         Err(ReadImageError::Occupied) => return Ok(None),
         Err(ReadImageError::Unavailable) => None,
@@ -1186,6 +1274,7 @@ fn set_sensitive_text(text: &str) -> Result<u32, String> {
     }
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0);
+    let _priority = begin_clipboard_priority();
     unsafe {
         let Some(formats) = PrivacyFormats::register() else {
             return Err("无法注册剪贴板隐私格式".into());
@@ -1196,7 +1285,7 @@ fn set_sensitive_text(text: &str) -> Result<u32, String> {
         ).map_err(|e| e.to_string())?;
         if !open_clipboard(Some(hwnd)) {
             let _ = DestroyWindow(hwnd);
-            return Err("无法打开剪贴板".into());
+            return Err(clipboard_busy_error());
         }
         let result = (|| -> Result<(), String> {
             EmptyClipboard().map_err(|e| e.to_string())?;
@@ -1290,39 +1379,88 @@ unsafe fn read_open_clipboard_bytes(format: u32, max_bytes: usize) -> Option<Vec
     Some(bytes)
 }
 
-fn read_clipboard_format(format: u32, max_bytes: usize) -> Result<Option<Vec<u8>>, ReadImageError> {
+pub enum PinClipboardPayload {
+    Image(ClipboardImage),
+    Text(String),
+}
+
+enum PreferredImageBytes {
+    Png(Vec<u8>),
+    Dib(u32, Vec<u8>),
+}
+
+/// Reads the highest-priority available image format (`PNG` > `CF_DIBV5` > `CF_DIB`) in a single
+/// `OpenClipboard` lock so common image reads never contend across multiple open/close cycles.
+fn read_preferred_image_bytes(
+    skip_formats: &[u32],
+    yield_to_selection: bool,
+) -> Result<Option<PreferredImageBytes>, ReadImageError> {
+    let png_fmt = png_clipboard_format().filter(|fmt| !skip_formats.contains(fmt));
+    let mut candidates: Vec<(u32, usize, bool)> = Vec::with_capacity(3);
+    if let Some(fmt) = png_fmt {
+        candidates.push((fmt, MAX_CLIPBOARD_PNG_BYTES, true));
+    }
+    for format in [CF_DIBV5, CF_DIB] {
+        if !skip_formats.contains(&format) {
+            candidates.push((format, MAX_CLIPBOARD_DIB_BYTES, false));
+        }
+    }
     unsafe {
-        if IsClipboardFormatAvailable(format).is_err() {
+        if !candidates.iter().any(|(fmt, _, _)| IsClipboardFormatAvailable(*fmt).is_ok()) {
             return Ok(None);
         }
-        if !open_clipboard(None) {
+        let opened = if yield_to_selection {
+            open_clipboard_watcher(None)
+        } else {
+            open_clipboard(None)
+        };
+        if !opened {
             return Err(ReadImageError::Occupied);
         }
-        let bytes = read_open_clipboard_bytes(format, max_bytes);
+        let mut found = None;
+        for (format, max_bytes, is_png) in candidates {
+            if let Some(bytes) = read_open_clipboard_bytes(format, max_bytes) {
+                found = Some(if is_png {
+                    PreferredImageBytes::Png(bytes)
+                } else {
+                    PreferredImageBytes::Dib(format, bytes)
+                });
+                break;
+            }
+        }
         let _ = CloseClipboard();
-        Ok(bytes)
+        Ok(found)
     }
 }
 
-fn read_clipboard_image() -> Result<ClipboardImage, ReadImageError> {
+fn read_clipboard_image(yield_to_selection: bool) -> Result<ClipboardImage, ReadImageError> {
     if !clipboard_has_image_format() {
         return Err(ReadImageError::Unavailable);
     }
 
-    if let Some(fmt) = png_clipboard_format() {
-        if let Some(png_bytes) = read_clipboard_format(fmt, MAX_CLIPBOARD_PNG_BYTES)? {
-            if let Ok((width, height, rgba)) = decode_png_bytes(&png_bytes) {
-                return Ok(ClipboardImage { width, height, rgba });
+    let mut skip = Vec::with_capacity(3);
+    for _ in 0..3 {
+        match read_preferred_image_bytes(&skip, yield_to_selection)? {
+            Some(PreferredImageBytes::Png(png_bytes)) => {
+                if let Ok((width, height, rgba)) = decode_png_bytes(&png_bytes) {
+                    return Ok(ClipboardImage { width, height, rgba });
+                }
+                if let Some(fmt) = png_clipboard_format() {
+                    skip.push(fmt);
+                }
             }
+            Some(PreferredImageBytes::Dib(format, dib_bytes)) => {
+                if let Some((width, height, rgba)) = decode_dib(&dib_bytes) {
+                    return Ok(ClipboardImage { width, height, rgba });
+                }
+                skip.push(format);
+            }
+            None => break,
         }
     }
 
-    for format in [CF_DIBV5, CF_DIB] {
-        if let Some(dib_bytes) = read_clipboard_format(format, MAX_CLIPBOARD_DIB_BYTES)? {
-            if let Some((width, height, rgba)) = decode_dib(&dib_bytes) {
-                return Ok(ClipboardImage { width, height, rgba });
-            }
-        }
+    if yield_to_selection && watcher_should_yield() {
+        return Err(ReadImageError::Occupied);
     }
 
     // Fallback for uncommon DIB encodings (e.g. indexed/RLE/16-bit bitmaps).
@@ -1356,9 +1494,23 @@ fn read_clipboard_image() -> Result<ClipboardImage, ReadImageError> {
     }
 }
 
-/// Reads an image from the system clipboard (supporting PNG, CF_DIBV5, and CF_DIB).
-pub fn read_image() -> Option<ClipboardImage> {
-    read_clipboard_image().ok()
+/// Reads either an image or bounded text for `pin_from_clipboard`, giving priority over the
+/// background watcher and surfacing an explicit clipboard-busy error instead of hiding occupation.
+pub fn read_pin_payload(max_text_bytes: usize) -> Result<PinClipboardPayload, String> {
+    let _priority = begin_clipboard_priority();
+    if clipboard_has_image_format() {
+        match read_clipboard_image(false) {
+            Ok(img) => return Ok(PinClipboardPayload::Image(img)),
+            Err(ReadImageError::Occupied) => return Err(clipboard_busy_error()),
+            Err(ReadImageError::Unavailable) => {}
+        }
+    }
+    match read_clipboard_text_inner(max_text_bytes, false) {
+        ReadTextResult::Text(text) if !text.trim().is_empty() => Ok(PinClipboardPayload::Text(text)),
+        ReadTextResult::Text(_) | ReadTextResult::TooLarge => Err("剪贴板文本为空或过大".into()),
+        ReadTextResult::Occupied => Err(clipboard_busy_error()),
+        ReadTextResult::Unavailable => Err("剪贴板没有可用的图片或文本".into()),
+    }
 }
 
 type WriteJob = Box<dyn FnOnce(HWND) + Send + 'static>;
@@ -1479,10 +1631,11 @@ unsafe fn write_formats_with_hwnd(hwnd: HWND, formats: &[(u32, Vec<u8>)]) -> Res
         blocks.push((*format, mem));
     }
 
+    let _priority = begin_clipboard_priority();
     let mut own_seq = OWN_FILE_SEQUENCE.lock().unwrap_or_else(|e| e.into_inner());
     if !open_clipboard(Some(hwnd)) {
         for (_, m) in blocks { let _ = GlobalFree(Some(m)); }
-        return Err("无法打开剪贴板".into());
+        return Err(clipboard_busy_error());
     }
     let result = (|| -> Result<(), String> {
         EmptyClipboard().map_err(|e| e.to_string())?;
@@ -1889,14 +2042,36 @@ fn decode_png(path: &str) -> Result<(usize, usize, Vec<u8>), String> {
     decode_png_bytes(&read_png_file(path)?)
 }
 
-fn open_clipboard(owner: Option<HWND>) -> bool {
-    for _ in 0..10 {
+fn open_clipboard_inner(owner: Option<HWND>, timeout: Duration, yield_to_foreground: bool) -> bool {
+    let start = Instant::now();
+    let mut attempt = 0u32;
+    loop {
+        if yield_to_foreground && watcher_should_yield() {
+            return false;
+        }
         if unsafe { OpenClipboard(owner) }.is_ok() {
             return true;
         }
-        thread::sleep(Duration::from_millis(20));
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return false;
+        }
+        let step = match attempt {
+            0..=5 => Duration::from_millis(4),
+            6..=15 => Duration::from_millis(10),
+            _ => Duration::from_millis(20),
+        };
+        thread::sleep(step.min(timeout.saturating_sub(elapsed)));
+        attempt = attempt.saturating_add(1);
     }
-    false
+}
+
+fn open_clipboard(owner: Option<HWND>) -> bool {
+    open_clipboard_inner(owner, Duration::from_millis(900), false)
+}
+
+fn open_clipboard_watcher(owner: Option<HWND>) -> bool {
+    open_clipboard_inner(owner, Duration::from_millis(200), true)
 }
 
 fn read_file_list() -> Result<Option<Vec<String>>, ()> {
@@ -1904,7 +2079,7 @@ fn read_file_list() -> Result<Option<Vec<String>>, ()> {
         if IsClipboardFormatAvailable(CF_HDROP).is_err() {
             return Ok(None);
         }
-        if !open_clipboard(None) {
+        if !open_clipboard_watcher(None) {
             return Err(());
         }
         let mut out = vec![];
@@ -2290,5 +2465,45 @@ mod tests {
         let mut bad_height = dib32_xrgb.clone();
         bad_height[8..12].copy_from_slice(&i32::MIN.to_le_bytes());
         assert_eq!(decode_dib(&bad_height), None);
+    }
+
+    #[test]
+    fn watcher_open_yields_immediately_during_selection_suppress() {
+        let _guard = begin_selection_suppress();
+        let start = Instant::now();
+        assert!(!open_clipboard_watcher(None));
+        assert!(start.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn watcher_open_yields_immediately_during_foreground_priority() {
+        let _guard = begin_clipboard_priority();
+        let start = Instant::now();
+        assert!(!open_clipboard_watcher(None));
+        assert!(start.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn decode_utf16le_clipboard_handles_cjk_nul_and_odd_bytes() {
+        let mut bytes: Vec<u8> = "Hi中文".encode_utf16().chain([0, 'X' as u16]).flat_map(u16::to_le_bytes).collect();
+        bytes.push(0xFF);
+        assert_eq!(decode_utf16le_clipboard(&bytes).as_deref(), Some("Hi中文"));
+        assert_eq!(decode_utf16le_clipboard(&[0, 0]).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn clipboard_busy_error_names_holder_when_available() {
+        assert_eq!(
+            format_clipboard_busy_error(Some("Excel".into())),
+            "剪贴板正被 Excel 占用，请稍后重试"
+        );
+        assert_eq!(
+            format_clipboard_busy_error(Some("   ".into())),
+            "剪贴板正被其他程序占用，请稍后重试"
+        );
+        assert_eq!(
+            format_clipboard_busy_error(None),
+            "剪贴板正被其他程序占用，请稍后重试"
+        );
     }
 }

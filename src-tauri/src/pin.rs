@@ -410,23 +410,22 @@ fn make_text(app: &AppHandle, text: String) -> Result<String, String> {
 // WebView2 window creation must run off the UI thread to avoid deadlocking the event loop.
 #[tauri::command(async)]
 pub fn pin_from_clipboard(app: AppHandle) -> Result<String, String> {
-    if let Some(image) = crate::clipboard::read_image() {
-        let w = u32::try_from(image.width).map_err(|_| "图片过大")?;
-        let h = u32::try_from(image.height).map_err(|_| "图片过大")?;
-        let (x, y, win_w, win_h) = fit_initial_pin_rect(&app, w, h);
-        return create_image_pin_sized(
-            &app,
-            image.rgba,
-            w,
-            h,
-            PinGeometry { x, y, width: win_w, height: win_h },
-            PinMode::Pin,
-        );
+    match crate::clipboard::read_pin_payload(2 * 1024 * 1024)? {
+        crate::clipboard::PinClipboardPayload::Image(image) => {
+            let w = u32::try_from(image.width).map_err(|_| "图片过大")?;
+            let h = u32::try_from(image.height).map_err(|_| "图片过大")?;
+            let (x, y, win_w, win_h) = fit_initial_pin_rect(&app, w, h);
+            create_image_pin_sized(
+                &app,
+                image.rgba,
+                w,
+                h,
+                PinGeometry { x, y, width: win_w, height: win_h },
+                PinMode::Pin,
+            )
+        }
+        crate::clipboard::PinClipboardPayload::Text(text) => make_text(&app, text),
     }
-    make_text(
-        &app,
-        crate::clipboard::read_text_bounded(2 * 1024 * 1024).ok_or("剪贴板没有可用的图片或文本")?,
-    )
 }
 fn decode_png(path: &str) -> Result<(Vec<u8>, u32, u32), String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
