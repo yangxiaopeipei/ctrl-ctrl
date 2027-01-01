@@ -94,7 +94,7 @@ const MODE_INFO: Record<Mode, { label: string; placeholder: string; icon: ReactN
 const QUICK_MODES: { id: Mode; label: string; cmd: string; tip: string; icon: ReactNode }[] = [
   { id: "files", label: "文件", cmd: "f", tip: "文件搜索：f + 空格 / Ctrl+1", icon: <FolderIcon size={13} /> },
   { id: "clipboard", label: "剪贴板", cmd: "cb", tip: "剪贴板历史：cb + 空格 / Ctrl+2", icon: <ClipboardIcon size={13} /> },
-  { id: "translate", label: "翻译", cmd: "fy", tip: "聚合翻译：fy + 空格 / Ctrl+3", icon: <TranslateIcon size={13} /> },
+  { id: "translate", label: "翻译", cmd: "tr", tip: "聚合翻译：tr + 空格 / Ctrl+3", icon: <TranslateIcon size={13} /> },
   { id: "calc", label: "计算", cmd: "=", tip: "全能计算、实时汇率、单位与进制换算：= 或 calc + 空格 / Ctrl+9", icon: <CalcIcon size={13} /> },
   { id: "devtools", label: "工具箱", cmd: "dev", tip: "开发工具箱：dev + 空格 / Ctrl+6", icon: <CodeIcon size={13} /> },
 ];
@@ -110,7 +110,7 @@ const QUICK_MORE_MODE = {
 const PREFIXES: [string[], Mode, string?][] = [
   [["f", "find", "/f", "wj", "文件"], "files"],
   [["cb", "clip", "/cb", "/c", "jqb", "剪贴板"], "clipboard"],
-  [["fy", "tr", "/fy", "/t", "翻译"], "translate"],
+  [["tr", "/tr", "/t", "fy", "/fy", "翻译"], "translate"],
   [["sn", "snip", "/sn", "pd", "片段"], "snippets"],
   [["ts", "timestamp", "/ts", "sjc", "时间戳"], "timestamp"],
   [["dev", "tool", "/dev", "gj", "工具"], "devtools"],

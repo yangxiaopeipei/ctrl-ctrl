@@ -16,6 +16,7 @@ const browser = [process.env.CHROME_BIN, 'C:/Program Files (x86)/Microsoft/Edge/
 async function exercise({ createElement, createRoot, Launcher, TranslatePopup }) {
   const wait = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
   const calls = [];
+  const openedTranslate = [];
   const errors = [];
   const text = '长'.repeat(3000) + 'END';
   let sent;
@@ -36,6 +37,7 @@ async function exercise({ createElement, createRoot, Launcher, TranslatePopup })
         case 'clip_list': return [{ id: 17, kind: 'text', content: text.slice(0, 2048), text_chars: text.length }];
         case 'clip_text': return text;
         case 'translate': sent = args.text; return new Promise(() => {});
+        case 'open_translate': openedTranslate.push(args.text); return null;
         case 'update_config': return Object.assign(config, args.patch);
         case 'search_apps': return args.query === 'demo' ? [{ id: 'sample', name: 'Demo', path: null, icon: null }] : [];
         case 'file_index_status': return { generation: 1, scanned: 4, building: false, error: null };
@@ -64,6 +66,24 @@ async function exercise({ createElement, createRoot, Launcher, TranslatePopup })
   root.render(createElement(Launcher));
   await wait(200);
   check(input() && !input().disabled, 'launcher input');
+  const quickCmds = [...document.querySelectorAll('kbd')].map(el => el.textContent?.trim());
+  check(quickCmds.includes('tr') && !quickCmds.includes('fy'), `quick strip should use English tr command: ${quickCmds.join(',')}`);
+  type(input(), 'tr hello');
+  await wait();
+  type(input(), 'fy world');
+  await wait();
+  check(openedTranslate.join(',') === 'hello,world', `tr and fy aliases should both open translate: ${openedTranslate.join(',')}`);
+  for (const [q, expected] of [['sstr', '截图翻译'], ['ssfy', '截图翻译']]) {
+    type(input(), q);
+    await wait();
+    check(document.body.innerText.includes(expected), `${q} should match ${expected}`);
+  }
+  for (const trig of ['unit', 'radix', 'color']) {
+    type(input(), trig);
+    await wait();
+    const triggers = [...document.querySelectorAll('.cmd-trigger')].map(el => el.textContent?.trim());
+    check(triggers.includes(trig), `expected English trigger ${trig}, got ${triggers.join(',')}`);
+  }
   type(input(), 'demo');
   await wait(150);
   key(input(), 'k', true);

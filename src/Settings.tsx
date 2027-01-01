@@ -99,7 +99,7 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "theme", tab: "general", anchor: "sec-appearance", title: "外观主题皮肤", group: "通用与外观", keywords: "外观 主题 皮肤 深色 浅色 复古 键帽 炭黑 暗黑 液态 玻璃 亚克力 柔雾 烟熏 磨砂 云瓷蓝 深海蓝 象牙白 炭岩黑 晨雾白 暮烟灰 系统同步 Windows 11 Pro theme dark light glass acrylic" },
   { id: "fonts", tab: "general", anchor: "sec-fonts", title: "应用字体", group: "通用与外观", keywords: "字体 font ui 微软雅黑 cascadia jetbrains 霞鹜 鸿蒙 键帽" },
   { id: "hotkeys-core", tab: "hotkeys", anchor: "sec-hotkeys", title: "全局唤起热键", group: "快捷键与指令", keywords: "快捷键 热键 双击 ctrl alt shift 划词 剪贴板 截图 取色 取色器 hotkey" },
-  { id: "hotkeys-ref", tab: "hotkeys", anchor: "sec-shortcuts-ref", title: "内置快捷键与模式前缀速查", group: "快捷键与指令", keywords: "指令 前缀 速查 f cb fy sn ts dev sh ip w bm kill" },
+  { id: "hotkeys-ref", tab: "hotkeys", anchor: "sec-shortcuts-ref", title: "内置快捷键与模式前缀速查", group: "快捷键与指令", keywords: "指令 前缀 速查 f cb tr fy sn ts dev sh ip w bm kill" },
   { id: "files", tab: "search", anchor: "sec-files", title: "文件搜索与 Everything", group: "搜索与终端", keywords: "文件 搜索 everything 目录 索引 本地 file dir" },
   { id: "websearch", tab: "search", anchor: "sec-websearch", title: "网页搜索快捷字", group: "搜索与终端", keywords: "网页 搜索 引擎 google 百度 github 关键词 web search" },
   { id: "bookmarks", tab: "search", anchor: "sec-bookmarks", title: "浏览器书签索引", group: "搜索与终端", keywords: "书签 浏览器 edge chrome brave bookmark bm" },
@@ -1310,7 +1310,7 @@ export default function Settings() {
                   {[
                     { title: "文件搜索", sub: "Everything 毫秒检索与双栏预览", cmds: ["f"], hk: ["Ctrl", "1"] },
                     { title: "剪贴板历史", sub: "主窗双栏 / 卡片视图，支持拆出浮窗", cmds: ["cb"], hk: ["Ctrl", "2"] },
-                    { title: "聚合翻译", sub: "主窗多引擎对照，支持拆出浮窗", cmds: ["fy"], hk: ["Ctrl", "3"] },
+                    { title: "聚合翻译", sub: "主窗多引擎对照，支持拆出浮窗", cmds: ["tr"], hk: ["Ctrl", "3"] },
                     { title: "文本片段", sub: "模板变量与全局缩写展开", cmds: ["sn"], hk: ["Ctrl", "4"] },
                     { title: "时间戳工具", sub: "秒/毫秒互转与日期推算", cmds: ["ts"], hk: ["Ctrl", "5"] },
                     { title: "开发工具箱", sub: "JSON / JWT / Base64 / 哈希 / UUID", cmds: ["dev"], hk: ["Ctrl", "6"] },
