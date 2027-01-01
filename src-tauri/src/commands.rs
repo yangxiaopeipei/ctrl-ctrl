@@ -349,7 +349,7 @@ pub fn close_window_handle(hwnd: isize) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn open_url(app: AppHandle, win: tauri::WebviewWindow, url: String) -> Result<(), String> {
-    if win.label() != "settings" {
+    if win.label() != "settings" && !win.label().starts_with("pin-") {
         window::hide_label(&app, win.label());
     }
     app.opener()

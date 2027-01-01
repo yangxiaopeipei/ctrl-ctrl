@@ -502,6 +502,70 @@ async function exerciseTranslation({ createElement, createRoot, PinText }) {
   root.unmount();
 }
 
+async function exerciseQrOcr({ createElement, createRoot, PinText }) {
+  const tick = () => new Promise(resolve => setTimeout(resolve, 45));
+  const mount = document.createElement('div');
+  document.body.append(mount);
+  const root = createRoot(mount);
+  const image = document.createElement('canvas');
+  image.width = 240;
+  image.height = 240;
+  const cacheRef = { current: null };
+  const opened = [];
+  const copied = [];
+  const prevInvoke = window.__TAURI_INTERNALS__.invoke;
+  window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+    if (cmd === 'get_config')
+      return {
+        ocr_engine: 'windows',
+        ai_providers: [],
+        translate_providers: ['google'],
+      };
+    if (cmd === 'ocr_image')
+      return {
+        engine: 'windows',
+        lang: 'zh-Hans-CN',
+        full_text: 'https://example.com/qr\njavascript:alert(1)',
+        lines: [],
+        blocks: [],
+        qr_codes: [
+          { text: 'https://example.com/qr', x: 20, y: 20, w: 90, h: 90 },
+          { text: 'javascript:alert(1)', x: 130, y: 20, w: 90, h: 90 },
+        ],
+        has_boxes: true,
+      };
+    if (cmd === 'open_url') {
+      opened.push(args.url);
+      return;
+    }
+    if (cmd === 'copy_text') {
+      copied.push(args.text);
+      return;
+    }
+    return [];
+  };
+  try {
+    root.render(createElement(PinText, { image, pinId: 'qr-test', mode: 'ocr', cacheRef, panelOpen: true }));
+    await tick();
+    const cards = mount.querySelectorAll('.pt-qr-card');
+    if (cards.length !== 2) throw new Error(`expected 2 QR cards, got ${cards.length}`);
+    const boxes = mount.querySelectorAll('.pt-qr-box');
+    if (boxes.length !== 2) throw new Error(`expected 2 QR boxes on stage, got ${boxes.length}`);
+    const openBtns = mount.querySelectorAll('.pt-qr-open');
+    if (openBtns.length !== 1) throw new Error(`expected only 1 safe http(s) open button, got ${openBtns.length}`);
+    openBtns[0].click();
+    await tick();
+    if (opened[0] !== 'https://example.com/qr') throw new Error(`unexpected opened url: ${opened[0]}`);
+    boxes[1].click();
+    await tick();
+    if (copied[0] !== 'javascript:alert(1)') throw new Error(`unexpected copied qr text: ${copied[0]}`);
+  } finally {
+    root.unmount();
+    mount.remove();
+    window.__TAURI_INTERNALS__.invoke = prevInvoke;
+  }
+}
+
 async function exerciseOutsidePlacement({ createElement, createRoot, ScreenshotOverlay, PinWindow, PinToolbar }, cssText) {
   const tick = () => new Promise(resolve => setTimeout(resolve, 45));
   const check = (ok, reason) => {
@@ -877,7 +941,7 @@ test(
       await writeFile(
         page,
         `<!doctype html><meta charset="utf-8"><main style="position:absolute;inset:0;width:400px;height:300px"></main><div class="ss-toolbar"></div>
-      <script src="styles.js"></script><script src="bundle.js"></script><script>(${exercise})(EditorTest).then(()=>(${exerciseTranslation})(EditorTest)).then(()=>(${exerciseOutsidePlacement})(EditorTest,window.__TEST_CSS__)).then(()=>document.body.textContent='PASSED', e=>document.body.textContent=e.stack)</script>`,
+      <script src="styles.js"></script><script src="bundle.js"></script><script>(${exercise})(EditorTest).then(()=>(${exerciseTranslation})(EditorTest)).then(()=>(${exerciseQrOcr})(EditorTest)).then(()=>(${exerciseOutsidePlacement})(EditorTest,window.__TEST_CSS__)).then(()=>document.body.textContent='PASSED', e=>document.body.textContent=e.stack)</script>`,
       );
       const { stdout } = await promisify(execFile)(
         browser,

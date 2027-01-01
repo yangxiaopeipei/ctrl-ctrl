@@ -41,6 +41,10 @@ crc32fast = "1"
 parking_lot = "0.12"
 tokio = { version = "1", features = ["macros", "sync"] }
 walkdir = "2"
+rqrr = { version = "0.11", default-features = false }
+
+[dev-dependencies]
+qrcode = { version = "0.15", default-features = false }
 
 [dependencies.windows]
 version = "0.61"

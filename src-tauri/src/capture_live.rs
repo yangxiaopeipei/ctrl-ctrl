@@ -2634,6 +2634,7 @@ pub async fn scroll_preview_ocr(id: u64) -> Result<String, String> {
     let cfg = config::get();
     let lang = cfg.ocr_lang.clone();
     let mut lines: Vec<crate::ocr::OcrLine> = Vec::new();
+    let mut qr_codes: Vec<crate::ocr::OcrQrCode> = Vec::new();
     for (start, end) in ranges {
         let pixels = Arc::new(rgba[start as usize * stride..end as usize * stride].to_vec());
         let result = crate::ocr::recognize(cfg.clone(), pixels, width, end - start,
@@ -2648,9 +2649,17 @@ pub async fn scroll_preview_ocr(id: u64) -> Result<String, String> {
             });
             if !duplicate { lines.push(line); }
         }
+        for mut qr in result.qr_codes {
+            qr.y += start as f64;
+            if !qr_codes.iter().any(|other| crate::ocr::duplicate_qr(other, &qr)) {
+                qr_codes.push(qr);
+            }
+        }
     }
     lines.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
-    Ok(lines.into_iter().map(|line| line.text).collect::<Vec<_>>().join("\n"))
+    qr_codes.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+    let line_text = lines.into_iter().map(|line| line.text).collect::<Vec<_>>().join("\n");
+    Ok(crate::ocr::merge_qr_text(&line_text, &qr_codes))
 }
 
 #[tauri::command]

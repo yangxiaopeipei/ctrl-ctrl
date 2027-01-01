@@ -42,6 +42,14 @@ pub struct OcrBlock {
     pub line_count: usize,
     pub avg_line_h: f64,
 }
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct OcrQrCode {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
 #[derive(Debug, Serialize)]
 pub struct OcrResponse {
     pub engine: String,
@@ -49,6 +57,7 @@ pub struct OcrResponse {
     pub full_text: String,
     pub lines: Vec<OcrLine>,
     pub blocks: Vec<OcrBlock>,
+    pub qr_codes: Vec<OcrQrCode>,
     pub has_boxes: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detected_script: Option<String>,
@@ -423,45 +432,231 @@ fn recognize_tile(engine: &OcrEngine, rgba: &[u8], w: u32, h: u32, max: u32, off
     Ok(lines)
 }
 
-fn windows_ocr(rgba: Arc<Vec<u8>>, w: u32, h: u32, lang: &str) -> Result<OcrResponse, String> {
-    let _com = WinRtComGuard::new()?;
-    let engine = if lang.is_empty() || lang == "auto" { OcrEngine::TryCreateFromUserProfileLanguages() }
-        else { let l = Language::CreateLanguage(&HSTRING::from(lang)).map_err(|_| "OCR 语言标签无效".to_string())?; OcrEngine::TryCreateFromLanguage(&l) }
-        .map_err(|_| "OCR_LANGUAGE_UNAVAILABLE: Windows OCR 语言不可用，请在 Windows 设置 → 时间和语言 → 语言和区域中安装对应语言的光学字符识别功能 (ms-settings:regionlanguage)".to_string())?;
-    let max = OcrEngine::MaxImageDimension().map_err(win_err)?;
-    let mut lines: Vec<OcrLine> = Vec::new();
-    for (start, end) in tile_ranges(h, max) {
-        let stride = w as usize * 4;
+const MAX_QR_DIM: u32 = 3840;
+
+fn rgba_luma(rgba: &[u8], idx: usize, invert: bool) -> u8 {
+    let a = rgba[idx + 3] as u32;
+    let (r, g, b) = if invert {
+        // Composite over black before inverting so both light-on-dark and light-on-transparent become dark-on-light.
+        (
+            rgba[idx] as u32 * a / 255,
+            rgba[idx + 1] as u32 * a / 255,
+            rgba[idx + 2] as u32 * a / 255,
+        )
+    } else {
+        // Composite over white so dark-on-transparent PNG QR codes keep crisp contrast.
+        let bg = 255 * (255 - a);
+        (
+            (rgba[idx] as u32 * a + bg) / 255,
+            (rgba[idx + 1] as u32 * a + bg) / 255,
+            (rgba[idx + 2] as u32 * a + bg) / 255,
+        )
+    };
+    let luma = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
+    if invert { 255 - luma } else { luma }
+}
+
+pub(crate) fn duplicate_qr(a: &OcrQrCode, b: &OcrQrCode) -> bool {
+    if a.text != b.text {
+        return false;
+    }
+    let ix = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    let iy = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    if ix > 0.0 && iy > 0.0 {
+        let min_area = (a.w * a.h).min(b.w * b.h).max(1.0);
+        if ix * iy >= min_area * 0.35 {
+            return true;
+        }
+    }
+    let cx_a = a.x + a.w * 0.5;
+    let cy_a = a.y + a.h * 0.5;
+    let cx_b = b.x + b.w * 0.5;
+    let cy_b = b.y + b.h * 0.5;
+    let tol = a.w.max(a.h).max(b.w).max(b.h) * 0.35;
+    (cx_a - cx_b).abs() <= tol && (cy_a - cy_b).abs() <= tol
+}
+
+fn decode_qr_pass(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    offset_y: u32,
+    scale: f64,
+    pad: usize,
+    invert: bool,
+    out: &mut Vec<OcrQrCode>,
+) {
+    let dw = ((w as f64 * scale).round() as usize).max(1);
+    let dh = ((h as f64 * scale).round() as usize).max(1);
+    let bw = dw + pad * 2;
+    let bh = dh + pad * 2;
+    let scale_x = dw as f64 / w as f64;
+    let scale_y = dh as f64 / h as f64;
+    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(bw, bh, |x, y| {
+        if x < pad || y < pad || x >= pad + dw || y >= pad + dh {
+            return 255;
+        }
+        let sx = (((x - pad) as f64) / scale_x).floor() as u32;
+        let sy = (((y - pad) as f64) / scale_y).floor() as u32;
+        let idx = ((sy.min(h - 1) * w + sx.min(w - 1)) * 4) as usize;
+        rgba_luma(rgba, idx, invert)
+    });
+    for grid in prepared.detect_grids() {
+        let Ok((_, text)) = grid.decode() else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = 0.0f64;
+        let mut max_y = 0.0f64;
+        for pt in grid.bounds {
+            let ox = ((pt.x as f64 - pad as f64) / scale_x).clamp(0.0, w as f64);
+            let oy = ((pt.y as f64 - pad as f64) / scale_y).clamp(0.0, h as f64);
+            min_x = min_x.min(ox);
+            min_y = min_y.min(oy);
+            max_x = max_x.max(ox);
+            max_y = max_y.max(oy);
+        }
+        let qr = OcrQrCode {
+            text,
+            x: min_x,
+            y: min_y + offset_y as f64,
+            w: (max_x - min_x).max(1.0),
+            h: (max_y - min_y).max(1.0),
+        };
+        if !out.iter().any(|existing| duplicate_qr(existing, &qr)) {
+            out.push(qr);
+        }
+    }
+}
+
+/// Detect and decode QR codes offline from an RGBA image buffer.
+/// Handles tightly cropped codes (quiet-zone padding), dark-mode/inverted codes,
+/// alpha transparency, small codes (2x upscale fallback), and very tall images (tiling).
+pub fn detect_qr_codes(rgba: &[u8], w: u32, h: u32) -> Vec<OcrQrCode> {
+    if valid_image(rgba, w, h).is_err() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let stride = w as usize * 4;
+    for (start, end) in tile_ranges(h, MAX_QR_DIM) {
+        let th = end - start;
         let tile = &rgba[start as usize * stride..end as usize * stride];
-        for line in recognize_tile(&engine, tile, w, end - start, max, start)? {
-            if !lines.iter().any(|existing| duplicate_line(existing, &line)) {
-                lines.push(line);
+        let base_scale = if w > MAX_QR_DIM {
+            MAX_QR_DIM as f64 / w as f64
+        } else {
+            1.0
+        };
+        let before = found.len();
+        decode_qr_pass(tile, w, th, start, base_scale, 16, false, &mut found);
+        decode_qr_pass(tile, w, th, start, base_scale, 16, true, &mut found);
+        // Upscale fallback helps small or dense screen-captured QR codes.
+        if found.len() == before && w.max(th) <= 1000 {
+            decode_qr_pass(tile, w, th, start, 2.0, 24, false, &mut found);
+            if found.len() == before {
+                decode_qr_pass(tile, w, th, start, 2.0, 24, true, &mut found);
             }
         }
     }
-    lines.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
-    let full_text = lines
+    found.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+    found
+}
+
+pub(crate) fn merge_qr_text(base: &str, qr_codes: &[OcrQrCode]) -> String {
+    let mut out = base.to_string();
+    let mut seen: Vec<&str> = Vec::new();
+    for qr in qr_codes {
+        let trimmed = qr.text.trim();
+        if trimmed.is_empty() || seen.contains(&trimmed) || out.contains(trimmed) {
+            continue;
+        }
+        seen.push(trimmed);
+        if !out.trim().is_empty() {
+            out.push('\n');
+        }
+        out.push_str(trimmed);
+    }
+    out
+}
+
+pub fn safe_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    if matches!(url.scheme(), "http" | "https") && url.has_host() {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn first_safe_qr_url(qr_codes: &[OcrQrCode]) -> Option<String> {
+    qr_codes.iter().find_map(|qr| safe_http_url(&qr.text))
+}
+
+fn windows_ocr(rgba: Arc<Vec<u8>>, w: u32, h: u32, lang: &str) -> Result<OcrResponse, String> {
+    let qr_codes = detect_qr_codes(&rgba, w, h);
+    let win_res = (|| -> Result<(String, Vec<OcrLine>), String> {
+        let _com = WinRtComGuard::new()?;
+        let engine = if lang.is_empty() || lang == "auto" {
+            OcrEngine::TryCreateFromUserProfileLanguages()
+        } else {
+            let l = Language::CreateLanguage(&HSTRING::from(lang))
+                .map_err(|_| "OCR 语言标签无效".to_string())?;
+            OcrEngine::TryCreateFromLanguage(&l)
+        }
+        .map_err(|_| "OCR_LANGUAGE_UNAVAILABLE: Windows OCR 语言不可用，请在 Windows 设置 → 时间和语言 → 语言和区域中安装对应语言的光学字符识别功能 (ms-settings:regionlanguage)".to_string())?;
+        let max = OcrEngine::MaxImageDimension().map_err(win_err)?;
+        let mut lines: Vec<OcrLine> = Vec::new();
+        for (start, end) in tile_ranges(h, max) {
+            let stride = w as usize * 4;
+            let tile = &rgba[start as usize * stride..end as usize * stride];
+            for line in recognize_tile(&engine, tile, w, end - start, max, start)? {
+                if !lines.iter().any(|existing| duplicate_line(existing, &line)) {
+                    lines.push(line);
+                }
+            }
+        }
+        lines.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        let tag = engine
+            .RecognizerLanguage()
+            .and_then(|l| l.LanguageTag())
+            .map_err(win_err)?
+            .to_string();
+        Ok((tag, lines))
+    })();
+
+    let (engine_name, lang_tag, lines) = match win_res {
+        Ok((tag, lines)) => ("windows".to_string(), tag, lines),
+        Err(_) if !qr_codes.is_empty() => ("qr".to_string(), String::new(), Vec::new()),
+        Err(err) => return Err(err),
+    };
+
+    let ocr_text = lines
         .iter()
         .map(|l| l.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    let full_text = merge_qr_text(&ocr_text, &qr_codes);
     let blocks = group_lines(&lines);
     let detected_script = detected_script(&full_text);
-    let language_tip = if full_text.trim().is_empty() {
-        Some("未识别到文字。请检查图片清晰度及所选 OCR 语言；可在 Windows 设置 → 时间和语言 → 语言和区域中安装对应语言的光学字符识别功能 (ms-settings:regionlanguage)".into())
+    let language_tip = if full_text.trim().is_empty() && qr_codes.is_empty() {
+        Some("未识别到文字或二维码。请检查图片清晰度及所选 OCR 语言；可在 Windows 设置 → 时间和语言 → 语言和区域中安装对应语言的光学字符识别功能 (ms-settings:regionlanguage)".into())
     } else {
         None
     };
     Ok(OcrResponse {
-        engine: "windows".into(),
-        lang: engine
-            .RecognizerLanguage()
-            .and_then(|l| l.LanguageTag())
-            .map_err(win_err)?
-            .to_string(),
+        engine: engine_name,
+        lang: lang_tag,
         full_text,
         lines,
         blocks,
+        qr_codes,
         has_boxes: true,
         detected_script,
         language_tip,
@@ -574,7 +769,15 @@ pub async fn recognize(
                 .map_err(|_| "OCR 任务失败".to_string())?
         }
         "vision_api" => {
-            let text = vision(
+            let qr_task = if vision_translate_to.is_none() {
+                let qr_rgba = Arc::clone(&rgba);
+                Some(tauri::async_runtime::spawn_blocking(move || {
+                    detect_qr_codes(&qr_rgba, width, height)
+                }))
+            } else {
+                None
+            };
+            let vision_res = vision(
                 &cfg,
                 rgba,
                 width,
@@ -582,17 +785,46 @@ pub async fn recognize(
                 vision_translate_to.as_deref(),
                 false,
             )
-            .await?;
-            Ok(OcrResponse {
-                detected_script: detected_script(&text),
-                language_tip: None,
-                engine,
-                lang,
-                full_text: text,
-                lines: vec![],
-                blocks: vec![],
-                has_boxes: false,
-            })
+            .await;
+            let qr_codes = match qr_task {
+                Some(handle) => handle.await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            match vision_res {
+                Ok(text) => {
+                    let full_text = if vision_translate_to.is_none() {
+                        merge_qr_text(&text, &qr_codes)
+                    } else {
+                        text
+                    };
+                    Ok(OcrResponse {
+                        detected_script: detected_script(&full_text),
+                        language_tip: None,
+                        engine,
+                        lang,
+                        full_text,
+                        lines: vec![],
+                        blocks: vec![],
+                        qr_codes,
+                        has_boxes: false,
+                    })
+                }
+                Err(_) if !qr_codes.is_empty() => {
+                    let full_text = merge_qr_text("", &qr_codes);
+                    Ok(OcrResponse {
+                        detected_script: detected_script(&full_text),
+                        language_tip: None,
+                        engine: "qr".into(),
+                        lang,
+                        full_text,
+                        lines: vec![],
+                        blocks: vec![],
+                        qr_codes,
+                        has_boxes: false,
+                    })
+                }
+                Err(err) => Err(err),
+            }
         }
         _ => Err("未知 OCR 引擎".into()),
     }
@@ -788,6 +1020,109 @@ mod tests {
         assert!(!error.contains("synthetic-test-key"));
         server.join().unwrap();
     }
+    fn render_qr_rgba(
+        content: &str,
+        module_px: u32,
+        margin_modules: u32,
+        dark: [u8; 4],
+        light: [u8; 4],
+    ) -> (Vec<u8>, u32, u32) {
+        let code = qrcode::QrCode::new(content.as_bytes()).unwrap();
+        let side = code.width() as u32;
+        let total = (side + margin_modules * 2) * module_px;
+        let mut rgba = vec![0u8; (total * total * 4) as usize];
+        for y in 0..total {
+            for x in 0..total {
+                let mx = x / module_px;
+                let my = y / module_px;
+                let is_dark = mx >= margin_modules
+                    && my >= margin_modules
+                    && mx < margin_modules + side
+                    && my < margin_modules + side
+                    && code[((mx - margin_modules) as usize, (my - margin_modules) as usize)]
+                        == qrcode::Color::Dark;
+                let color = if is_dark { dark } else { light };
+                let i = ((y * total + x) * 4) as usize;
+                rgba[i..i + 4].copy_from_slice(&color);
+            }
+        }
+        (rgba, total, total)
+    }
+
+    #[test]
+    fn qr_detection_handles_standard_tight_inverted_transparent_and_utf8() {
+        let cases = [
+            ("https://example.com/pipe?q=1", 4, 2, [0, 0, 0, 255], [255, 255, 255, 255]),
+            // Tightly cropped (no quiet zone)
+            ("https://tight.example.org/qr", 4, 0, [0, 0, 0, 255], [255, 255, 255, 255]),
+            // Dark-mode inverted QR code (light modules on dark background)
+            ("dark-mode-qr-payload", 4, 2, [245, 245, 245, 255], [20, 20, 24, 255]),
+            // Dark modules on transparent PNG background
+            ("transparent-png-qr", 4, 2, [0, 0, 0, 255], [0, 0, 0, 0]),
+            // Light modules on transparent PNG background
+            ("white-on-transparent-qr", 4, 2, [255, 255, 255, 255], [0, 0, 0, 0]),
+            // Chinese UTF-8 content
+            ("你好，二维码 OCR 测试！", 4, 2, [10, 10, 10, 255], [250, 250, 250, 255]),
+            // Small module size (triggers 2x upscale fallback if needed)
+            ("https://small.example.com", 2, 1, [0, 0, 0, 255], [255, 255, 255, 255]),
+        ];
+        for (payload, module_px, margin, dark, light) in cases {
+            let (rgba, w, h) = render_qr_rgba(payload, module_px, margin, dark, light);
+            let found = detect_qr_codes(&rgba, w, h);
+            assert_eq!(
+                found.len(),
+                1,
+                "expected 1 QR for payload={payload:?} (module={module_px}, margin={margin}), got {found:?}"
+            );
+            assert_eq!(found[0].text, payload);
+            assert!(found[0].w > 10.0 && found[0].h > 10.0);
+            assert!(found[0].x >= 0.0 && found[0].y >= 0.0);
+            assert!(found[0].x + found[0].w <= w as f64 + 0.5);
+            assert!(found[0].y + found[0].h <= h as f64 + 0.5);
+        }
+    }
+
+    #[test]
+    fn qr_detection_finds_multiple_codes_and_validates_urls() {
+        let (a, aw, ah) = render_qr_rgba("https://first.example.com", 4, 3, [0, 0, 0, 255], [255, 255, 255, 255]);
+        let (b, bw, bh) = render_qr_rgba("plain-code-2", 4, 3, [0, 0, 0, 255], [255, 255, 255, 255]);
+        let gap = 24u32;
+        let w = aw + gap + bw;
+        let h = ah.max(bh);
+        let mut canvas = vec![255u8; (w * h * 4) as usize];
+        for y in 0..ah {
+            for x in 0..aw {
+                let s = ((y * aw + x) * 4) as usize;
+                let d = ((y * w + x) * 4) as usize;
+                canvas[d..d + 4].copy_from_slice(&a[s..s + 4]);
+            }
+        }
+        for y in 0..bh {
+            for x in 0..bw {
+                let s = ((y * bw + x) * 4) as usize;
+                let d = ((y * w + (aw + gap + x)) * 4) as usize;
+                canvas[d..d + 4].copy_from_slice(&b[s..s + 4]);
+            }
+        }
+        let found = detect_qr_codes(&canvas, w, h);
+        let texts: Vec<&str> = found.iter().map(|q| q.text.as_str()).collect();
+        assert_eq!(texts, vec!["https://first.example.com", "plain-code-2"]);
+        assert_eq!(first_safe_qr_url(&found).as_deref(), Some("https://first.example.com/"));
+        assert_eq!(safe_http_url("http://example.com/a").as_deref(), Some("http://example.com/a"));
+        assert_eq!(safe_http_url("file:///C:/Windows/cmd.exe"), None);
+        assert_eq!(safe_http_url("javascript:alert(1)"), None);
+        assert_eq!(safe_http_url("not a url"), None);
+        assert_eq!(
+            merge_qr_text("扫码访问", &found),
+            "扫码访问\nhttps://first.example.com\nplain-code-2"
+        );
+        // Existing content is not duplicated.
+        assert_eq!(
+            merge_qr_text("https://first.example.com", &found),
+            "https://first.example.com\nplain-code-2"
+        );
+    }
+
     #[test]
     fn desktop_windows_ocr_synthetic_bitmap() {
         let languages =
@@ -799,6 +1134,22 @@ mod tests {
             assert_eq!(result.engine, "windows");
             assert!(result.has_boxes);
             assert!(result.full_text.trim().is_empty());
+            assert!(result.qr_codes.is_empty());
+
+            // Verify windows_ocr also decodes a QR code even when there is no text.
+            let (qr_img, qw, qh) = render_qr_rgba(
+                "https://pipe.example.com/qr-ocr",
+                4,
+                3,
+                [0, 0, 0, 255],
+                [255, 255, 255, 255],
+            );
+            let qr_res = windows_ocr(Arc::new(qr_img), qw, qh, &language.tag)
+                .expect("recognize a generated QR bitmap");
+            assert_eq!(qr_res.qr_codes.len(), 1);
+            assert_eq!(qr_res.qr_codes[0].text, "https://pipe.example.com/qr-ocr");
+            assert!(qr_res.full_text.contains("https://pipe.example.com/qr-ocr"));
+            assert!(qr_res.language_tip.is_none());
         } else {
             eprintln!("No Windows OCR language installed; recognition test skipped");
         }

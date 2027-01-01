@@ -456,9 +456,9 @@
 
 /* OCR Editable Textarea */
 .pt-textarea {
-  flex: 1;
+  flex: 1 1 120px;
   width: 100%;
-  min-height: 100%;
+  min-height: 84px;
   box-sizing: border-box;
   padding: 10px 12px;
   border: 1px solid var(--border);
@@ -806,4 +806,124 @@
   border-top: 1px solid var(--danger);
   font-size: 12px;
   cursor: pointer;
+}
+
+/* ======================== QR CODE OVERLAY & CARDS ======================== */
+
+.pt-qr-box {
+  position: absolute;
+  box-sizing: border-box;
+  padding: 0;
+  border: 2px solid var(--ok, #16a34a);
+  background: color-mix(in srgb, var(--ok, #16a34a) 12%, transparent);
+  border-radius: 4px;
+  cursor: pointer;
+  pointer-events: auto;
+  z-index: 4;
+  transition: background 0.1s ease, box-shadow 0.1s ease;
+}
+
+.pt-qr-box:hover,
+.pt-qr-box.hovered {
+  background: color-mix(in srgb, var(--ok, #16a34a) 22%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok, #16a34a) 45%, transparent);
+}
+
+.pt-qr-tag {
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--ok, #16a34a);
+  color: #fff;
+  font: 700 10px/1.2 var(--font-sans);
+  letter-spacing: 0.04em;
+  pointer-events: none;
+}
+
+.pt-qr-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+  flex-shrink: 0;
+}
+
+.pt-qr-card {
+  border: 1px solid color-mix(in srgb, var(--ok, #16a34a) 35%, var(--border));
+  border-left: 3px solid var(--ok, #16a34a);
+  border-radius: 8px;
+  background: var(--elev-card, var(--surface));
+  padding: 7px 10px;
+  transition: background var(--motion-fast, 120ms) ease, border-color var(--motion-fast, 120ms) ease;
+}
+
+.pt-qr-card.hovered,
+.pt-qr-card:hover {
+  background: color-mix(in srgb, var(--ok, #16a34a) 9%, var(--surface));
+  border-color: var(--ok, #16a34a);
+}
+
+.pt-qr-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.pt-qr-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ok, #16a34a);
+}
+
+.pt-qr-card-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pt-qr-card-acts button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font: 500 11px/1 var(--font-sans);
+  cursor: pointer;
+}
+
+.pt-qr-card-acts button:hover {
+  background: var(--surface-3);
+  color: var(--fg);
+}
+
+.pt-qr-card-acts button.pt-qr-open {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.pt-qr-card-acts button.pt-qr-open:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.pt-qr-text {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--fg);
+  word-break: break-all;
+  white-space: pre-wrap;
+  user-select: text;
 }

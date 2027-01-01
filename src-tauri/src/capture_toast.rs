@@ -6,6 +6,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_opener::OpenerExt;
 use windows::Win32::{
     Foundation::HWND,
     UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE},
@@ -45,6 +46,7 @@ struct ToastSlot {
     reveal_path: Option<String>,
     ocr_ctx: Option<SilentOcrContext>,
     color_value: Option<String>,
+    open_url: Option<String>,
 }
 
 static TOAST: Mutex<Option<ToastSlot>> = Mutex::new(None);
@@ -56,6 +58,7 @@ pub struct ToastContext {
     pub reveal_path: Option<String>,
     pub ocr_ctx: Option<SilentOcrContext>,
     pub(crate) color_value: Option<String>,
+    pub open_url: Option<String>,
 }
 
 pub fn show(
@@ -80,6 +83,7 @@ pub fn show(
         reveal_path: context.reveal_path,
         ocr_ctx: context.ocr_ctx,
         color_value: context.color_value,
+        open_url: context.open_url,
     });
 }
 
@@ -242,6 +246,11 @@ pub fn toast_action(app: AppHandle, id: u64, action: String) -> Result<(), Strin
         "open_color" => {
             if let Some(color) = slot.color_value {
                 window::show_main(&app, "calc", Some(format!("color {color}")));
+            }
+        }
+        "open_url" => {
+            if let Some(url) = slot.open_url.and_then(|u| crate::ocr::safe_http_url(&u)) {
+                let _ = app.opener().open_url(url, None::<&str>);
             }
         }
         "reveal" => {

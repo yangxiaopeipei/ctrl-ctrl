@@ -356,6 +356,17 @@ export const ExternalOpenIcon = (p: P) => (
     <path d="M18.5 13v5.5a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2V7.5a2 2 0 0 1 2-2H11" />
   </S>
 );
+export const QrCodeIcon = (p: P) => (
+  <S {...p}>
+    <rect x="3.5" y="3.5" width="6.5" height="6.5" rx="1" />
+    <rect x="14" y="3.5" width="6.5" height="6.5" rx="1" />
+    <rect x="3.5" y="14" width="6.5" height="6.5" rx="1" />
+    <path d="M14 14h2.5v2.5H14z" />
+    <path d="M18.5 14h2v2" />
+    <path d="M14 18.5h2v2" />
+    <path d="M18 18h2.5v2.5H18" />
+  </S>
+);
 export const SwapLangIcon = (p: P) => (
   <S {...p}>
     <path d="m16 4 4 4-4 4" />

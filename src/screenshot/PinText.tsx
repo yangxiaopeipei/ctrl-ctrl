@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { aiEngineIdFromProviderKey, api, errText, isAiTranslateId, providerDisplayMeta, providerReady, resolveAiEngine, visionReady, startAiTranslation } from "../api";
 import { ProviderIcon } from "../ProviderIcon";
 import type { Config, TranslateResult } from "../api";
-import { CopyIcon, FloatPinIcon, RefreshIcon, XIcon } from "../ui";
+import { CopyIcon, ExternalOpenIcon, FloatPinIcon, QrCodeIcon, RefreshIcon, XIcon } from "../ui";
 import { screenshotTarget, translateInBatches } from "./translationBatches";
 import "./PinText.css";
 
@@ -21,12 +21,14 @@ interface OcrBlock extends Box {
   line_count: number;
   avg_line_h: number;
 }
+export type OcrQrCode = Box;
 export interface OcrResponse {
   engine: string;
   lang: string;
   full_text: string;
   lines: OcrLine[];
   blocks: OcrBlock[];
+  qr_codes?: OcrQrCode[];
   has_boxes: boolean;
   detected_script?: string | null;
   language_tip?: string | null;
@@ -94,6 +96,17 @@ function needsWordSpace(prev: string, next: string): boolean {
   if (CJK_PUNCT_RE.test(a) || CJK_PUNCT_RE.test(b)) return false;
   return !(CJK_RE.test(a) && CJK_RE.test(b));
 }
+function safeHttpUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function unwrapLines(value: string): string {
   const parts = value
     .split(/\r?\n/)
@@ -248,6 +261,7 @@ export default function PinText({
   const [showOriginal, setShowOriginal] = useState(false);
   const [inPlaceOnStage, setInPlaceOnStage] = useState(false);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [hoveredQrIdx, setHoveredQrIdx] = useState<number | null>(null);
   const [ocrBusy, setOcrBusy] = useState(false);
   const [translationBusy, setTranslationBusy] = useState(false);
   const [visionBusy, setVisionBusy] = useState(false);
@@ -656,6 +670,18 @@ export default function PinText({
     [flashTip, onCloseWindow],
   );
 
+  const openQrUrl = useCallback(
+    (url: string) => {
+      const safe = safeHttpUrl(url);
+      if (!safe) return;
+      api.openUrl(safe).then(
+        () => flashTip("已在浏览器打开链接"),
+        (e) => setActionError(errText(e)),
+      );
+    },
+    [flashTip],
+  );
+
   const toggleSilentOcr = () => {
     if (!config) return;
     const next = !config.ocr_silent;
@@ -779,7 +805,16 @@ export default function PinText({
     }));
   }, [showOverlayOnImage, activeBoxes, translated, image, fontSize]);
 
-  const emptyOcr = Boolean(ocr && !ocrBusy && !text.trim());
+  const qrCodes = useMemo(() => ocr?.qr_codes ?? [], [ocr]);
+  const firstQrUrl = useMemo(() => {
+    for (const qr of qrCodes) {
+      const url = safeHttpUrl(qr.text);
+      if (url) return url;
+    }
+    return null;
+  }, [qrCodes]);
+
+  const emptyOcr = Boolean(ocr && !ocrBusy && !text.trim() && qrCodes.length === 0);
   const charCount = text.trim().length;
 
   const statusText = useMemo(() => {
@@ -788,13 +823,17 @@ export default function PinText({
     if (mode === "translate" && visionText) return "AI 精译完成";
     if (ocrBusy) return "正在识别文字…";
     if (mode === "translate" && translationBusy) return "正在翻译…";
-    if (emptyOcr) return "未识别到文字";
-    if (ocr && mode === "ocr") return `${charCount} 字`;
+    if (emptyOcr) return "未识别到文字或二维码";
+    if (ocr && mode === "ocr") {
+      if (qrCodes.length > 0 && ocr.lines.length === 0) return `${qrCodes.length} 个二维码`;
+      if (qrCodes.length > 0) return `${charCount} 字 · ${qrCodes.length} 个二维码`;
+      return `${charCount} 字`;
+    }
     if (ocr && mode === "translate") {
       return activeBoxes.length > 0 ? `${activeBoxes.length} 段` : `${charCount} 字`;
     }
     return "";
-  }, [copyTip, ocrBusy, mode, translationBusy, visionBusy, visionText, emptyOcr, ocr, charCount, activeBoxes.length]);
+  }, [copyTip, ocrBusy, mode, translationBusy, visionBusy, visionText, emptyOcr, ocr, charCount, qrCodes.length, activeBoxes.length]);
 
   const scrollToPara = (i: number) => {
     paraRefs.current[i]?.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -875,9 +914,10 @@ export default function PinText({
 
       {ocr && !ocrBusy && (
         <div className="pt-engine-note">
-          识别引擎：{ocr.engine === "vision_api" ? "视觉 API" : ocr.engine === "windows" ? "Windows OCR" : ocr.engine}
+          识别引擎：{ocr.engine === "vision_api" ? "视觉 API" : ocr.engine === "windows" ? "Windows OCR" : ocr.engine === "qr" ? "二维码识别" : ocr.engine}
           {config?.ocr_engine === "vision_api" && !canVision && ocr.engine === "windows" ? "（视觉 API 配置不完整，已使用 Windows OCR）" : ""}
-          {!ocr.has_boxes ? " · 此结果不含文字位置，无法在原图框选或原位叠加译文" : ""}
+          {qrCodes.length > 0 ? ` · 识别到 ${qrCodes.length} 个二维码` : ""}
+          {!ocr.has_boxes && !(qrCodes.length > 0 && ocr.lines.length === 0) ? " · 此结果不含文字位置，无法在原图框选或原位叠加译文" : ""}
           {ocr.detected_script && <span> · 识别文字的书写系统：{ocr.detected_script}</span>}
           {ocr.language_tip && <div role="status">{ocr.language_tip}</div>}
         </div>
@@ -983,6 +1023,23 @@ export default function PinText({
                   })}
                 </>
               )}
+
+              {/* Detected QR code boxes */}
+              {mode === "ocr" && qrCodes.map((qr, qi) => (
+                <button
+                  key={`qr-${qi}`}
+                  type="button"
+                  className={`pt-qr-box${hoveredQrIdx === qi ? " hovered" : ""}`}
+                  title={`二维码：${qr.text}\n点击复制内容`}
+                  aria-label={`复制二维码内容：${qr.text}`}
+                  style={{ left: qr.x, top: qr.y, width: qr.w, height: qr.h }}
+                  onMouseEnter={() => setHoveredQrIdx(qi)}
+                  onMouseLeave={() => setHoveredQrIdx(null)}
+                  onClick={() => copy(qr.text, "二维码内容已复制")}
+                >
+                  <span className="pt-qr-tag">QR</span>
+                </button>
+              ))}
 
               {/* Translate: either in-place overlay OR clean synced source boxes */}
               {mode === "translate" && showOverlayOnImage && activeBoxes.map((box, i) => (
@@ -1100,21 +1157,65 @@ export default function PinText({
                     </div>
                   ) : emptyOcr ? (
                     <div className="pt-empty">
-                      <strong>未识别到文字</strong>
+                      <strong>未识别到文字或二维码</strong>
                       <span>可尝试切换上方识别语言{canVision ? "，或点击「AI 精识」" : "，或在设置中配置视觉 API"}。</span>
                     </div>
                   ) : (
-                    <textarea
-                      className="pt-textarea"
-                      aria-label="识别文字内容"
-                      spellCheck={false}
-                      value={text}
-                      placeholder="识别结果将显示在此处，可直接编辑或局部复制…"
-                      onChange={(e) => setEdited(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key !== "Escape") e.stopPropagation();
-                      }}
-                    />
+                    <>
+                      {qrCodes.length > 0 && (
+                        <div className="pt-qr-list">
+                          {qrCodes.map((qr, qi) => {
+                            const url = safeHttpUrl(qr.text);
+                            return (
+                              <div
+                                key={qi}
+                                className={`pt-qr-card${hoveredQrIdx === qi ? " hovered" : ""}`}
+                                onMouseEnter={() => setHoveredQrIdx(qi)}
+                                onMouseLeave={() => setHoveredQrIdx(null)}
+                              >
+                                <div className="pt-qr-card-head">
+                                  <span className="pt-qr-badge">
+                                    <QrCodeIcon size={12.5} />
+                                    {qrCodes.length > 1 ? `二维码 #${qi + 1}` : "二维码"}
+                                  </span>
+                                  <div className="pt-qr-card-acts">
+                                    {url && (
+                                      <button
+                                        type="button"
+                                        className="pt-qr-open"
+                                        title={`在浏览器打开：${url}`}
+                                        onClick={() => openQrUrl(url)}
+                                      >
+                                        <ExternalOpenIcon size={11.5} /> 打开链接
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      title="复制此二维码内容"
+                                      onClick={() => copy(qr.text, "二维码内容已复制")}
+                                    >
+                                      <CopyIcon size={11.5} /> 复制
+                                    </button>
+                                  </div>
+                                </div>
+                                <div className="pt-qr-text">{qr.text}</div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <textarea
+                        className="pt-textarea"
+                        aria-label="识别文字内容"
+                        spellCheck={false}
+                        value={text}
+                        placeholder="识别结果将显示在此处，可直接编辑或局部复制…"
+                        onChange={(e) => setEdited(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key !== "Escape") e.stopPropagation();
+                        }}
+                      />
+                    </>
                   )}
                 </div>
 
@@ -1519,6 +1620,11 @@ export default function PinText({
               <button type="button" className="primary" disabled={!text} onClick={() => copy(text, "已复制全部文字")}>
                 复制全部
               </button>
+              {firstQrUrl && (
+                <button type="button" title={`在浏览器打开：${firstQrUrl}`} onClick={() => openQrUrl(firstQrUrl)}>
+                  打开链接
+                </button>
+              )}
               <button type="button" disabled={!text} onClick={() => copy(unwrapLines(text), "已去换行复制")}>
                 去换行
               </button>

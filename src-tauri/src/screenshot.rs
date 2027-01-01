@@ -2347,37 +2347,64 @@ fn finish(
                                 return;
                             }
                             let char_count = clean.chars().count();
+                            let qr_count = r.qr_codes.len();
+                            let qr_url = crate::ocr::first_safe_qr_url(&r.qr_codes);
+                            let title = if qr_count > 0 && r.lines.is_empty() {
+                                if qr_count == 1 {
+                                    "已识别二维码并复制".to_string()
+                                } else {
+                                    format!("已识别 {qr_count} 个二维码并复制")
+                                }
+                            } else if qr_count > 0 {
+                                format!("OCR 已识别并复制（{char_count} 字，含 {qr_count} 个二维码）")
+                            } else {
+                                format!("OCR 已识别并复制（{char_count} 字）")
+                            };
                             let preview: String = clean
                                 .replace('\n', " ")
                                 .chars()
                                 .take(76)
                                 .collect();
+                            let mut actions = Vec::new();
+                            if qr_url.is_some() {
+                                actions.push(crate::capture_toast::ToastAction {
+                                    id: "open_url".into(),
+                                    label: "打开链接".into(),
+                                    primary: true,
+                                });
+                            }
+                            actions.push(crate::capture_toast::ToastAction {
+                                id: "open_ocr".into(),
+                                label: "查看校对".into(),
+                                primary: qr_url.is_none(),
+                            });
+                            if qr_url.is_none() {
+                                actions.push(crate::capture_toast::ToastAction {
+                                    id: "open_translate".into(),
+                                    label: "翻译".into(),
+                                    primary: false,
+                                });
+                            }
                             crate::capture_toast::show(
                                 &app,
                                 "success",
-                                format!("OCR 已识别并复制（{char_count} 字）"),
+                                title,
                                 preview,
                                 4500,
-                                vec![
-                                    crate::capture_toast::ToastAction {
-                                        id: "open_ocr".into(),
-                                        label: "查看校对".into(),
-                                        primary: true,
-                                    },
-                                    crate::capture_toast::ToastAction {
-                                        id: "open_translate".into(),
-                                        label: "翻译".into(),
-                                        primary: false,
-                                    },
-                                ],
-                                crate::capture_toast::ToastContext { reveal_path: None, ocr_ctx: Some(ctx), ..Default::default() },
+                                actions,
+                                crate::capture_toast::ToastContext {
+                                    reveal_path: None,
+                                    ocr_ctx: Some(ctx),
+                                    open_url: qr_url,
+                                    ..Default::default()
+                                },
                             );
                         }
                         Ok(_) => {
                             crate::capture_toast::show(
                                 &app,
                                 "warn",
-                                "未识别到文字",
+                                "未识别到文字或二维码",
                                 "可打开识别窗口切换语言或使用 AI 精识",
                                 4200,
                                 vec![crate::capture_toast::ToastAction {
